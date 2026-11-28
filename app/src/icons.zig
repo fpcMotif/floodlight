@@ -123,7 +123,13 @@ pub const Cache = struct {
     wake: Wake = .{},
 
     pub fn init(gpa: std.mem.Allocator, icon_px: f64) Cache {
-        return .{ .gpa = gpa, .icon_px = icon_px };
+        var c: Cache = undefined;
+        c.initInPlace(gpa, icon_px);
+        return c;
+    }
+
+    pub fn initInPlace(c: *Cache, gpa: std.mem.Allocator, icon_px: f64) void {
+        c.* = .{ .gpa = gpa, .icon_px = icon_px };
     }
 
     pub fn deinit(c: *Cache) void {

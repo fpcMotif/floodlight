@@ -45,7 +45,7 @@ pub const Row = struct {
     /// One of `web_engines`, listed under Google; never a Link Row.
     engine: bool = false,
 
-    pub fn extension(r: Row) []const u8 {
+    pub fn extension(r: *const Row) []const u8 {
         if (r.kind != .file) return "";
         const ext = std.fs.path.extension(r.title);
         return if (ext.len > 1) ext[1..] else "";
@@ -252,20 +252,21 @@ pub const Catalog = struct {
             cat.pending_query.appendSliceAssumeCapacity(text);
             cat.next_seq += 1;
             cat.pending_seq = cat.next_seq;
-            cat.searcher.submit(cat.pending_seq, v, text);
+            cat.searcher.submit(cat.pending_seq, &v, text);
             return cat.rank(arena, text, null, &.{});
         }
         cat.cancel();
         var hits: [max_file_hits]core.search.Hit = undefined;
         const n = searchFiles(&v, text, &hits);
-        return cat.rank(arena, text, v, hits[0..n]);
+        return cat.rank(arena, text, &v, hits[0..n]);
     }
 
     pub fn poll(cat: *Catalog, session: Session) Poll {
+        var res: FileSearcher.Result = undefined;
         const taken: FileSearcher.Taken = if (cat.worker_started)
-            cat.searcher.takeResult()
+            cat.searcher.takeResult(&res)
         else
-            .{ .result = null, .active = false };
+            .{ .has_result = false, .active = false };
 
         var adopted = cat.inline_adopted;
         cat.inline_adopted = false;
@@ -287,14 +288,14 @@ pub const Catalog = struct {
             };
         }
 
-        if (taken.result) |res| {
+        if (taken.has_result) {
             if (cat.pending_seq != 0 and res.seq == cat.pending_seq) {
                 const answered_query = cat.pending_query.items;
                 cat.pending_seq = 0;
                 switch (session) {
                     .live => |live| {
                         if (!std.mem.eql(u8, live.query, answered_query)) return .stale;
-                        const rows = cat.rank(live.arena, live.query, res.view, res.slice()) catch |err| return .{ .failed = err };
+                        const rows = cat.rank(live.arena, live.query, &res.view, res.slice()) catch |err| return .{ .failed = err };
                         return .{ .merged = rows };
                     },
                     .retained => return .stale,
@@ -341,7 +342,7 @@ pub const Catalog = struct {
         cat.wake.wake(cat.wake.ctx);
     }
 
-    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?core.index.View, hits: []const core.search.Hit) ![]Row {
+    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.index.View, hits: []const core.search.Hit) ![]Row {
         var rows: std.ArrayList(Row) = .empty;
         const trimmed = std.mem.trim(u8, text, " ");
         if (trimmed.len == 0) return rows.items;
@@ -598,7 +599,7 @@ const qos_class_user_interactive: c_uint = 0x21;
 
 const FileSearcher = struct {
     const max_query_bytes = 256;
-    const SearchFn = *const fn (?*anyopaque, core.index.View, []const u8, []core.search.Hit) usize;
+    const SearchFn = *const fn (?*anyopaque, *const core.index.View, []const u8, []core.search.Hit) usize;
     const ReadyFn = *const fn (?*anyopaque) void;
 
     const Result = struct {
@@ -613,7 +614,7 @@ const FileSearcher = struct {
     };
 
     const Taken = struct {
-        result: ?Result,
+        has_result: bool,
         active: bool,
     };
 
@@ -635,8 +636,8 @@ const FileSearcher = struct {
     ready_ctx: ?*anyopaque = null,
     ready_fn: ReadyFn = noReady,
 
-    fn defaultSearch(_: ?*anyopaque, view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
-        return searchFiles(&view, text, out);
+    fn defaultSearch(_: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
+        return searchFiles(view, text, out);
     }
 
     fn noReady(_: ?*anyopaque) void {}
@@ -664,23 +665,29 @@ const FileSearcher = struct {
         fs.thread = null;
     }
 
-    fn submit(fs: *FileSearcher, seq: u64, view: core.index.View, text: []const u8) void {
+    fn submit(fs: *FileSearcher, seq: u64, view: *const core.index.View, text: []const u8) void {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
         fs.req_seq = seq;
-        fs.req_view = view;
+        fs.req_view = view.*;
         const n = truncateUtf8(text, max_query_bytes);
         @memcpy(fs.req_buf[0..n], text[0..n]);
         fs.req_len = n;
         fs.cond.signal(fs.io);
     }
 
-    fn takeResult(fs: *FileSearcher) Taken {
+    fn takeResult(fs: *FileSearcher, out: *Result) Taken {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
-        const res: ?Result = if (fs.has_result) fs.result else null;
-        fs.has_result = false;
-        return .{ .result = res, .active = fs.busy or fs.req_seq > fs.served_seq };
+        const had = fs.has_result;
+        if (had) {
+            out.seq = fs.result.seq;
+            out.view = fs.result.view;
+            out.len = fs.result.len;
+            @memcpy(out.hits[0..out.len], fs.result.hits[0..out.len]);
+            fs.has_result = false;
+        }
+        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq };
     }
 
     fn run(fs: *FileSearcher) void {
@@ -705,7 +712,7 @@ const FileSearcher = struct {
                 @memcpy(query_buf[0..query_len], fs.req_buf[0..query_len]);
                 fs.busy = true;
             }
-            const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, view, query_buf[0..query_len], &hits_buf));
+            const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, &view, query_buf[0..query_len], &hits_buf));
             var ready_fn: ReadyFn = undefined;
             var ready_ctx: ?*anyopaque = undefined;
             {
@@ -738,7 +745,7 @@ test "the worker searches only the newest waiting query" {
         seen_lens: [8]usize = @splat(0),
         seen_count: usize = 0,
 
-        fn searchFn(raw: ?*anyopaque, _: core.index.View, text: []const u8, _: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, _: *const core.index.View, text: []const u8, _: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             c.mutex.lockUncancelable(c.io);
             const idx = c.seen_count;
@@ -807,7 +814,7 @@ test "index adoption waits while the worker searches and supersedes unpolled hit
         abort: std.atomic.Value(bool) = .init(false),
         block_first: bool = true,
 
-        fn searchFn(raw: ?*anyopaque, view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             if (c.block_first) {
                 c.block_first = false;
@@ -815,7 +822,7 @@ test "index adoption waits while the worker searches and supersedes unpolled hit
                 c.gate.waitUncancelable(c.io);
             }
             if (c.abort.load(.seq_cst)) return 0;
-            return searchFiles(&view, text, out);
+            return searchFiles(view, text, out);
         }
 
         fn wake(raw: ?*anyopaque) void {

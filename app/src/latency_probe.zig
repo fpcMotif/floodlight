@@ -260,6 +260,12 @@ pub const State = struct {
     index_entries: u32 = 0,
     measure_open: bool = false,
 
+    pub fn initInPlace(st: *State, rounds: usize, measure_open: bool) void {
+        std.debug.assert(rounds > 0);
+        std.debug.assert(rounds <= max_rounds);
+        st.* = .{ .rounds = rounds, .measure_open = measure_open };
+    }
+
     fn recordFrame(st: *State, m: FrameMetric, d: stage_clock.FrameDeltas) void {
         const i = @backingInt(m);
         const k = st.frame_counts[i];
@@ -327,15 +333,21 @@ pub const State = struct {
 
 pub fn Runner(comptime Shell: type) type {
     return struct {
+        fn state(s: *Shell) *State {
+            std.debug.assert(s.latency != null);
+            return s.latency.?;
+        }
+
         pub fn launched(ctx: ?*anyopaque) callconv(.c) void {
             const s: *Shell = @ptrCast(@alignCast(ctx));
-            std.debug.print("NANOSPOT_LATENCY catalog rounds={d} apps={d} file_entries={d}\n", .{ s.latency.rounds, s.catalog.apps.items.len, s.catalog.fileEntryCount() });
+            const st = state(s);
+            std.debug.print("NANOSPOT_LATENCY catalog rounds={d} apps={d} file_entries={d}\n", .{ st.rounds, s.catalog.apps.items.len, s.catalog.fileEntryCount() });
             nanoui.App.after(gap_ms * 4, ctx, stepFn);
         }
 
         /// Call after every frame; a frame that presents ends the interval a step began.
         pub fn frame(s: *Shell, surface: *nanoui.Surface, presenting: bool, decodes: u32) void {
-            const st = &s.latency;
+            const st = state(s);
             st.refresh_hz = surface.max_fps;
             if (presenting) if (st.files_key_ns) |t0| for (s.shell.panel.base_rows) |r| {
                 if (r.kind != .file and r.kind != .folder) continue;
@@ -390,7 +402,7 @@ pub fn Runner(comptime Shell: type) type {
 
         fn captureTarget(ctx: ?*anyopaque) callconv(.c) void {
             const s: *Shell = @ptrCast(@alignCast(ctx));
-            const st = &s.latency;
+            const st = state(s);
             const pending = &(st.pending_display orelse return);
             if (pending.target_media != 0) return;
             const surface = s.panel_window.surface orelse return;
@@ -400,7 +412,7 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         fn settlePendingDisplay(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             const pending = st.pending_display orelse return;
             st.pending_display = null;
             defer objc.release(pending.drawable);
@@ -426,32 +438,32 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         pub fn switchResized(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.waiting != .switch_to_board) return;
             st.switch_sample.resized_ns = nowNs();
         }
 
         pub fn switchOrderedIn(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.waiting != .switch_to_board) return;
             st.switch_sample.ordered_ns = nowNs();
         }
 
         pub fn applyBegin(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.waitingActionMetric() == null) return;
             st.action_sample.apply_ns = nowNs();
         }
 
         pub fn actionHanded(s: *Shell, t_start: u64, t_end: u64) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.waitingActionMetric() == null) return;
             st.action_sample.action_start_ns = t_start;
             st.action_sample.action_end_ns = t_end;
         }
 
         pub fn hidden(s: *Shell, t_start: u64) void {
-            const st = &s.latency;
+            const st = state(s);
             const now = nowNs();
             st.recordScalar(.hide, now -| t_start);
             if (st.waitingActionMetric() == null) return;
@@ -460,7 +472,7 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         pub fn applyEnd(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             const am = st.waitingActionMetric() orelse return;
             const d = st.action_sample.deltas() orelse return;
             st.recordAction(am, d);
@@ -470,7 +482,7 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         pub fn resized(s: *Shell, t_start: u64, t_end: u64) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.resize_runs < st.resize_samples.len) {
                 st.resize_samples[st.resize_runs] = t_end -| t_start;
                 st.resize_runs += 1;
@@ -480,7 +492,7 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         pub fn resizeRedrawFired(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.resize_pending_ns == 0) return;
             if (st.resize_delay_runs < st.resize_delay_samples.len) {
                 st.resize_delay_samples[st.resize_delay_runs] = nowNs() -| st.resize_pending_ns;
@@ -494,21 +506,21 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         fn beginFrame(s: *Shell, w: Waiting, t0: u64) void {
-            const st = &s.latency;
+            const st = state(s);
             st.waiting = w;
             st.frame_sample = .{ .input_ns = t0 };
             st.generation +%= 1;
         }
 
         fn beginAction(s: *Shell, w: Waiting, t0: u64) void {
-            const st = &s.latency;
+            const st = state(s);
             st.waiting = w;
             st.action_sample = .{ .input_ns = t0 };
             st.generation +%= 1;
         }
 
         fn armWatchIfWaiting(s: *Shell) void {
-            const st = &s.latency;
+            const st = state(s);
             if (st.waiting == null) return;
             const tag = std.heap.c_allocator.create(Watch) catch return;
             tag.* = .{ .shell = s, .generation = st.generation };
@@ -522,7 +534,7 @@ pub fn Runner(comptime Shell: type) type {
             const s = tag.shell;
             const generation = tag.generation;
             std.heap.c_allocator.destroy(tag);
-            const st = &s.latency;
+            const st = state(s);
             if (st.waiting == null or st.generation != generation) return;
             st.waiting = null;
             st.timeouts += 1;
@@ -532,7 +544,7 @@ pub fn Runner(comptime Shell: type) type {
         fn stepFn(ctx: ?*anyopaque) callconv(.c) void {
             const s: *Shell = @ptrCast(@alignCast(ctx));
             settlePendingDisplay(s);
-            const st = &s.latency;
+            const st = state(s);
             const steps_per_round = 7;
             const round = st.step / steps_per_round;
             const step = st.step % steps_per_round;
@@ -590,19 +602,20 @@ pub fn Runner(comptime Shell: type) type {
         }
 
         fn key(s: *Shell, w: Waiting, text: []const u8) void {
+            const st = state(s);
             const t0 = nowNs();
             beginFrame(s, w, t0);
-            s.latency.files_key_ns = if (w == .keystroke_new_rows) t0 else null;
+            st.files_key_ns = if (w == .keystroke_new_rows) t0 else null;
             s.shell.panel.field.set(text);
             s.shell.panel.refresh();
-            s.latency.frame_sample.published_ns = nowNs();
+            st.frame_sample.published_ns = nowNs();
             s.panel_window.redraw();
             armWatchIfWaiting(s);
         }
 
         fn finish(s: *Shell) void {
             settlePendingDisplay(s);
-            const st = &s.latency;
+            const st = state(s);
             std.debug.print(
                 "NANOSPOT_DISPLAY link preferred_frame_latency={d:.2} default_frame_latency={d:.2} refresh_hz={d:.0}\n",
                 .{ st.preferred_frame_latency, st.default_frame_latency, st.refresh_hz },

@@ -71,7 +71,7 @@ pub fn Runner(comptime Shell: type) type {
     };
 }
 
-pub fn seedMemoryHistory(gpa: std.mem.Allocator, store: clipboard.Store) void {
+pub fn seedMemoryHistory(gpa: std.mem.Allocator, store: *clipboard.Store) void {
     const texts = [_][]const u8{
         "Meeting moved to 3pm, room 4B. Bring the Q3 numbers and the draft plan.",
         "https://developer.apple.com/documentation/metal/mtldevice",

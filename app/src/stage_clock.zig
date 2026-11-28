@@ -20,7 +20,7 @@ pub const FrameSample = struct {
     built_ns: ?u64 = null,
     presented_ns: ?u64 = null,
 
-    pub fn deltas(s: FrameSample) ?FrameDeltas {
+    pub fn deltas(s: *const FrameSample) ?FrameDeltas {
         const pres_t = s.presented_ns orelse return null;
         const pub_t = s.published_ns orelse s.input_ns;
         const built_t = s.built_ns orelse pres_t;
@@ -55,7 +55,7 @@ pub const SwitchSample = struct {
     resized_ns: ?u64 = null,
     ordered_ns: ?u64 = null,
 
-    pub fn deltas(s: SwitchSample) SwitchDeltas {
+    pub fn deltas(s: *const SwitchSample) SwitchDeltas {
         const pres_t = s.presence_ns orelse s.input_ns;
         const query_t = s.store_query_ns orelse pres_t;
         const res_t = s.resized_ns orelse query_t;
@@ -77,7 +77,7 @@ pub const ActionSample = struct {
     hide_start_ns: ?u64 = null,
     hide_end_ns: ?u64 = null,
 
-    pub fn deltas(s: ActionSample) ?ActionDeltas {
+    pub fn deltas(s: *const ActionSample) ?ActionDeltas {
         const hide_end = s.hide_end_ns orelse return null;
         const apply_t = s.apply_ns orelse s.input_ns;
         const action_ns = if (s.action_start_ns != null and s.action_end_ns != null)

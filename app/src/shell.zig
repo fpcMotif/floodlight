@@ -241,7 +241,7 @@ pub fn macHost(
 
 pub const Shell = struct {
     gpa: std.mem.Allocator,
-    store: ?*const clipboard.Store,
+    store: ?*clipboard.Store,
     host: Host,
     panel: panel_mod.Panel,
     presence: presence.Presence,
@@ -259,24 +259,14 @@ pub const Shell = struct {
         s: *Shell,
         gpa: std.mem.Allocator,
         catalog: *search.Catalog,
-        store: ?*const clipboard.Store,
+        store: ?*clipboard.Store,
         host: Host,
     ) void {
         s.* = .{
             .gpa = gpa,
             .store = store,
             .host = host,
-            .panel = .init(gpa, catalog, store, .{
-                .ctx = s,
-                .clock = host.clock,
-                .request = panelRequest,
-                .app_icon = appIcon,
-                .lookup_image = lookupImage,
-                .decode_image = decodeImage,
-                .describe_date = describeDate,
-                .detailed_date = detailedDate,
-                .suggest = suggestHook,
-            }),
+            .panel = undefined,
             .presence = .{
                 .effects = .{
                     .ctx = s,
@@ -284,9 +274,23 @@ pub const Shell = struct {
                     .last_frame_valid = lastFrameValid,
                 },
             },
-            .icons = .init(gpa, metrics.top_hit_icon_size * default_display_scale),
+            .icons = undefined,
             .menu_arena = .init(gpa),
         };
+        s.panel.initInPlace(gpa, catalog, store, .{
+            .ctx = s,
+            .clock = host.clock,
+            .request = panelRequest,
+            .app_icon = appIcon,
+            .lookup_image = lookupImage,
+            .decode_image = decodeImage,
+            .describe_date = describeDate,
+            .detailed_date = detailedDate,
+            .suggest = suggestHook,
+        });
+        s.icons.initInPlace(gpa, metrics.top_hit_icon_size * default_display_scale);
+        std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
     }
 
     pub fn deinit(s: *Shell) void {
@@ -422,7 +426,7 @@ pub const Shell = struct {
         return .{
             .{ .title = s.panel.board.pasteLabel(arena), .key = "\r", .modifiers = 0 },
             .{ .title = "Copy", .key = "c", .modifiers = cmd },
-            .{ .title = "Quick Look", .key = " ", .modifiers = 0, .enabled = s.panel.board.previewable(e), .separator_before = true },
+            .{ .title = "Quick Look", .key = " ", .modifiers = 0, .enabled = s.panel.board.previewable(&e), .separator_before = true },
             .{ .title = "Show in Finder", .key = "r", .modifiers = cmd, .enabled = e.filePath() != null },
             .{ .title = if (e.pinned_at != null) "Unpin" else "Pin", .key = ".", .modifiers = cmd, .separator_before = true },
             .{ .title = "Delete", .key = "d", .modifiers = cmd },
@@ -542,7 +546,7 @@ pub const Shell = struct {
         defer arena.deinit();
         const front = s.host.frontmost_app(s.host.ctx, arena.allocator());
         const turn: CaptureTurn = .{
-            .store = store.*,
+            .store = store,
             .arena = arena.allocator(),
             .app = .{ .bundle_id = front.bundle_id, .name = front.name },
             .now = s.host.clock.now(),
@@ -588,7 +592,7 @@ pub const Shell = struct {
     }
 
     const CaptureTurn = struct {
-        store: clipboard.Store,
+        store: *clipboard.Store,
         arena: std.mem.Allocator,
         app: clipboard.App,
         now: f64,
@@ -634,6 +638,7 @@ pub const Shell = struct {
 
     fn runPresence(ctx: ?*anyopaque, e: presence.Effect) void {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
         const out = s.active_out;
         switch (e) {
             .note_paste_target => s.notePasteTarget(),
@@ -704,6 +709,7 @@ pub const Shell = struct {
         if (s.paste_target.bundle_id.len > 0) s.gpa.free(s.paste_target.bundle_id);
         if (s.paste_target.name.len > 0) s.gpa.free(s.paste_target.name);
         s.paste_target = .{};
+        s.panel.board.paste_target = "";
     }
 
     fn endSession(s: *Shell, out: ?*Outcome) void {
@@ -752,11 +758,13 @@ pub const Shell = struct {
 
     fn lastFrameValid(ctx: ?*anyopaque) bool {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
         return s.panel.lastFrameValid();
     }
 
     fn panelRequest(ctx: ?*anyopaque) void {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         if (s.panel.pending) |a| {
             if (a != .hide and a != .show_search and !s.submitting) {
                 s.submitting = true;

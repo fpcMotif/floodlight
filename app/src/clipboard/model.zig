@@ -35,11 +35,11 @@ pub const Entry = struct {
     content: Content = .plain,
     sensitive: bool = false,
 
-    pub fn isSensitive(e: Entry) bool {
+    pub fn isSensitive(e: *const Entry) bool {
         return e.sensitive or isSensitiveSource(e.source, e.source_name);
     }
 
-    pub fn linkUrl(e: Entry) ?[]const u8 {
+    pub fn linkUrl(e: *const Entry) ?[]const u8 {
         return switch (e.content) {
             .link => std.mem.trim(u8, e.text, " \t\r\n"),
             else => null,
@@ -47,7 +47,7 @@ pub const Entry = struct {
     }
 
     /// A file, or text that names one.
-    pub fn filePath(e: Entry) ?[]const u8 {
+    pub fn filePath(e: *const Entry) ?[]const u8 {
         if (e.kind == .file) return e.text;
         return switch (e.content) {
             .path => |p| p,
@@ -55,7 +55,7 @@ pub const Entry = struct {
         };
     }
 
-    pub fn title(e: Entry, arena: std.mem.Allocator) []const u8 {
+    pub fn title(e: *const Entry, arena: std.mem.Allocator) []const u8 {
         if (e.filePath()) |p| {
             const name = std.fs.path.basename(p);
             return if (name.len > 0) name else e.text;
@@ -67,7 +67,7 @@ pub const Entry = struct {
     }
 
     /// "{App} · {age}", then the parent folder or the image's size.
-    pub fn subtitle(e: Entry, arena: std.mem.Allocator, now: f64) []const u8 {
+    pub fn subtitle(e: *const Entry, arena: std.mem.Allocator, now: f64) []const u8 {
         const when = age(arena, now - e.created_at);
         const source_is_title = std.mem.eql(u8, e.source_name, e.title(arena));
         const head = if (source_is_title) when else std.fmt.allocPrint(arena, "{s} \u{00B7} {s}", .{ e.source_name, when }) catch return "";
@@ -76,12 +76,12 @@ pub const Entry = struct {
         return std.fmt.allocPrint(arena, "{s} \u{00B7} {s}", .{ head, d }) catch head;
     }
 
-    pub fn matches(e: Entry, query: []const u8) bool {
+    pub fn matches(e: *const Entry, query: []const u8) bool {
         return matchesFields(e.text, e.kind == .image, e.width, e.height, query);
     }
 
-    pub fn dupe(e: Entry, arena: std.mem.Allocator) !Entry {
-        var out = e;
+    pub fn dupe(e: *const Entry, arena: std.mem.Allocator) !Entry {
+        var out = e.*;
         out.text = try arena.dupe(u8, e.text);
         out.source = try arena.dupe(u8, e.source);
         out.source_name = try arena.dupe(u8, e.source_name);
@@ -488,7 +488,7 @@ pub const Facts = struct {
 };
 
 /// One `stat` for a path; nothing for text or an image.
-pub fn facts(e: Entry) Facts {
+pub fn facts(e: *const Entry) Facts {
     if (e.kind == .image) return .{ .previewable = e.thumbnail.len > 0 or e.byte_count > 0 };
     const path = e.filePath() orelse return .{};
     const st = stat(path) orelse return .{};

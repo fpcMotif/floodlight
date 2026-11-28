@@ -133,7 +133,7 @@ const Stage = struct {
     }
 };
 
-fn seedClipboard(store: clipboard.Store) !void {
+fn seedClipboard(store: *clipboard.Store) !void {
     const now = clipboard.wallClock();
     const minute = 60;
     for (clips, 0..) |text, i| {
@@ -182,7 +182,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(idx_path);
     try stage.cat.buildIndex(idx_path, home);
     for ([_][]const u8{ "/System/Applications", "/System/Applications/Utilities" }) |folder| try search.scanApps(&stage.cat, io, folder);
-    try seedClipboard(stage.store);
+    try seedClipboard(&stage.store);
     for (frequent_apps, 0..) |app, i| {
         const path = try std.fmt.allocPrint(gpa, "/System/Applications/{s}.app", .{app});
         defer gpa.free(path);

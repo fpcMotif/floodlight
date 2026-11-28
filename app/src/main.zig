@@ -37,7 +37,7 @@ const AppShell = struct {
     drag: ?*mac.FileDragSource = null,
     compacting: bool = false,
     memory_step: u32 = 0,
-    latency: latency_probe.State = .{},
+    latency: ?*latency_probe.State = null,
     latency_session: bool = false,
 
     pub fn apply(s: *AppShell, out: shell_mod.Outcome) void {
@@ -447,9 +447,15 @@ pub fn main(init: std.process.Init) !void {
     const latency_rounds = if (latency_session) latency_probe.resolveRoundsOrExit() else latency_probe.default_rounds;
     const frame_latency_override = if (latency_session) latency_probe.resolveFrameLatencyOrExit() else null;
 
-    var shell: AppShell = .{ .app = app, .catalog = .{ .gpa = gpa }, .latency_session = latency_session };
-    shell.latency.rounds = latency_rounds;
-    shell.latency.measure_open = memory_probe.hasFlag(args, latency_probe.open_flag);
+    const shell = try gpa.create(AppShell);
+    defer gpa.destroy(shell);
+    shell.* = .{ .app = app, .catalog = .{ .gpa = gpa }, .latency_session = latency_session };
+    if (latency_session) {
+        const lat = try gpa.create(latency_probe.State);
+        lat.initInPlace(latency_rounds, memory_probe.hasFlag(args, latency_probe.open_flag));
+        shell.latency = lat;
+    }
+    defer if (shell.latency) |lat| gpa.destroy(lat);
     defer shell.catalog.deinit();
     defer if (shell.guide_icon) |p| gpa.free(p);
     const t_index0 = latency_probe.nowNs();
@@ -480,9 +486,9 @@ pub fn main(init: std.process.Init) !void {
         };
     const clipboard_open_ns = latency_probe.nowNs() -| t_clip_open0;
     defer shell.store.close();
-    if (memory_seed) return memory_probe.seedMemoryHistory(gpa, shell.store);
+    if (memory_seed) return memory_probe.seedMemoryHistory(gpa, &shell.store);
 
-    var host = shell_mod.macHost(&shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
+    var host = shell_mod.macHost(shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
     if (latency_session) {
         host.open = AppShell.timedOpen;
         host.reveal = AppShell.timedReveal;
@@ -495,8 +501,8 @@ pub fn main(init: std.process.Init) !void {
     );
     defer shell.shell.deinit();
     if (!headless) {
-        shell.catalog.startWorker(init.io, .{ .ctx = &shell, .wake = AppShell.searchWake });
-        shell.shell.startIconWorker(init.io, .{ .ctx = &shell, .wake = AppShell.iconsWake });
+        shell.catalog.startWorker(init.io, .{ .ctx = shell, .wake = AppShell.searchWake });
+        shell.shell.startIconWorker(init.io, .{ .ctx = shell, .wake = AppShell.iconsWake });
         shell.shell.prefetchFrequentIcons();
     }
     if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
@@ -522,45 +528,45 @@ pub fn main(init: std.process.Init) !void {
         .all_spaces = true,
         .skip_taskbar = true,
         .visible = false,
-        .on_key = .{ .ctx = &shell, .func = AppShell.panelKeyChanged },
+        .on_key = .{ .ctx = shell, .func = AppShell.panelKeyChanged },
         .content = .{ .view = shell.shell.view() },
     });
     _ = mac.installSlab(shell.panel_window, metrics.corner_radius, .status, .clear);
     if (shell.panel_window.surface) |surface| {
         surface.after_frame = AppShell.afterFrame;
-        surface.after_frame_ctx = &shell;
+        surface.after_frame_ctx = shell;
         shell.shell.display_scale = @max(1, surface.scale);
-        if (latency_session) latency_probe.configureDisplayLink(&shell.latency, surface, frame_latency_override);
+        if (shell.latency) |lat| latency_probe.configureDisplayLink(lat, surface, frame_latency_override);
     }
     const panel_window_ns = latency_probe.nowNs() -| t_panel0;
 
     shell.grant = .{
         .read_anchors = AppShell.grantAnchors,
         .on_request = AppShell.onGrantRequest,
-        .ctx = &shell,
+        .ctx = shell,
     };
 
     var hotkeys_ns: u64 = 0;
     if (!headless) {
         const t_hotkeys0 = latency_probe.nowNs();
-        try mac.registerHotKeys(&shell, AppShell.hotKey);
+        try mac.registerHotKeys(shell, AppShell.hotKey);
         hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;
         shell.shell.syncPasteboardCount();
-        nanoui.App.after(clipboard_poll_ms, &shell, AppShell.captureTick);
-        nanoui.App.after(compact_next_ms, &shell, AppShell.compactTick);
-        nanoui.App.after(prune_ms, &shell, AppShell.pruneTick);
+        nanoui.App.after(clipboard_poll_ms, shell, AppShell.captureTick);
+        nanoui.App.after(compact_next_ms, shell, AppShell.compactTick);
+        nanoui.App.after(prune_ms, shell, AppShell.pruneTick);
         if (memory_session) {
-            nanoui.App.after(0, &shell, memory_probe.Runner(AppShell).launched);
+            nanoui.App.after(0, shell, memory_probe.Runner(AppShell).launched);
         } else if (latency_session) {
-            nanoui.App.after(0, &shell, latency_probe.Runner(AppShell).launched);
+            nanoui.App.after(0, shell, latency_probe.Runner(AppShell).launched);
         } else {
             shell.applyGrant(shell.grant.begin(mac.fullDiskAccessGranted()));
-            nanoui.App.after(0, &shell, AppShell.launched);
+            nanoui.App.after(0, shell, AppShell.launched);
         }
     }
-    if (latency_session) {
-        shell.latency.index_entries = if (shell.catalog.files) |*fi| if (fi.view()) |v| v.count() else 0 else 0;
-        shell.latency.launch = .{
+    if (shell.latency) |lat| {
+        lat.index_entries = if (shell.catalog.files) |*fi| if (fi.view()) |v| v.count() else 0 else 0;
+        lat.launch = .{
             .app_init_ns = app_init_ns,
             .index_open_ns = index_open_ns,
             .app_scan_ns = app_scan_ns,
