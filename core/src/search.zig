@@ -16,7 +16,11 @@ const Qos = if (builtin.os.tag == .macos) struct {
     rel: c_int,
 
     extern "c" fn pthread_self() ?*anyopaque;
-    extern "c" fn pthread_get_qos_class_np(thread: ?*anyopaque, qos_class: *c_uint, relative_priority: *c_int) c_int;
+    extern "c" fn pthread_get_qos_class_np(
+        thread: ?*anyopaque,
+        qos_class: *c_uint,
+        relative_priority: *c_int,
+    ) c_int;
     extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
 
     fn current() ?Qos {
@@ -435,7 +439,11 @@ pub fn search(v: *const index.View, text: []const u8, out: []Hit) usize {
             .qos = qos,
         };
         if (ti == 0) continue;
-        handles[ti] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, searchWorker, .{ctx}) catch null;
+        handles[ti] = std.Thread.spawn(
+            .{ .stack_size = 256 * 1024 },
+            searchWorker,
+            .{ctx},
+        ) catch null;
     }
     searchWorker(.{
         .v = v,
@@ -572,7 +580,9 @@ test "parallel search matches single-thread output identically across skewed dir
     }
 
     const v = b.view();
-    const queries = [_][]const u8{ "doc", "2026", "report", "doc tax", "doc/item", "alpha", "a", "zzzq" };
+    const queries = [_][]const u8{
+        "doc", "2026", "report", "doc tax", "doc/item", "alpha", "a", "zzzq",
+    };
     for (queries) |qtext| {
         var par: [60]Hit = undefined;
         var ser: [60]Hit = undefined;

@@ -29,10 +29,16 @@ pub fn main(init: std.process.Init) !void {
 fn run(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) !void {
     if (args.len < 3) return usage(out);
     const cmd = args[1];
-    if (std.mem.eql(u8, cmd, "index") and args.len == 4) return cmdIndex(gpa, out, args[2], args[3]);
-    if (std.mem.eql(u8, cmd, "search") and args.len >= 4) return cmdSearch(gpa, out, args[2], args[3..]);
+    if (std.mem.eql(u8, cmd, "index") and args.len == 4) {
+        return cmdIndex(gpa, out, args[2], args[3]);
+    }
+    if (std.mem.eql(u8, cmd, "search") and args.len >= 4) {
+        return cmdSearch(gpa, out, args[2], args[3..]);
+    }
     if (std.mem.eql(u8, cmd, "bench")) return cmdBench(gpa, out, args[2], args[3..]);
-    if (std.mem.eql(u8, cmd, "synth") and args.len == 4) return cmdSynth(gpa, out, args[2], args[3]);
+    if (std.mem.eql(u8, cmd, "synth") and args.len == 4) {
+        return cmdSynth(gpa, out, args[2], args[3]);
+    }
     return usage(out);
 }
 
@@ -56,16 +62,24 @@ fn cmdIndex(gpa: std.mem.Allocator, out: *std.Io.Writer, root: []const u8, path:
     try b.writeFile(sys.cwd, path);
     const write_ns = timer.read();
     const size = try fileSize(path);
-    try out.print("entries={d} scan_ms={d:.1} write_ms={d:.1} file_bytes={d} bytes_per_entry={d:.1}\n", .{
-        b.count(),
-        ms(scan_ns),
-        ms(write_ns),
-        size,
-        @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(@max(1, b.count()))),
-    });
+    try out.print(
+        "entries={d} scan_ms={d:.1} write_ms={d:.1} file_bytes={d} bytes_per_entry={d:.1}\n",
+        .{
+            b.count(),
+            ms(scan_ns),
+            ms(write_ns),
+            size,
+            @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(@max(1, b.count()))),
+        },
+    );
 }
 
-fn cmdSearch(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, words: []const [:0]const u8) !void {
+fn cmdSearch(
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer,
+    path: []const u8,
+    words: []const [:0]const u8,
+) !void {
     var m = try index.Mapped.open(sys.cwd, path);
     defer m.close();
 
@@ -84,10 +98,16 @@ fn cmdSearch(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, word
 }
 
 const default_queries = [_][]const u8{
-    "r", "re", "rea", "read", "readme", "pkg", "main.zig", "conf", "lib/x", "zzzq", "doc tax", "png",
+    "r",        "re",   "rea",   "read", "readme",  "pkg",
+    "main.zig", "conf", "lib/x", "zzzq", "doc tax", "png",
 };
 
-fn cmdBench(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, given: []const [:0]const u8) !void {
+fn cmdBench(
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer,
+    path: []const u8,
+    given: []const [:0]const u8,
+) !void {
     const rss_before = residentBytes();
     var timer = Timer.begin();
     var m = try index.Mapped.open(sys.cwd, path);
@@ -133,7 +153,8 @@ fn cmdBench(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, given
         const p99_par = us(par_samples[runs - 1]);
         const speedup = if (p50_par > 0) p50_1t / p50_par else 0;
         try out.print(
-            "query={s: <10} hits={d: >2} 1t_p50_us={d: >8.1} 1t_p99_us={d: >8.1} par_p50_us={d: >8.1} par_p99_us={d: >8.1} speedup={d: >4.2}x\n",
+            "query={s: <10} hits={d: >2} 1t_p50_us={d: >8.1} 1t_p99_us={d: >8.1}" ++
+                " par_p50_us={d: >8.1} par_p99_us={d: >8.1} speedup={d: >4.2}x\n",
             .{ q, n_par, p50_1t, p99_1t, p50_par, p99_par, speedup },
         );
     }
@@ -146,12 +167,21 @@ fn cmdBench(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, given
 }
 
 fn writeKb(out: *std.Io.Writer, bytes: ?usize) !void {
-    if (bytes) |b| try out.print("{d}", .{@divFloor(b, 1024)}) else try out.writeAll("unavailable");
+    if (bytes) |b| {
+        try out.print("{d}", .{@divFloor(b, 1024)});
+    } else {
+        try out.writeAll("unavailable");
+    }
 }
 
 /// A deterministic tree shaped like a home folder: a few wide directories,
 /// a long tail of deep ones, names drawn from words people actually type.
-fn cmdSynth(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, count_text: []const u8) !void {
+fn cmdSynth(
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer,
+    path: []const u8,
+    count_text: []const u8,
+) !void {
     const want = try std.fmt.parseInt(u32, count_text, 10);
     const written = try index.writeSynthetic(gpa, path, "/Users/synthetic", want);
     const size = try fileSize(path);
@@ -206,13 +236,19 @@ fn residentBytes() ?usize {
             const n = std.posix.read(fd, &buf) catch return null;
             var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
             _ = it.next();
-            const pages = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+            const tok = it.next() orelse return null;
+            const pages = std.fmt.parseInt(usize, tok, 10) catch return null;
             return pages * std.heap.pageSize();
         },
         .macos => {
             var info: std.c.mach_task_basic_info = undefined;
             var count = std.c.MACH.TASK.BASIC.INFO_COUNT;
-            const rc = std.c.task_info(std.c.mach_task_self(), std.c.MACH.TASK.BASIC.INFO, @ptrCast(&info), &count);
+            const rc = std.c.task_info(
+                std.c.mach_task_self(),
+                std.c.MACH.TASK.BASIC.INFO,
+                @ptrCast(&info),
+                &count,
+            );
             if (rc != 0) return null;
             return @intCast(info.resident_size);
         },

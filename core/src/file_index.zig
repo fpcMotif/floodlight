@@ -29,7 +29,12 @@ pub const Notify = struct {
 };
 
 /// Scans `root` and writes the index to `path`; returns the entry count.
-pub fn writeIndex(gpa: std.mem.Allocator, scanner: Scanner, root: []const u8, path: []const u8) !u32 {
+pub fn writeIndex(
+    gpa: std.mem.Allocator,
+    scanner: Scanner,
+    root: []const u8,
+    path: []const u8,
+) !u32 {
     assert(path.len > 0);
 
     var b = index.Builder.init(gpa);
@@ -54,7 +59,12 @@ pub const FileIndex = struct {
 
     /// Maps the last good index at `path` if one is there, and starts empty
     /// otherwise. Removes temp files a crashed build left beside it.
-    pub fn open(gpa: std.mem.Allocator, path: []const u8, root: []const u8, scanner: Scanner) !FileIndex {
+    pub fn open(
+        gpa: std.mem.Allocator,
+        path: []const u8,
+        root: []const u8,
+        scanner: Scanner,
+    ) !FileIndex {
         assert(path.len > 0);
 
         const owned_path = try gpa.dupe(u8, path);
@@ -192,7 +202,8 @@ const Probe = struct {
         }
         try b.setRoot(root);
         var name_buf: [16]u8 = undefined;
-        _ = try b.add(index.no_parent, try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans}), .{});
+        const name = try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans});
+        _ = try b.add(index.no_parent, name, .{});
     }
 
     fn ready(ctx: ?*anyopaque, outcome: Outcome) void {
@@ -268,7 +279,10 @@ test "rebuilds from many threads at once leave one valid index" {
     };
     var tally: Tally = .{};
     var threads: [8]std.Thread = undefined;
-    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, Notify{ .ctx = &tally, .ready = Tally.ready } });
+    const notify: Notify = .{ .ctx = &tally, .ready = Tally.ready };
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, notify });
+    }
     for (threads) |th| th.join();
 
     try t.expectEqual(@as(u32, 0), tally.failures.load(.monotonic));
@@ -340,7 +354,10 @@ test "opens empty over a missing or corrupt index" {
     defer missing.close();
     try t.expect(missing.view() == null);
 
-    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix", .data = "FLIX" ++ @as([200]u8, @splat(0)) });
+    try f.tmp.dir.writeFile(t.io, .{
+        .sub_path = "names.flix",
+        .data = "FLIX" ++ @as([200]u8, @splat(0)),
+    });
     var corrupt = try FileIndex.open(t.allocator, f.path, f.root, .{});
     defer corrupt.close();
     try t.expect(corrupt.view() == null);

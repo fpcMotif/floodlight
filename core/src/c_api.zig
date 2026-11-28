@@ -31,7 +31,12 @@ fn errnoOf(err: anyerror) c_int {
 export fn ns_index_build(root: ?[*:0]const u8, out_path: ?[*:0]const u8) c_int {
     const r = root orelse return -22;
     const o = out_path orelse return -22;
-    const n = file_index.writeIndex(gpa, .{}, std.mem.span(r), std.mem.span(o)) catch |e| return errnoOf(e);
+    const n = file_index.writeIndex(
+        gpa,
+        .{},
+        std.mem.span(r),
+        std.mem.span(o),
+    ) catch |e| return errnoOf(e);
     return @intCast(@min(n, std.math.maxInt(c_int)));
 }
 

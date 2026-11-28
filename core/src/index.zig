@@ -339,7 +339,9 @@ pub fn synthesize(gpa: std.mem.Allocator, root: []const u8, want: u32) !Builder 
         "project", "source", "lib",    "util",   "server",  "client", "design", "mock",
         "tax",     "2024",   "2025",   "q3",     "meeting", "resume", "letter", "scan",
     };
-    const exts = [_][]const u8{ ".md", ".txt", ".pdf", ".png", ".jpg", ".swift", ".zig", ".json", ".xlsx", "" };
+    const exts = [_][]const u8{
+        ".md", ".txt", ".pdf", ".png", ".jpg", ".swift", ".zig", ".json", ".xlsx", "",
+    };
 
     var dirs: std.ArrayList(u32) = .empty;
     defer dirs.deinit(gpa);

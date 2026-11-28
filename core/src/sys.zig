@@ -65,7 +65,8 @@ pub fn openat(dir: fd_t, path: []const u8, mode: OpenMode) Error!fd_t {
 /// Opens the root of a scan, which unlike its children may be a symlink
 /// (`/tmp` on macOS is one).
 pub fn openRoot(path: []const u8) Error!fd_t {
-    return posix.openat(cwd, path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch |e| mapOpenError(e);
+    const flags: posix.O = .{ .DIRECTORY = true, .CLOEXEC = true };
+    return posix.openat(cwd, path, flags, 0) catch |e| mapOpenError(e);
 }
 
 fn mapOpenError(e: posix.OpenError) Error {
@@ -143,7 +144,14 @@ pub fn unlinkat(dir: fd_t, path: []const u8) void {
 }
 
 pub fn mmapRead(fd: fd_t, len: usize) Error![]align(std.heap.page_size_min) const u8 {
-    return posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch |e| switch (e) {
+    return posix.mmap(
+        null,
+        len,
+        .{ .READ = true },
+        .{ .TYPE = .PRIVATE },
+        fd,
+        0,
+    ) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         else => error.Unexpected,

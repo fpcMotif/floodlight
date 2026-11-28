@@ -25,7 +25,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 name=zig-$platform-$NANOSPOT_ZIG_VERSION
-work_dir=$(mktemp -d)
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/nanospot-zig.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT INT TERM
 archive="$work_dir/$name.tar.xz"
 
