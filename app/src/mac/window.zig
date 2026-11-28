@@ -249,14 +249,26 @@ pub fn releaseFreedMemory() void {
     _ = malloc_zone_pressure_relief(null, 0);
 }
 
-pub fn hideWindow(window: *nanoui.Window) void {
+/// Takes the panel off screen without `orderOut:`, which waits on
+/// WindowServer for 14-16 ms at p99 on the glass panel (#195). Call
+/// `finishFade` on a later run-loop turn to finish the hide.
+pub fn fadeOutWindow(window: *nanoui.Window) void {
     if (window.surface) |s| {
         s.setPaced(false);
         s.ctx.focus = 0;
         s.last_focus = 0;
         s.is_visible = false;
     }
-    window.hide();
+    objc.msg(void, window.nswindow, "setIgnoresMouseEvents:", .{objc.YES});
+    setAlpha(window, 0);
+}
+
+/// Restores the alpha and mouse state `fadeOutWindow` changed. With
+/// `ordered_out`, first finishes the hide.
+pub fn finishFade(window: *nanoui.Window, ordered_out: bool) void {
+    if (ordered_out) window.hide();
+    objc.msg(void, window.nswindow, "setIgnoresMouseEvents:", .{objc.NO});
+    setAlpha(window, 1);
 }
 
 pub fn releaseSurface(window: *nanoui.Window) void {

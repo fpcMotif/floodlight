@@ -77,8 +77,17 @@ const AppShell = struct {
     memory_step: u32 = 0,
     latency: ?*latency_probe.State = null,
     latency_session: bool = false,
+    /// The panel is faded out and waits for `orderOutFaded`.
+    fade_pending: bool = false,
 
     pub fn apply(s: *AppShell, out: shell_mod.Outcome) void {
+        switch (out.window) {
+            .none, .hide => {},
+            else => if (s.fade_pending) {
+                s.fade_pending = false;
+                mac.finishFade(s.panel_window, false);
+            },
+        }
         switch (out.window) {
             .none => {},
             .place_unseen => |sz| {
@@ -113,7 +122,9 @@ const AppShell = struct {
             },
             .hide => {
                 const t0 = if (s.latency_session) latency_probe.nowNs() else 0;
-                mac.hideWindow(s.panel_window);
+                mac.fadeOutWindow(s.panel_window);
+                if (!s.fade_pending) nanoui.App.after(0, s, orderOutFaded);
+                s.fade_pending = true;
                 if (s.latency_session) latency_probe.Runner(AppShell).hidden(s, t0);
             },
         }
@@ -144,6 +155,13 @@ const AppShell = struct {
             nanoui.App.after(0, s, openActionsMenu);
         }
         if (out.redraw) s.panel_window.redraw();
+    }
+
+    fn orderOutFaded(ctx: ?*anyopaque) callconv(.c) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx.?));
+        if (!s.fade_pending) return;
+        s.fade_pending = false;
+        mac.finishFade(s.panel_window, true);
     }
 
     fn beginPaste(s: *AppShell, pid: i32) void {
@@ -687,6 +705,7 @@ fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
         shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
         shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
         shell.shell.prefetchFrequentIcons();
+        shell.shell.warmHost();
     }
     if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
         defer gpa.free(v);

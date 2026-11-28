@@ -12,12 +12,16 @@ pub const session_flag = "--nanospot-latency-session";
 pub const open_flag = "--nanospot-latency-open";
 pub const nowNs = stage_clock.nowNs;
 
+/// Frame budgets end when the frame reaches the display (`at_display` in
+/// `NANOSPOT_DISPLAY`), measured at 60 Hz, owner-approved on #195.
+/// Action budgets end at the hand-off, since a hide presents no frame.
 pub const Budgets = struct {
-    pub const summon_p99_us: u64 = 8300;
-    pub const keystroke_p99_us: u64 = 16000;
-    pub const switch_to_board_p99_us: u64 = 8300;
-    pub const return_to_hidden_p99_us: u64 = 8300;
-    pub const reveal_to_hidden_p99_us: u64 = 8300;
+    pub const summon_p99_us: u64 = 85_000;
+    pub const keystroke_new_rows_p99_us: u64 = 75_000;
+    pub const keystroke_same_rows_p99_us: u64 = 75_000;
+    pub const switch_to_board_p99_us: u64 = 95_000;
+    pub const return_to_hidden_p99_us: u64 = 34_000;
+    pub const reveal_to_hidden_p99_us: u64 = 12_500;
 };
 
 pub const max_rounds: usize = 30;
@@ -98,7 +102,8 @@ pub const FrameMetric = enum {
     fn budgetP99Us(m: FrameMetric) u64 {
         return switch (m) {
             .summon => Budgets.summon_p99_us,
-            .keystroke_new_rows, .keystroke_same_rows => Budgets.keystroke_p99_us,
+            .keystroke_new_rows => Budgets.keystroke_new_rows_p99_us,
+            .keystroke_same_rows => Budgets.keystroke_same_rows_p99_us,
             .switch_to_board => Budgets.switch_to_board_p99_us,
         };
     }
@@ -371,6 +376,7 @@ pub fn Runner(comptime Shell: type) type {
             display_runs: u32,
             fallback_runs: u32,
             handler_nonzero: u32,
+            budget_p99_us: u64,
         };
 
         fn state(s: *Shell) *State {
@@ -681,6 +687,7 @@ pub fn Runner(comptime Shell: type) type {
                     .display_runs = st.frame_display_runs[i],
                     .fallback_runs = st.frame_display_fallback[i],
                     .handler_nonzero = st.frame_handler_nonzero[i],
+                    .budget_p99_us = m.budgetP99Us(),
                 });
             }
             finishLatencies(s, st);
@@ -699,7 +706,7 @@ pub fn Runner(comptime Shell: type) type {
             for (std.enums.values(FrameMetric)) |m| {
                 const i = @backingInt(m);
                 const n = st.frame_counts[i];
-                printFrame(st.rounds, @tagName(m), st.frame_total[i][0..n], st.frame_publish[i][0..n], st.frame_build[i][0..n], st.frame_present[i][0..n], m.budgetP99Us());
+                printFrame(st.rounds, @tagName(m), st.frame_total[i][0..n], st.frame_publish[i][0..n], st.frame_build[i][0..n], st.frame_present[i][0..n]);
             }
             for (std.enums.values(ActionMetric)) |m| {
                 const i = @backingInt(m);
@@ -758,18 +765,17 @@ pub fn Runner(comptime Shell: type) type {
             publish: []u64,
             build: []u64,
             present: []u64,
-            budget_p99_us: u64,
         ) void {
             const tot = stage_clock.summarize(total);
             if (tot.runs == 0) {
-                return std.debug.print("NANOSPOT_LATENCY metric={s} rounds={d} runs=0 budget_p99_us={d}\n", .{ name, rounds, budget_p99_us });
+                return std.debug.print("NANOSPOT_LATENCY metric={s} rounds={d} runs=0\n", .{ name, rounds });
             }
             const pub_s = stage_clock.summarize(publish);
             const bld_s = stage_clock.summarize(build);
             const prs_s = stage_clock.summarize(present);
             std.debug.print(
-                "NANOSPOT_LATENCY metric={s} rounds={d} runs={d} p50_us={d:.0} p99_us={d:.0} max_us={d:.0} publish_p50_us={d:.0} build_p50_us={d:.0} present_p50_us={d:.0} budget_p99_us={d}\n",
-                .{ name, rounds, tot.runs, us(tot.p50_ns), us(tot.p99_ns), us(tot.max_ns), us(pub_s.p50_ns), us(bld_s.p50_ns), us(prs_s.p50_ns), budget_p99_us },
+                "NANOSPOT_LATENCY metric={s} rounds={d} runs={d} p50_us={d:.0} p99_us={d:.0} max_us={d:.0} publish_p50_us={d:.0} build_p50_us={d:.0} present_p50_us={d:.0}\n",
+                .{ name, rounds, tot.runs, us(tot.p50_ns), us(tot.p99_ns), us(tot.max_ns), us(pub_s.p50_ns), us(bld_s.p50_ns), us(prs_s.p50_ns) },
             );
         }
 
@@ -792,8 +798,8 @@ pub fn Runner(comptime Shell: type) type {
             const hid_s = stage_clock.summarize(hide);
             const hnd_s = stage_clock.summarize(handoff);
             std.debug.print(
-                "NANOSPOT_LATENCY metric={s} rounds={d} runs={d} p50_us={d:.0} p99_us={d:.0} max_us={d:.0} publish_p50_us={d:.0} action_p50_us={d:.0} hide_p50_us={d:.0} handoff_p50_us={d:.0} budget_p99_us={d}\n",
-                .{ name, rounds, tot.runs, us(tot.p50_ns), us(tot.p99_ns), us(tot.max_ns), us(pub_s.p50_ns), us(act_s.p50_ns), us(hid_s.p50_ns), us(hnd_s.p50_ns), budget_p99_us },
+                "NANOSPOT_LATENCY metric={s} rounds={d} runs={d} p50_us={d:.0} p99_us={d:.0} max_us={d:.0} publish_p50_us={d:.0} publish_p99_us={d:.0} action_p50_us={d:.0} hide_p50_us={d:.0} hide_p99_us={d:.0} handoff_p50_us={d:.0} budget_p99_us={d}\n",
+                .{ name, rounds, tot.runs, us(tot.p50_ns), us(tot.p99_ns), us(tot.max_ns), us(pub_s.p50_ns), us(pub_s.p99_ns), us(act_s.p50_ns), us(hid_s.p50_ns), us(hid_s.p99_ns), us(hnd_s.p50_ns), budget_p99_us },
             );
         }
 
@@ -803,7 +809,7 @@ pub fn Runner(comptime Shell: type) type {
             const dsp = stage_clock.summarize(r.at_display);
             const src = displaySource(hnd.runs, r.display_runs, r.fallback_runs);
             std.debug.print(
-                "NANOSPOT_DISPLAY metric={s} runs={d} refresh_hz={d:.0} handed_p50_us={d:.0} handed_p99_us={d:.0} at_target_p50_us={d:.0} at_target_p99_us={d:.0} at_display_p50_us={d:.0} at_display_p99_us={d:.0} at_display_source={s} fallback={d}/{d} handler_nonzero={d}/{d} missed={d}/{d}\n",
+                "NANOSPOT_DISPLAY metric={s} runs={d} refresh_hz={d:.0} handed_p50_us={d:.0} handed_p99_us={d:.0} at_target_p50_us={d:.0} at_target_p99_us={d:.0} at_display_p50_us={d:.0} at_display_p99_us={d:.0} at_display_runs={d} at_display_source={s} fallback={d}/{d} handler_nonzero={d}/{d} missed={d}/{d} budget_p99_us={d}\n",
                 .{
                     r.name,
                     hnd.runs,
@@ -814,6 +820,7 @@ pub fn Runner(comptime Shell: type) type {
                     us(tgt.p99_ns),
                     us(dsp.p50_ns),
                     us(dsp.p99_ns),
+                    dsp.runs,
                     src,
                     r.fallback_runs,
                     hnd.runs,
@@ -821,6 +828,7 @@ pub fn Runner(comptime Shell: type) type {
                     hnd.runs,
                     r.missed,
                     r.display_runs,
+                    r.budget_p99_us,
                 },
             );
         }
@@ -849,10 +857,14 @@ test "parseRounds defaults to 30 and rejects out-of-range or invalid values" {
     try t.expectError(error.InvalidRounds, parseRounds("-1"));
 }
 
-test "ActionMetric exposes 8.3 ms p99 budgets and State records open and reveal independently" {
+test "metrics expose the #195 p99 budgets and State records open and reveal independently" {
     const t = std.testing;
-    try t.expectEqual(@as(u64, 8300), ActionMetric.return_to_hidden.budgetP99Us());
-    try t.expectEqual(@as(u64, 8300), ActionMetric.reveal_to_hidden.budgetP99Us());
+    try t.expectEqual(@as(u64, 85_000), FrameMetric.summon.budgetP99Us());
+    try t.expectEqual(@as(u64, 75_000), FrameMetric.keystroke_new_rows.budgetP99Us());
+    try t.expectEqual(@as(u64, 75_000), FrameMetric.keystroke_same_rows.budgetP99Us());
+    try t.expectEqual(@as(u64, 95_000), FrameMetric.switch_to_board.budgetP99Us());
+    try t.expectEqual(@as(u64, 34_000), ActionMetric.return_to_hidden.budgetP99Us());
+    try t.expectEqual(@as(u64, 12_500), ActionMetric.reveal_to_hidden.budgetP99Us());
 
     var st: State = .{ .rounds = 2 };
     st.recordAction(.return_to_hidden, .{

@@ -487,16 +487,22 @@ pub const Shell = struct {
         for (s.panel.frequentApps()) |row| s.icons.prefetch(row.path, .app);
     }
 
+    /// Runs the host's one-time cold calls (the accessibility check and the
+    /// date formatters). Call at launch: on the first hide it cost 25 ms
+    /// before `orderOut:` (#195).
+    pub fn warmHost(s: *Shell) void {
+        if (s.host_warmed) return;
+        var date_buf: [128]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&date_buf);
+        _ = s.host.can_deliver_paste(s.host.ctx);
+        _ = s.host.detailed_date(s.host.ctx, s.host.clock.now(), fba.allocator());
+        fba.reset();
+        _ = s.host.detailed_date(s.host.ctx, 0, fba.allocator());
+        s.host_warmed = true;
+    }
+
     pub fn warmBoard(s: *Shell) void {
-        if (!s.host_warmed) {
-            var date_buf: [128]u8 = undefined;
-            var fba: std.heap.FixedBufferAllocator = .init(&date_buf);
-            _ = s.host.can_deliver_paste(s.host.ctx);
-            _ = s.host.detailed_date(s.host.ctx, s.host.clock.now(), fba.allocator());
-            fba.reset();
-            _ = s.host.detailed_date(s.host.ctx, 0, fba.allocator());
-            s.host_warmed = true;
-        }
+        s.warmHost();
         const store = s.store orelse return;
         const rows = s.panel.board.warmFirstPage();
         s.retainRowsThumbnails(rows);

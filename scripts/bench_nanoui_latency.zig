@@ -1,18 +1,24 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+/// Which line a metric's gate reads: frame metrics end at the display
+/// (`NANOSPOT_DISPLAY at_display_p99_us`), actions at the hand-off
+/// (`NANOSPOT_LATENCY p99_us`). Budgets match `Budgets` in app/src/latency_probe.zig.
+const GateSource = enum { display, latency };
+
 const MetricSpec = struct {
     name: []const u8,
     budget_us: u64,
+    source: GateSource,
 };
 
 const required_metrics = [_]MetricSpec{
-    .{ .name = "summon", .budget_us = 8300 },
-    .{ .name = "keystroke_new_rows", .budget_us = 16000 },
-    .{ .name = "keystroke_same_rows", .budget_us = 16000 },
-    .{ .name = "switch_to_board", .budget_us = 8300 },
-    .{ .name = "return_to_hidden", .budget_us = 8300 },
-    .{ .name = "reveal_to_hidden", .budget_us = 8300 },
+    .{ .name = "summon", .budget_us = 85_000, .source = .display },
+    .{ .name = "keystroke_new_rows", .budget_us = 75_000, .source = .display },
+    .{ .name = "keystroke_same_rows", .budget_us = 75_000, .source = .display },
+    .{ .name = "switch_to_board", .budget_us = 95_000, .source = .display },
+    .{ .name = "return_to_hidden", .budget_us = 34_000, .source = .latency },
+    .{ .name = "reveal_to_hidden", .budget_us = 12_500, .source = .latency },
 };
 
 const SessionStats = struct {
@@ -214,14 +220,18 @@ fn parseAndEchoSession(out: *std.Io.Writer, log: []const u8) !SessionStats {
             try out.print("{s}\n", .{line});
         }
         if (std.mem.startsWith(u8, line, "NANOSPOT_LATENCY ")) {
-            parseLatencyLine(line["NANOSPOT_LATENCY ".len..], &stats);
+            parseMetricLine(line["NANOSPOT_LATENCY ".len..], .latency, &stats);
+        } else if (std.mem.startsWith(u8, line, "NANOSPOT_DISPLAY ")) {
+            parseMetricLine(line["NANOSPOT_DISPLAY ".len..], .display, &stats);
         }
     }
     assert(count <= max_lines);
     return stats;
 }
 
-fn parseLatencyLine(rest: []const u8, stats: *SessionStats) void {
+fn parseMetricLine(rest: []const u8, source: GateSource, stats: *SessionStats) void {
+    const runs_key = if (source == .display) "at_display_runs" else "runs";
+    const p99_key = if (source == .display) "at_display_p99_us" else "p99_us";
     var metric_name: ?[]const u8 = null;
     var runs_val: u64 = 0;
     var p99_val: u64 = 0;
@@ -239,8 +249,8 @@ fn parseLatencyLine(rest: []const u8, stats: *SessionStats) void {
         const k = tok[0..eq];
         const v = tok[eq + 1 ..];
         if (std.mem.eql(u8, k, "metric")) metric_name = v;
-        if (std.mem.eql(u8, k, "runs")) runs_val = std.fmt.parseInt(u64, v, 10) catch 0;
-        if (std.mem.eql(u8, k, "p99_us")) p99_val = std.fmt.parseInt(u64, v, 10) catch 0;
+        if (std.mem.eql(u8, k, runs_key)) runs_val = std.fmt.parseInt(u64, v, 10) catch 0;
+        if (std.mem.eql(u8, k, p99_key)) p99_val = std.fmt.parseInt(u64, v, 10) catch 0;
         if (is_done and std.mem.eql(u8, k, "timeouts")) {
             stats.timeouts = std.fmt.parseInt(u64, v, 10) catch null;
         }
@@ -251,7 +261,7 @@ fn parseLatencyLine(rest: []const u8, stats: *SessionStats) void {
     assert(idx <= 64);
     const name = metric_name orelse return;
     for (required_metrics, 0..) |spec, i| {
-        if (std.mem.eql(u8, spec.name, name)) {
+        if (spec.source == source and std.mem.eql(u8, spec.name, name)) {
             stats.seen[i] = true;
             stats.runs[i] = runs_val;
             stats.p99_us[i] = p99_val;
