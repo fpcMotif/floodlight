@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const index = @import("index.zig");
 const mask = @import("mask.zig");
 const match = @import("match.zig");
+const assert = std.debug.assert;
 
 const Qos = if (builtin.os.tag == .macos) struct {
     class: c_uint,
@@ -45,6 +46,14 @@ pub const Hit = extern struct {
     score: i32,
 };
 
+comptime {
+    assert(max_terms > 0 and max_terms <= 32);
+    assert(max_term_len > 0 and max_term_len <= 255);
+    assert(max_k > 0 and max_k <= 1024);
+    assert(@sizeOf(Hit) == 8);
+    assert(std.meta.hasUniqueRepresentation(Hit));
+}
+
 /// Space-separated terms, each of which must match. A term with a `/` is
 /// matched against the whole relative path; one without is tried against
 /// the name first and the path only if the name misses.
@@ -76,10 +85,13 @@ pub const Query = struct {
             q.n += 1;
         }
         q.one_miss_ceiling = sum_ub - path_only_penalty;
+        assert(q.n <= max_terms);
         return q;
     }
 
     pub fn term(q: *const Query, i: usize) []const u8 {
+        assert(i < q.n);
+        assert(q.lens[i] <= max_term_len);
         return q.terms[i][0..q.lens[i]];
     }
 };
@@ -93,10 +105,21 @@ pub const TopK = struct {
     k: usize,
 
     pub fn init(k: usize) TopK {
-        return .{ .k = @min(k, max_k) };
+        var out: TopK = undefined;
+        out.initInPlace(k);
+        return out;
+    }
+
+    pub fn initInPlace(h: *TopK, k: usize) void {
+        h.len = 0;
+        h.k = @min(k, max_k);
+        assert(h.k <= max_k);
+        assert(h.len <= h.k);
     }
 
     fn worse(h: *const TopK, a: usize, b: usize) bool {
+        assert(a < h.len);
+        assert(b < h.len);
         if (h.items[a].score != h.items[b].score) return h.items[a].score < h.items[b].score;
         return h.tie[a] > h.tie[b];
     }
@@ -107,6 +130,8 @@ pub const TopK = struct {
     }
 
     pub fn offer(h: *TopK, hit: Hit, tie: u64) void {
+        assert(h.k <= max_k);
+        assert(h.len <= h.k);
         if (h.k == 0) return;
         if (h.len < h.k) {
             h.items[h.len] = hit;
@@ -130,7 +155,7 @@ pub const TopK = struct {
     fn siftUp(h: *TopK, start: usize) void {
         var i = start;
         while (i > 0) {
-            const p = (i - 1) / 2;
+            const p = @divFloor(i - 1, 2);
             if (!h.worse(i, p)) break;
             h.swap(i, p);
             i = p;
@@ -139,7 +164,7 @@ pub const TopK = struct {
 
     fn siftDown(h: *TopK, start: usize) void {
         var i = start;
-        while (true) {
+        for (0..max_k) |_| {
             const l = 2 * i + 1;
             if (l >= h.len) break;
             var m = l;
@@ -210,14 +235,16 @@ const FloorState = struct {
 };
 
 /// Requires `lo <= hi <= v.count()`.
-pub fn searchRange(v: index.View, q: *const Query, lo: u32, hi: u32, heap: *TopK) void {
+pub fn searchRange(v: *const index.View, q: *const Query, lo: u32, hi: u32, heap: *TopK) void {
+    assert(lo <= hi);
+    assert(hi <= v.count());
     var paths: PathCache = .{};
     var floor_state: FloorState = .{ .local = heap.floor() };
     searchRangeWithFloor(v, q, lo, hi, heap, &paths, &floor_state);
 }
 
 fn searchRangeWithFloor(
-    v: index.View,
+    v: *const index.View,
     q: *const Query,
     lo: u32,
     hi: u32,
@@ -225,6 +252,8 @@ fn searchRangeWithFloor(
     paths: *PathCache,
     floor_state: *FloorState,
 ) void {
+    assert(lo <= hi);
+    assert(hi <= v.count());
     const need: Vec = @splat(q.path_mask);
     var use_name_mask = false;
     var masks = v.path_mask;
@@ -271,7 +300,8 @@ const PathCache = struct {
     buf: [4096]u8 = undefined,
     dir_len: usize = 0,
 
-    fn of(c: *PathCache, v: index.View, id: u32, name: []const u8) ?[]const u8 {
+    fn of(c: *PathCache, v: *const index.View, id: u32, name: []const u8) ?[]const u8 {
+        assert(id < v.parent.len);
         const parent = v.parent[id];
         if (parent == index.no_parent) return name;
         if (parent != c.parent) {
@@ -283,6 +313,7 @@ const PathCache = struct {
             c.dir_len = dir.len + 1;
             c.parent = parent;
         }
+        assert(c.dir_len <= c.buf.len);
         if (c.dir_len + name.len > c.buf.len) return null;
         @memcpy(c.buf[c.dir_len..][0..name.len], name);
         return c.buf[0 .. c.dir_len + name.len];
@@ -296,13 +327,15 @@ const PathCache = struct {
 pub const path_only_penalty: i32 = 1000;
 
 fn scoreOne(
-    v: index.View,
+    v: *const index.View,
     q: *const Query,
     id: u32,
     heap: *TopK,
     paths: *PathCache,
     floor_state: *FloorState,
 ) void {
+    assert(id < v.name_mask.len);
+    assert(q.n <= max_terms);
     const name_mask = v.name_mask[id];
     const active_floor = floor_state.local;
     if (q.n == 1 and !q.has_slash[0] and name_mask & q.path_mask != q.path_mask) {
@@ -354,7 +387,7 @@ fn scoreOne(
 }
 
 const WorkerCtx = struct {
-    v: index.View,
+    v: *const index.View,
     q: *const Query,
     n: u32,
     next: *std.atomic.Value(u32),
@@ -364,10 +397,12 @@ const WorkerCtx = struct {
 };
 
 fn searchWorker(ctx: WorkerCtx) void {
+    assert(ctx.n <= ctx.v.count());
     if (ctx.qos != null) Qos.apply(ctx.qos);
     var paths: PathCache = .{};
     var floor_state: FloorState = .{ .shared = ctx.shared_floor };
-    while (true) {
+    const max_chunks: u32 = @divFloor(ctx.n, chunk_size) + 2;
+    for (0..max_chunks) |_| {
         const lo = ctx.next.fetchAdd(chunk_size, .monotonic);
         if (lo >= ctx.n) break;
         const hi = @min(ctx.n, lo + chunk_size);
@@ -376,7 +411,7 @@ fn searchWorker(ctx: WorkerCtx) void {
 }
 
 /// Splits the table across threads when it is large enough to pay for them.
-pub fn search(v: index.View, text: []const u8, out: []Hit) usize {
+pub fn search(v: *const index.View, text: []const u8, out: []Hit) usize {
     const q = Query.parse(text);
     if (q.n == 0) return 0;
     const n = v.count();
@@ -389,31 +424,55 @@ pub fn search(v: index.View, text: []const u8, out: []Hit) usize {
     var shared_floor: SharedFloor = .{};
     const qos = Qos.current();
     for (0..threads) |ti| {
-        heaps[ti] = TopK.init(out.len);
-        const ctx: WorkerCtx = .{ .v = v, .q = &q, .n = n, .next = &next, .shared_floor = &shared_floor, .heap = &heaps[ti], .qos = qos };
+        heaps[ti].initInPlace(out.len);
+        const ctx: WorkerCtx = .{
+            .v = v,
+            .q = &q,
+            .n = n,
+            .next = &next,
+            .shared_floor = &shared_floor,
+            .heap = &heaps[ti],
+            .qos = qos,
+        };
         if (ti == 0) continue;
         handles[ti] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, searchWorker, .{ctx}) catch null;
     }
-    searchWorker(.{ .v = v, .q = &q, .n = n, .next = &next, .shared_floor = &shared_floor, .heap = &heaps[0] });
+    searchWorker(.{
+        .v = v,
+        .q = &q,
+        .n = n,
+        .next = &next,
+        .shared_floor = &shared_floor,
+        .heap = &heaps[0],
+    });
 
-    var merged = TopK.init(out.len);
+    var merged: TopK = undefined;
+    merged.initInPlace(out.len);
     for (0..threads) |ti| {
         if (handles[ti]) |h| h.join();
-        for (heaps[ti].items[0..heaps[ti].len], heaps[ti].tie[0..heaps[ti].len]) |hit, tie| merged.offer(hit, tie);
+        for (heaps[ti].items[0..heaps[ti].len], heaps[ti].tie[0..heaps[ti].len]) |hit, tie| {
+            merged.offer(hit, tie);
+        }
     }
-    return merged.sorted(out);
+    const count = merged.sorted(out);
+    assert(count <= out.len);
+    return count;
 }
 
-pub fn searchSingleThread(v: index.View, text: []const u8, out: []Hit) usize {
+pub fn searchSingleThread(v: *const index.View, text: []const u8, out: []Hit) usize {
     const q = Query.parse(text);
     if (q.n == 0) return 0;
     return runSingleThread(v, &q, v.count(), out);
 }
 
-fn runSingleThread(v: index.View, q: *const Query, n: u32, out: []Hit) usize {
-    var heap = TopK.init(out.len);
+fn runSingleThread(v: *const index.View, q: *const Query, n: u32, out: []Hit) usize {
+    assert(n <= v.count());
+    var heap: TopK = undefined;
+    heap.initInPlace(out.len);
     searchRange(v, q, 0, n, &heap);
-    return heap.sorted(out);
+    const count = heap.sorted(out);
+    assert(count <= out.len);
+    return count;
 }
 
 const max_threads = 8;
@@ -423,7 +482,7 @@ const parallel_threshold = 200_000;
 fn threadCount(n: u32) usize {
     if (n < parallel_threshold) return 1;
     const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(cpus, max_threads, n / (parallel_threshold / 2)));
+    return @max(1, @min(cpus, max_threads, @divFloor(n, @divExact(parallel_threshold, 2))));
 }
 
 const t = std.testing;
@@ -441,7 +500,7 @@ fn fixture(b: *index.Builder) !void {
 
 fn top(v: index.View, q: []const u8, buf: []u8) ?[]const u8 {
     var hits: [8]Hit = undefined;
-    const n = search(v, q, &hits);
+    const n = search(&v, q, &hits);
     if (n == 0) return null;
     return v.relativePath(hits[0].id, buf);
 }
@@ -478,10 +537,11 @@ test "parallel path agrees with serial" {
         _ = try b.add(root, nm, .{});
     }
     var par: [16]Hit = undefined;
-    const np = search(b.view(), "file12345", &par);
+    const view = b.view();
+    const np = search(&view, "file12345", &par);
     var heap = TopK.init(16);
     const q = Query.parse("file12345");
-    searchRange(b.view(), &q, 0, b.count(), &heap);
+    searchRange(&view, &q, 0, b.count(), &heap);
     var ser: [16]Hit = undefined;
     const ns = heap.sorted(&ser);
     try t.expectEqual(ns, np);
@@ -516,8 +576,8 @@ test "parallel search matches single-thread output identically across skewed dir
     for (queries) |qtext| {
         var par: [60]Hit = undefined;
         var ser: [60]Hit = undefined;
-        const np = search(v, qtext, &par);
-        const ns = searchSingleThread(v, qtext, &ser);
+        const np = search(&v, qtext, &par);
+        const ns = searchSingleThread(&v, qtext, &ser);
         try t.expectEqual(ns, np);
         for (par[0..np], ser[0..ns]) |a, c| try t.expectEqual(c, a);
     }
@@ -568,7 +628,7 @@ test "SIMD tightening and PathCache pruning match brute-force results identicall
     for (queries) |qtext| {
         const q = Query.parse(qtext);
         var got_heap = TopK.init(16);
-        searchRange(v, &q, 0, v.count(), &got_heap);
+        searchRange(&v, &q, 0, v.count(), &got_heap);
         var got: [16]Hit = undefined;
         const ng = got_heap.sorted(&got);
 

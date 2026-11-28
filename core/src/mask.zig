@@ -7,6 +7,12 @@
 //! the matcher then rejects, never a false negative.
 
 const std = @import("std");
+const assert = std.debug.assert;
+
+comptime {
+    assert('z' - 'a' == 25);
+    assert(26 + @divFloor('9' - '0', 3) == 29);
+}
 
 /// Bit for a byte, or null for a byte the mask does not track (path
 /// separators, non-ASCII). An untracked byte can only ever widen a match, so
@@ -15,7 +21,7 @@ pub inline fn bucket(c: u8) ?u5 {
     return switch (c) {
         'a'...'z' => @intCast(c - 'a'),
         'A'...'Z' => @intCast(c - 'A'),
-        '0'...'9' => @intCast(26 + (c - '0') / 3),
+        '0'...'9' => @intCast(26 + @divFloor(c - '0', 3)),
         '.' => 30,
         '-', '_' => 31,
         else => null,

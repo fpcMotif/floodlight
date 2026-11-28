@@ -13,6 +13,11 @@ const builtin = @import("builtin");
 const posix = std.posix;
 const sys = @import("sys.zig");
 const index = @import("index.zig");
+const assert = std.debug.assert;
+
+pub const max_scan_depth: u16 = 64;
+const max_batches_per_dir: u32 = 1_048_576;
+const max_walk_steps: u32 = std.math.maxInt(u32);
 
 pub const Options = struct {
     /// Dotfiles and dot-directories: what Finder and Spotlight hide.
@@ -37,37 +42,72 @@ const buffer_len = 64 * 1024;
 
 pub fn scan(b: *index.Builder, root: []const u8, opts: Options) !void {
     try b.setRoot(root);
+
     const fd = try sys.openRoot(root);
     defer sys.close(fd);
+
     // One buffer serves every level: each directory is drained into the
     // builder before any child is opened.
     const buf = try b.gpa.alignedAlloc(u8, .@"8", buffer_len);
     defer b.gpa.free(buf);
-    try walk(b, fd, index.no_parent, 0, buf, opts);
+
+    try walk(b, fd, buf, opts);
 }
+
+const Frame = struct {
+    fd: posix.fd_t,
+    next_id: u32,
+    end_id: u32,
+};
 
 fn walk(
     b: *index.Builder,
-    fd: posix.fd_t,
-    parent: u32,
-    depth: u16,
+    root_fd: posix.fd_t,
     buf: []align(8) u8,
     opts: Options,
 ) !void {
+    assert(buf.len == buffer_len);
+    const depth_limit = @min(opts.max_depth, max_scan_depth);
     const first = b.count();
-    try listing.drain(b, fd, parent, buf, opts);
+    try listing.drain(b, root_fd, index.no_parent, buf, opts);
     const last = b.count();
-    if (depth + 1 >= opts.max_depth) return;
+    if (depth_limit <= 1 or first == last) return;
 
-    var id = first;
-    while (id < last) : (id += 1) {
+    var stack: [max_scan_depth]Frame = undefined;
+    stack[0] = .{ .fd = root_fd, .next_id = first, .end_id = last };
+    var top: u16 = 1;
+    defer while (top > 1) {
+        top -= 1;
+        sys.close(stack[top].fd);
+    };
+
+    for (0..max_walk_steps) |_| {
+        if (top == 0) break;
+        assert(top <= depth_limit);
+        const frame = &stack[top - 1];
+        if (frame.next_id >= frame.end_id) {
+            top -= 1;
+            if (top > 0) sys.close(stack[top].fd);
+            continue;
+        }
+        const id = frame.next_id;
+        frame.next_id += 1;
         if (!b.isDir(id)) continue;
-        // `openat` copies the name before it returns, so the slice into the
-        // builder's buffer may move during the recursive call that follows.
-        const child = sys.openat(fd, b.name(id), .dir) catch continue;
-        defer sys.close(child);
-        try walk(b, child, id, depth + 1, buf, opts);
+        const child = sys.openat(frame.fd, b.name(id), .dir) catch continue;
+        const child_first = b.count();
+        listing.drain(b, child, id, buf, opts) catch |err| {
+            sys.close(child);
+            return err;
+        };
+        const child_last = b.count();
+        if (top < depth_limit and child_first < child_last) {
+            stack[top] = .{ .fd = child, .next_id = child_first, .end_id = child_last };
+            top += 1;
+        } else {
+            sys.close(child);
+        }
     }
+    assert(top == 0);
 }
 
 fn keep(name: []const u8, is_dir: bool, opts: Options) bool {
@@ -89,8 +129,16 @@ const Linux = struct {
     const DT_UNKNOWN = 0;
     const DT_DIR = 4;
 
-    fn drain(b: *index.Builder, fd: posix.fd_t, parent: u32, buf: []align(8) u8, opts: Options) !void {
-        while (true) {
+    fn drain(
+        b: *index.Builder,
+        fd: posix.fd_t,
+        parent: u32,
+        buf: []align(8) u8,
+        opts: Options,
+    ) !void {
+        assert(fd != -1);
+        assert(buf.len >= 20);
+        for (0..max_batches_per_dir) |_| {
             const rc = linux.getdents64(fd, buf.ptr, @intCast(buf.len));
             // An unreadable directory (permissions, raced away) is skipped,
             // not fatal: a home folder always has a few.
@@ -174,8 +222,16 @@ const Darwin = struct {
         .forkattr = 0,
     };
 
-    fn drain(b: *index.Builder, fd: posix.fd_t, parent: u32, buf: []align(8) u8, opts: Options) !void {
-        while (true) {
+    fn drain(
+        b: *index.Builder,
+        fd: posix.fd_t,
+        parent: u32,
+        buf: []align(8) u8,
+        opts: Options,
+    ) !void {
+        assert(fd != -1);
+        assert(buf.len >= 4 + @sizeOf(attribute_set));
+        for (0..max_batches_per_dir) |_| {
             const n = getattrlistbulk(fd, &request, buf.ptr, buf.len, FSOPT_PACK_INVAL_ATTRS);
             if (n <= 0) return;
             var off: usize = 0;
@@ -191,11 +247,17 @@ const Darwin = struct {
                 // Layout in bit order after the length: the returned set,
                 // then the name reference, then the object type.
                 var at: usize = 4;
-                const returned = std.mem.bytesToValue(attribute_set, rec[at..][0..@sizeOf(attribute_set)]);
+                const returned = std.mem.bytesToValue(
+                    attribute_set,
+                    rec[at..][0..@sizeOf(attribute_set)],
+                );
                 at += @sizeOf(attribute_set);
                 if (returned.commonattr & ATTR_CMN_NAME == 0) continue;
                 if (rec.len - at < @sizeOf(attrreference)) continue;
-                const ref = std.mem.bytesToValue(attrreference, rec[at..][0..@sizeOf(attrreference)]);
+                const ref = std.mem.bytesToValue(
+                    attrreference,
+                    rec[at..][0..@sizeOf(attrreference)],
+                );
                 const name_pos = @as(i64, @intCast(at)) + ref.dataoffset;
                 if (name_pos < 0) continue;
                 const name_at: usize = @intCast(name_pos);

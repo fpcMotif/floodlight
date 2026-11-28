@@ -10,8 +10,10 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const mask = @import("mask.zig");
+const assert = std.debug.assert;
 
 pub const no_parent: u32 = std.math.maxInt(u32);
+pub const max_path_depth: u32 = 1024;
 
 pub const Flags = packed struct(u8) {
     dir: bool = false,
@@ -43,6 +45,14 @@ const Header = extern struct {
     total: u64,
 };
 
+comptime {
+    assert(@sizeOf(Flags) == 1);
+    assert(@sizeOf(Header) == 104);
+    assert(@alignOf(Header) == 8);
+    assert(std.meta.hasUniqueRepresentation(Header));
+    assert(section_align >= @alignOf(Header));
+}
+
 /// Read-only access to an index, whether it lives in a mapping or in a
 /// builder's buffers. Search code only ever sees this.
 pub const View = struct {
@@ -58,11 +68,13 @@ pub const View = struct {
     names: []const u8,
     root: []const u8,
 
-    pub fn count(v: View) u32 {
+    pub fn count(v: *const View) u32 {
+        assert(v.parent.len <= no_parent);
+        assert(v.flags.len == v.parent.len);
         return @intCast(v.parent.len);
     }
 
-    pub fn name(v: View, id: u32) []const u8 {
+    pub fn name(v: *const View, id: u32) []const u8 {
         if (id >= v.name_off.len or id >= v.name_len.len) return "";
         const off: usize = v.name_off[id];
         const len: usize = v.name_len[id];
@@ -72,12 +84,13 @@ pub const View = struct {
 
     /// Writes the root-relative path into the tail of `buf` and returns it.
     /// Built back to front so it needs no second pass and no allocation.
-    pub fn relativePath(v: View, id: u32, buf: []u8) ?[]const u8 {
+    pub fn relativePath(v: *const View, id: u32, buf: []u8) ?[]const u8 {
         if (id != no_parent and id >= v.parent.len) return null;
         var end = buf.len;
         var cur = id;
         var first = true;
-        while (cur != no_parent) {
+        for (0..max_path_depth) |_| {
+            if (cur == no_parent) break;
             const n = v.name(cur);
             if (cur >= v.name_len.len or n.len != v.name_len[cur]) return null;
             const need = n.len + @intFromBool(!first);
@@ -92,7 +105,9 @@ pub const View = struct {
             const p = v.parent[cur];
             if (p != no_parent and p >= cur) return null;
             cur = p;
-        }
+        } else return null;
+        assert(end <= buf.len);
+        assert(cur == no_parent);
         return buf[end..];
     }
 };
@@ -136,6 +151,7 @@ pub const Builder = struct {
     }
 
     pub fn add(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
+        assert(b.path_mask.items.len == b.parent.items.len);
         if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
         if (entry_name.len > std.math.maxInt(u32) - b.names.items.len) return error.IndexTooLarge;
         const id = b.count();
@@ -152,15 +168,19 @@ pub const Builder = struct {
         const up: u8 = if (parent == no_parent) 0 else b.depth.items[parent];
         try b.depth.append(b.gpa, up +| 1);
         try b.names.appendSlice(b.gpa, entry_name);
+        assert(b.count() == id + 1);
         return id;
     }
 
     pub fn isDir(b: *const Builder, id: u32) bool {
+        assert(id < b.flags.items.len);
+        assert(b.flags.items.len == b.parent.items.len);
         return b.flags.items[id].dir;
     }
 
     pub fn name(b: *const Builder, id: u32) []const u8 {
-        return b.view().name(id);
+        const v = b.view();
+        return v.name(id);
     }
 
     pub fn view(b: *const Builder) View {
@@ -182,10 +202,12 @@ pub const Builder = struct {
     pub fn writeFile(b: *const Builder, dir: sys.fd_t, path: []const u8) !void {
         var tmp_buf: [std.posix.PATH_MAX]u8 = undefined;
         const tmp = try tempPath(&tmp_buf, path);
+
         const fd = try sys.openat(dir, tmp, .create);
         errdefer sys.unlinkat(dir, tmp);
         {
             defer sys.close(fd);
+
             try b.writeTo(fd);
         }
         try sys.renameat(dir, tmp, path);
@@ -197,7 +219,7 @@ pub const Builder = struct {
     fn writeTo(b: *const Builder, fd: sys.fd_t) !void {
         const n: u64 = b.count();
         var off: u64 = std.mem.alignForward(u64, @sizeOf(Header), section_align);
-        var h: Header = undefined;
+        var h: Header = std.mem.zeroes(Header);
         h.magic = magic;
         h.version = version;
         h.count = @intCast(n);
@@ -213,6 +235,8 @@ pub const Builder = struct {
         h.off_names = take(&off, b.names.items.len);
         h.off_root = take(&off, b.root.items.len);
         h.total = off;
+        assert(h.version == version);
+        assert(h.total >= @sizeOf(Header));
 
         try sys.ftruncate(fd, h.total);
         try sys.pwriteAll(fd, std.mem.asBytes(&h), 0);
@@ -250,12 +274,18 @@ pub const Mapped = struct {
     pub fn open(dir: sys.fd_t, path: []const u8) !Mapped {
         const fd = try sys.openat(dir, path, .read);
         defer sys.close(fd);
+
         const raw_len = try sys.size(fd);
         if (raw_len < @sizeOf(Header)) return error.CorruptIndex;
         const len = std.math.cast(usize, raw_len) orelse return error.CorruptIndex;
+
         const bytes = try sys.mmapRead(fd, len);
         errdefer sys.munmap(bytes);
-        return .{ .bytes = bytes, .view = try parse(bytes) };
+
+        const parsed = try parse(bytes);
+        assert(parsed.parent.len <= no_parent);
+        assert(bytes.len >= @sizeOf(Header));
+        return .{ .bytes = bytes, .view = parsed };
     }
 
     pub fn close(m: *Mapped) void {
@@ -265,11 +295,13 @@ pub const Mapped = struct {
 };
 
 fn parse(bytes: []align(std.heap.page_size_min) const u8) !View {
+    assert(bytes.len >= @sizeOf(Header));
     const h: *const Header = @ptrCast(bytes.ptr);
     if (!std.mem.eql(u8, &h.magic, &magic) or h.version != version) return error.CorruptIndex;
     if (h.total < @sizeOf(Header) or h.total > bytes.len) return error.CorruptIndex;
+    if (h.count == no_parent) return error.CorruptIndex;
     const n: usize = h.count;
-    return .{
+    const out: View = .{
         .path_mask = try section(u32, bytes, h.off_path_mask, n),
         .name_mask = try section(u32, bytes, h.off_name_mask, n),
         .parent = try section(u32, bytes, h.off_parent, n),
@@ -280,6 +312,9 @@ fn parse(bytes: []align(std.heap.page_size_min) const u8) !View {
         .names = try section(u8, bytes, h.off_names, h.names_len),
         .root = try section(u8, bytes, h.off_root, h.root_len),
     };
+    assert(out.parent.len == n);
+    assert(out.flags.len == n);
+    return out;
 }
 
 fn section(comptime T: type, bytes: []const u8, off: u64, n: u64) ![]const T {
@@ -308,8 +343,9 @@ pub fn synthesize(gpa: std.mem.Allocator, root: []const u8, want: u32) !Builder 
 
     var dirs: std.ArrayList(u32) = .empty;
     defer dirs.deinit(gpa);
+
     var name_buf: [96]u8 = undefined;
-    while (b.count() < want) {
+    for (0..want) |_| {
         const parent = if (dirs.items.len == 0 or r.uintLessThan(u32, 16) == 0)
             no_parent
         else
@@ -323,10 +359,15 @@ pub fn synthesize(gpa: std.mem.Allocator, root: []const u8, want: u32) !Builder 
             1 => "_",
             else => "",
         };
-        const nm = try std.fmt.bufPrint(&name_buf, "{s}{s}{s}{d}{s}", .{ w1, sep, w2, r.uintLessThan(u32, 1000), ext });
+        const nm = try std.fmt.bufPrint(
+            &name_buf,
+            "{s}{s}{s}{d}{s}",
+            .{ w1, sep, w2, r.uintLessThan(u32, 1000), ext },
+        );
         const id = try b.add(parent, nm, .{ .dir = is_dir });
         if (is_dir) try dirs.append(gpa, id);
     }
+    assert(b.count() == want);
     return b;
 }
 

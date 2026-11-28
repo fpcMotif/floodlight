@@ -68,12 +68,13 @@ fn cmdIndex(gpa: std.mem.Allocator, out: *std.Io.Writer, root: []const u8, path:
 fn cmdSearch(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, words: []const [:0]const u8) !void {
     var m = try index.Mapped.open(sys.cwd, path);
     defer m.close();
+
     const q = try std.mem.join(gpa, " ", @ptrCast(words));
     defer gpa.free(q);
 
     var hits: [20]search.Hit = undefined;
     var timer = Timer.begin();
-    const n = search.search(m.view, q, &hits);
+    const n = search.search(&m.view, q, &hits);
     const ns = timer.read();
     var buf: [4096]u8 = undefined;
     for (hits[0..n]) |h| {
@@ -103,8 +104,8 @@ fn cmdBench(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, given
     // warm, every-keystroke cost rather than first-touch disk reads.
     var hits: [60]search.Hit = undefined;
     for (queries.items) |q| {
-        _ = search.searchSingleThread(m.view, q, &hits);
-        _ = search.search(m.view, q, &hits);
+        _ = search.searchSingleThread(&m.view, q, &hits);
+        _ = search.search(&m.view, q, &hits);
     }
 
     const runs = 50;
@@ -116,35 +117,36 @@ fn cmdBench(gpa: std.mem.Allocator, out: *std.Io.Writer, path: []const u8, given
         var n_par: usize = 0;
         for (&single_samples, &par_samples) |*s1, *sp| {
             timer.reset();
-            n_single = search.searchSingleThread(m.view, q, &hits);
+            n_single = search.searchSingleThread(&m.view, q, &hits);
             s1.* = timer.read();
 
             timer.reset();
-            n_par = search.search(m.view, q, &hits);
+            n_par = search.search(&m.view, q, &hits);
             sp.* = timer.read();
             if (n_single != n_par) return error.SearchMismatch;
         }
         std.sort.pdq(u64, &single_samples, {}, std.sort.asc(u64));
         std.sort.pdq(u64, &par_samples, {}, std.sort.asc(u64));
-        const p50_1t = us(single_samples[runs / 2]);
+        const p50_1t = us(single_samples[@divFloor(runs, 2)]);
         const p99_1t = us(single_samples[runs - 1]);
-        const p50_par = us(par_samples[runs / 2]);
+        const p50_par = us(par_samples[@divFloor(runs, 2)]);
         const p99_par = us(par_samples[runs - 1]);
         const speedup = if (p50_par > 0) p50_1t / p50_par else 0;
-        try out.print("query={s: <10} hits={d: >2} 1t_p50_us={d: >8.1} 1t_p99_us={d: >8.1} par_p50_us={d: >8.1} par_p99_us={d: >8.1} speedup={d: >4.2}x\n", .{
-            q, n_par, p50_1t, p99_1t, p50_par, p99_par, speedup,
-        });
+        try out.print(
+            "query={s: <10} hits={d: >2} 1t_p50_us={d: >8.1} 1t_p99_us={d: >8.1} par_p50_us={d: >8.1} par_p99_us={d: >8.1} speedup={d: >4.2}x\n",
+            .{ q, n_par, p50_1t, p99_1t, p50_par, p99_par, speedup },
+        );
     }
     const rss_after = residentBytes();
     try out.writeAll("rss_before_open_kb=");
     try writeKb(out, rss_before);
     try out.writeAll(" rss_after_bench_kb=");
     try writeKb(out, rss_after);
-    try out.print(" index_mapped_kb={d}\n", .{m.bytes.len / 1024});
+    try out.print(" index_mapped_kb={d}\n", .{@divFloor(m.bytes.len, 1024)});
 }
 
 fn writeKb(out: *std.Io.Writer, bytes: ?usize) !void {
-    if (bytes) |b| try out.print("{d}", .{b / 1024}) else try out.writeAll("unavailable");
+    if (bytes) |b| try out.print("{d}", .{@divFloor(b, 1024)}) else try out.writeAll("unavailable");
 }
 
 /// A deterministic tree shaped like a home folder: a few wide directories,

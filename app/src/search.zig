@@ -257,7 +257,7 @@ pub const Catalog = struct {
         }
         cat.cancel();
         var hits: [max_file_hits]core.search.Hit = undefined;
-        const n = searchFiles(v, text, &hits);
+        const n = searchFiles(&v, text, &hits);
         return cat.rank(arena, text, v, hits[0..n]);
     }
 
@@ -587,7 +587,7 @@ pub fn scanApps(cat: *Catalog, io: std.Io, folder: []const u8) !void {
     }
 }
 
-fn searchFiles(view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
+fn searchFiles(view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
     const trimmed = std.mem.trim(u8, text, " ");
     if (trimmed.len == 0) return 0;
     return core.search.search(view, trimmed, out);
@@ -636,7 +636,7 @@ const FileSearcher = struct {
     ready_fn: ReadyFn = noReady,
 
     fn defaultSearch(_: ?*anyopaque, view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
-        return searchFiles(view, text, out);
+        return searchFiles(&view, text, out);
     }
 
     fn noReady(_: ?*anyopaque) void {}
@@ -815,7 +815,7 @@ test "index adoption waits while the worker searches and supersedes unpolled hit
                 c.gate.waitUncancelable(c.io);
             }
             if (c.abort.load(.seq_cst)) return 0;
-            return searchFiles(view, text, out);
+            return searchFiles(&view, text, out);
         }
 
         fn wake(raw: ?*anyopaque) void {

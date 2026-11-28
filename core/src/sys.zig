@@ -8,9 +8,12 @@
 const std = @import("std");
 const posix = std.posix;
 const system = posix.system;
+const assert = std.debug.assert;
 
 pub const fd_t = posix.fd_t;
 pub const cwd: fd_t = posix.AT.FDCWD;
+const max_eintr_retries: u32 = 64;
+const max_write_spins: u32 = 1_048_576;
 
 pub const Error = error{
     FileNotFound,
@@ -38,9 +41,11 @@ fn fail(e: posix.E) Error {
 }
 
 fn zpath(path: []const u8, buf: *[posix.PATH_MAX:0]u8) Error![*:0]const u8 {
+    assert(buf.len == posix.PATH_MAX);
     if (path.len >= buf.len) return error.NameTooLong;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
+    assert(buf[path.len] == 0);
     return buf;
 }
 
@@ -81,8 +86,11 @@ pub fn close(fd: fd_t) void {
 }
 
 pub fn pwriteAll(fd: fd_t, bytes: []const u8, offset: u64) Error!void {
+    assert(fd != -1);
     var done: usize = 0;
-    while (done < bytes.len) {
+    var spins: u32 = 0;
+    while (done < bytes.len) : (spins += 1) {
+        if (spins >= max_write_spins) return error.Unexpected;
         const pos = std.math.add(u64, offset, done) catch return error.Unexpected;
         const off_t = std.math.cast(posix.off_t, pos) orelse return error.Unexpected;
         const rc = system.pwrite(fd, bytes.ptr + done, bytes.len - done, off_t);
@@ -96,15 +104,20 @@ pub fn pwriteAll(fd: fd_t, bytes: []const u8, offset: u64) Error!void {
             else => |e| return fail(e),
         }
     }
+    assert(done == bytes.len);
 }
 
 pub fn ftruncate(fd: fd_t, len: u64) Error!void {
+    assert(fd != -1);
     const off_t = std.math.cast(posix.off_t, len) orelse return error.Unexpected;
-    while (true) switch (posix.errno(system.ftruncate(fd, off_t))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => |e| return fail(e),
-    };
+    for (0..max_eintr_retries) |_| {
+        switch (posix.errno(system.ftruncate(fd, off_t))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => |e| return fail(e),
+        }
+    }
+    return error.Unexpected;
 }
 
 pub fn size(fd: fd_t) Error!u64 {
@@ -146,8 +159,8 @@ pub fn pid() i32 {
 }
 
 pub fn monotonicNs() u64 {
-    var ts: posix.timespec = undefined;
-    _ = system.clock_gettime(.MONOTONIC, &ts);
+    var ts: posix.timespec = std.mem.zeroes(posix.timespec);
+    if (posix.errno(system.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
     const sec: u64 = @intCast(@max(0, ts.sec));
     const nsec: u64 = @intCast(@max(0, ts.nsec));
     return sec *| std.time.ns_per_s +| nsec;
@@ -157,8 +170,11 @@ test "a mapping larger than the address space reports OutOfMemory" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+
     try tmp.dir.writeFile(t.io, .{ .sub_path = "f", .data = "x" });
+
     const fd = try openat(tmp.dir.handle, "f", .read);
     defer close(fd);
-    try t.expectError(error.OutOfMemory, mmapRead(fd, std.math.maxInt(usize) / 2));
+
+    try t.expectError(error.OutOfMemory, mmapRead(fd, @divFloor(std.math.maxInt(usize), 2)));
 }
