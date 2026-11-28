@@ -135,7 +135,12 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         }
 
         fn applyFilter(l: *Self) void {
-            const out = l.arena.allocator().alloc(Item, l.rows.len) catch return;
+            const out = l.arena.allocator().alloc(Item, l.rows.len) catch {
+                l.visible = &.{};
+                l.selected = 0;
+                l.failed = true;
+                return;
+            };
             if (l.filter == .all) {
                 @memcpy(out, l.rows);
                 l.visible = out;
@@ -171,27 +176,49 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
 
         /// The scroll offset that brings the selection into a view `view_h`
         /// tall scrolled to `now`, once per reveal; null when it already shows.
-        pub fn takeScroll(l: *Self, now: f32, view_h: f32, row_h: f32) ?f32 {
+        pub fn takeScroll(l: *Self, vp: ScrollViewport) ?f32 {
             if (!l.reveal) return null;
             l.reveal = false;
-            const top = @as(f32, @floatFromInt(l.selected)) * row_h;
-            if (top < now) return top;
-            if (top + row_h > now + view_h) return top + row_h - view_h;
+            std.debug.assert(vp.row_h > 0);
+            std.debug.assert(vp.view_h >= 0);
+            const top = @as(f32, @floatFromInt(l.selected)) * vp.row_h;
+            if (top < vp.now) return top;
+            if (top + vp.row_h > vp.now + vp.view_h) return top + vp.row_h - vp.view_h;
             return null;
         }
     };
 }
 
+pub const ScrollViewport = struct {
+    now: f32,
+    view_h: f32,
+    row_h: f32,
+};
+
+pub const Viewport = struct {
+    offset: f32,
+    len: usize,
+    row_h: f32,
+    view_h: f32,
+    margin: usize,
+};
+
 pub const RowRange = struct { first: usize, end: usize };
 
 /// The rows a view `view_h` tall scrolled to `offset` shows, with `margin`
 /// rows either side so an overscroll never reveals a gap.
-pub fn rowsInView(offset: f32, len: usize, row_h: f32, view_h: f32, margin: usize) RowRange {
-    if (len == 0 or !(row_h > 0)) return .{ .first = 0, .end = 0 };
-    const top_f = if (std.math.isFinite(offset)) @max(0, @floor(offset / row_h)) else 0;
-    const len_f: f32 = @floatFromInt(len);
-    const top_row: usize = if (top_f >= len_f) len else @intFromFloat(top_f);
-    const view_f = if (std.math.isFinite(view_h)) @max(0, @ceil(view_h / row_h)) else len_f;
-    const in_view: usize = if (view_f >= len_f) len else @intFromFloat(view_f);
-    return .{ .first = @min(len, top_row -| margin), .end = @min(len, top_row +| in_view +| margin) };
+pub fn rowsInView(vp: Viewport) RowRange {
+    if (vp.len == 0 or !(vp.row_h > 0)) return .{ .first = 0, .end = 0 };
+    const top_f = if (std.math.isFinite(vp.offset)) @max(0, @floor(vp.offset / vp.row_h)) else 0;
+    const len_f: f32 = @floatFromInt(vp.len);
+    const top_row: usize = if (top_f >= len_f) vp.len else @intFromFloat(top_f);
+    const view_f = if (std.math.isFinite(vp.view_h)) @max(0, @ceil(vp.view_h / vp.row_h)) else len_f;
+    const in_view: usize = if (view_f >= len_f) vp.len else @intFromFloat(view_f);
+    const range: RowRange = .{
+        .first = @min(vp.len, top_row -| vp.margin),
+        .end = @min(vp.len, top_row +| in_view +| vp.margin),
+    };
+    std.debug.assert(range.first <= range.end);
+    std.debug.assert(range.end <= vp.len);
+    return range;
 }

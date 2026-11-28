@@ -127,7 +127,13 @@ fn resultList(p: anytype, c: *ui.Context) void {
     const view_h = metrics.list_height - 2 * metrics.row_padding;
     chrome.revealSelection(c, &p.list, box.id(), view_h);
     const visible = p.list.visible;
-    const shown = list.rowsInView(c.scroll.get(box.id()) orelse 0, visible.len, metrics.row_height, view_h, 2);
+    const shown = list.rowsInView(.{
+        .offset = c.scroll.get(box.id()) orelse 0,
+        .len = visible.len,
+        .row_h = metrics.row_height,
+        .view_h = view_h,
+        .margin = 2,
+    });
     chrome.rowSpacer(c, "above", shown.first);
     for (shown.first..shown.end) |i| rowView(p, c, i);
     chrome.rowSpacer(c, "below", visible.len - shown.end);

@@ -136,6 +136,8 @@ pub const FirstPage = struct {
 };
 
 fn imagePathIn(images: []const u8, buf: *[std.posix.PATH_MAX]u8, hash: []const u8, format: []const u8) ?[:0]const u8 {
+    std.debug.assert(images.len > 0);
+    std.debug.assert(format.len > 0);
     if (hash.len != 32) return null;
     return std.fmt.bufPrintSentinel(buf, "{s}/{s}.{s}", .{ images, &std.fmt.bytesToHex(hash[0..32].*, .lower), format }, 0) catch null;
 }
@@ -149,7 +151,9 @@ fn writeImageIn(images: []const u8, hash: []const u8, format: []const u8, bytes:
     const fd = std.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return error.ClipboardStore;
     var written: usize = 0;
-    while (written < bytes.len) {
+    var spins: u32 = 0;
+    while (written < bytes.len) : (spins += 1) {
+        if (spins > bytes.len + 64) break;
         const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);
         if (n < 0 and std.c.errno(n) == .INTR) continue;
         if (n <= 0) break;
@@ -254,9 +258,12 @@ pub const Store = struct {
 
     fn moveInlineImagesOut(s: *Store) !bool {
         var moved = false;
-        while (true) {
+        const max_migrations: u32 = 100_000;
+        var migrated: u32 = 0;
+        while (migrated < max_migrations) : (migrated += 1) {
             const stmt = try s.prepare("SELECT id, png FROM entries WHERE png IS NOT NULL AND length(png) > 0 LIMIT 1");
             defer _ = lite.sqlite3_finalize(stmt);
+
             if (lite.sqlite3_step(stmt) != lite.row) return moved;
             const id = lite.sqlite3_column_int64(stmt, 0);
             const png = columnBlob(stmt, 1);
@@ -267,12 +274,17 @@ pub const Store = struct {
             s.bumpGeneration();
             moved = true;
         }
+        return moved;
     }
 
     fn clearStrayFiles(s: *Store, dir_z: [:0]const u8) void {
         const dir = std.c.opendir(dir_z) orelse return;
         defer _ = std.c.closedir(dir);
-        while (std.c.readdir(dir)) |ent| {
+
+        const max_entries: u32 = 100_000;
+        var scanned: u32 = 0;
+        while (scanned < max_entries) : (scanned += 1) {
+            const ent = std.c.readdir(dir) orelse break;
             const name = std.mem.sliceTo(&ent.name, 0);
             const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse continue;
             const format = name[dot + 1 ..];
@@ -318,7 +330,8 @@ pub const Store = struct {
         // alone can exceed the budget, and it must not go with the rest.
         var total = s.int(stored_bytes_sql, .{}) orelse 0;
         var evicted: usize = 0;
-        while (total > @as(i64, @intCast(s.budget.bytes))) {
+        const max_evictions: usize = @as(usize, s.budget.entries) + 1024;
+        while (total > @as(i64, @intCast(s.budget.bytes)) and evicted < max_evictions) {
             const id = s.int("SELECT id FROM entries WHERE pinned_at IS NULL AND id != (SELECT max(id) FROM entries) ORDER BY kind != 'image', created_at LIMIT 1", .{}) orelse return;
             const est = s.int("SELECT length(CAST(text AS BLOB)) + coalesce(length(thumbnail), 0) + coalesce(length(png), 0) + stored_bytes FROM entries WHERE id = ?", .{id}) orelse 0;
             try s.removeWhere("id = ?", .{id}, defer_release);

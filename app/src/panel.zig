@@ -31,6 +31,10 @@ pub const Filter = enum {
     pub const primary = [_]Filter{ .all, .apps, .files, .folders };
     pub const dynamic = [_]Filter{ .pdfs, .images, .documents };
 
+    comptime {
+        std.debug.assert(primary.len + dynamic.len == std.enums.values(Filter).len);
+    }
+
     pub fn title(f: Filter) []const u8 {
         return switch (f) {
             .all => "All",
@@ -304,9 +308,11 @@ pub const Panel = struct {
         if (p.retention_seconds <= 0 or p.field.text().len == 0) return p.forgetSearch();
         const gpa = p.list.arena.child_allocator;
         p.retained_search.query.clearRetainingCapacity();
-        p.retained_search.query.appendSlice(gpa, p.field.text()) catch {};
+        p.retained_search.query.appendSlice(gpa, p.field.text()) catch return p.forgetSearch();
         p.retained_search.path.clearRetainingCapacity();
-        if (p.list.selection()) |row| p.retained_search.path.appendSlice(gpa, row.path) catch {};
+        if (p.list.selection()) |row| p.retained_search.path.appendSlice(gpa, row.path) catch {
+            p.retained_search.path.clearRetainingCapacity();
+        };
         p.retained_search.filter = p.list.filter;
         p.retained_search.hidden_at = now;
     }
@@ -316,7 +322,7 @@ pub const Panel = struct {
         if (p.retention_seconds <= 0 or (p.field.text().len == 0 and l.filter == .all and l.selected == 0)) return p.forgetBoard();
         const gpa = p.list.arena.child_allocator;
         p.retained_board.query.clearRetainingCapacity();
-        p.retained_board.query.appendSlice(gpa, p.field.text()) catch {};
+        p.retained_board.query.appendSlice(gpa, p.field.text()) catch return p.forgetBoard();
         p.retained_board.filter = l.filter;
         p.retained_board.selected_id = if (l.selection()) |e| e.id else null;
         p.retained_board.hidden_at = now;
@@ -750,25 +756,32 @@ pub const Panel = struct {
         const a = p.list.allocator();
         const out = a.alloc(search.Row, p.base_rows.len + p.web.items.len + engine_count) catch return p.base_rows;
         @memcpy(out[0..p.base_rows.len], p.base_rows);
-        for (p.web.items, p.base_rows.len..) |s, i| out[i] = .{
-            .kind = .web,
-            .title = s,
-            .subtitle = "google.com",
-            .path = search.webSearchUrl(a, s) catch "",
-            .score = 0,
-            .suggestion = true,
-        };
-        if (engines) for (search.web_engines, p.base_rows.len + p.web.items.len..) |e, i| {
-            out[i] = .{
+        var n: usize = p.base_rows.len;
+        for (p.web.items) |s| {
+            const url = search.webSearchUrl(a, s) catch continue;
+            out[n] = .{
+                .kind = .web,
+                .title = s,
+                .subtitle = "google.com",
+                .path = url,
+                .score = 0,
+                .suggestion = true,
+            };
+            n += 1;
+        }
+        if (engines) for (search.web_engines) |e| {
+            const url = search.engineUrl(a, e, query) catch continue;
+            out[n] = .{
                 .kind = .web,
                 .title = e.title,
                 .subtitle = e.host,
-                .path = search.engineUrl(a, e, query) catch "",
+                .path = url,
                 .score = 0,
                 .engine = true,
             };
+            n += 1;
         };
-        return out;
+        return out[0..n];
     }
 
     pub fn filterOptions(p: *const Panel, buf: *[Filter.primary.len + Filter.dynamic.len]Filter) []const Filter {

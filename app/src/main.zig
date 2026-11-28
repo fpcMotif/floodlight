@@ -24,8 +24,34 @@ const entrance_alpha = 0.01;
 const compact_next_ms = 2000;
 const compact_idle_ms = 60 * 60 * 1000;
 const prune_ms = 60 * 60 * 1000;
+const paste_poll_ms = 15;
+const paste_settle_ms = 80;
+const max_paste_tries: u8 = 40;
+const max_suggest_slots = 16;
+const max_suggest_query_bytes = 256;
 
 const AppShell = struct {
+    const PastePhase = enum { idle, activating, settling };
+
+    const CompactJob = struct {
+        app: *AppShell = undefined,
+        images: []const u8 = "",
+        job: clipboard.Compaction = undefined,
+        avif_bytes: ?usize = null,
+    };
+
+    const SuggestSlot = struct {
+        app: *AppShell = undefined,
+        seq: u64 = 0,
+        len: u16 = 0,
+        in_use: bool = false,
+        buf: [max_suggest_query_bytes]u8 = undefined,
+
+        fn query(slot: *const SuggestSlot) []const u8 {
+            return slot.buf[0..slot.len];
+        }
+    };
+
     app: *nanoui.App = undefined,
     catalog: search.Catalog,
     store: clipboard.Store = undefined,
@@ -36,6 +62,18 @@ const AppShell = struct {
     guide_icon: ?[]u8 = null,
     drag: ?*mac.FileDragSource = null,
     compacting: bool = false,
+    compact_job: CompactJob = .{},
+    suggest_slots: [max_suggest_slots]SuggestSlot = @splat(.{}),
+    suggest_next: usize = 0,
+    pending_menu: ?clipboard.Entry = null,
+    paste_phase: PastePhase = .idle,
+    paste_pid: i32 = 0,
+    paste_tries: u8 = 0,
+    paste_timer_armed: bool = false,
+    search_wake_pending: std.atomic.Value(bool) = .init(false),
+    icons_wake_pending: std.atomic.Value(bool) = .init(false),
+    panel_apply_pending: std.atomic.Value(bool) = .init(false),
+    grant_flush_pending: std.atomic.Value(bool) = .init(false),
     memory_step: u32 = 0,
     latency: ?*latency_probe.State = null,
     latency_session: bool = false,
@@ -93,7 +131,7 @@ const AppShell = struct {
         switch (out.paste) {
             .none => {},
             .prompt_accessibility => mac.promptAccessibility(),
-            .deliver => |pid| if (!mac.deliverPaste(pid)) std.log.err("paste: ⌘V not delivered to pid {d}", .{pid}),
+            .deliver => |pid| s.beginPaste(pid),
         }
         if (out.release_idle) {
             s.releaseIdle();
@@ -101,8 +139,81 @@ const AppShell = struct {
         }
         if (out.entrance_timer) nanoui.App.after(entrance_timeout_ms, s, entranceTimedOut);
         if (out.expiry_ms) |ms| nanoui.App.after(ms, s, expireRetention);
-        if (out.actions_menu) |e| s.actionsMenu(e);
+        if (out.actions_menu) |e| {
+            s.pending_menu = e;
+            nanoui.App.after(0, s, openActionsMenu);
+        }
         if (out.redraw) s.panel_window.redraw();
+    }
+
+    fn beginPaste(s: *AppShell, pid: i32) void {
+        if (pid <= 0 or !mac.activateProcess(pid)) {
+            std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
+            s.paste_phase = .idle;
+            s.paste_pid = 0;
+            return;
+        }
+        s.paste_pid = pid;
+        s.paste_tries = 0;
+        const active = mac.isProcessActive(pid) orelse {
+            std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
+            s.paste_phase = .idle;
+            s.paste_pid = 0;
+            return;
+        };
+        if (active) {
+            s.paste_phase = .settling;
+            if (!s.paste_timer_armed) {
+                s.paste_timer_armed = true;
+                nanoui.App.after(paste_settle_ms, s, pasteStep);
+            }
+            return;
+        }
+        s.paste_phase = .activating;
+        if (!s.paste_timer_armed) {
+            s.paste_timer_armed = true;
+            nanoui.App.after(paste_poll_ms, s, pasteStep);
+        }
+    }
+
+    fn pasteStep(ctx: ?*anyopaque) callconv(.c) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.paste_timer_armed = false;
+        const pid = s.paste_pid;
+        switch (s.paste_phase) {
+            .idle => return,
+            .activating => {
+                std.debug.assert(pid > 0);
+                const active = mac.isProcessActive(pid) orelse {
+                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
+                    s.paste_phase = .idle;
+                    s.paste_pid = 0;
+                    return;
+                };
+                if (active) {
+                    s.paste_phase = .settling;
+                    s.paste_timer_armed = true;
+                    nanoui.App.after(paste_settle_ms, s, pasteStep);
+                    return;
+                }
+                s.paste_tries += 1;
+                if (s.paste_tries >= max_paste_tries) {
+                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
+                    s.paste_phase = .idle;
+                    s.paste_pid = 0;
+                    return;
+                }
+                s.paste_timer_armed = true;
+                nanoui.App.after(paste_poll_ms, s, pasteStep);
+            },
+            .settling => {
+                s.paste_phase = .idle;
+                s.paste_pid = 0;
+                if (!mac.postPasteKeystroke()) {
+                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
+                }
+            },
+        }
     }
 
     fn hotKey(ctx: ?*anyopaque, which: mac.HotKey) void {
@@ -135,20 +246,24 @@ const AppShell = struct {
     }
 
     fn searchWake(ctx: ?*anyopaque) void {
-        objc.dispatchMain(ctx, searchLanded);
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.search_wake_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, searchLanded);
     }
 
     fn searchLanded(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.search_wake_pending.store(false, .release);
         s.apply(s.shell.pollSearch());
     }
 
     fn iconsWake(ctx: ?*anyopaque) void {
-        objc.dispatchMain(ctx, iconsLanded);
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.icons_wake_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, iconsLanded);
     }
 
     fn iconsLanded(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.icons_wake_pending.store(false, .release);
         s.apply(s.shell.pollIcons());
     }
 
@@ -168,11 +283,13 @@ const AppShell = struct {
     }
 
     fn onRequest(ctx: ?*anyopaque) void {
-        objc.dispatchMain(ctx, applyPanel);
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.panel_apply_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, applyPanel);
     }
 
     fn applyPanel(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.panel_apply_pending.store(false, .release);
         if (s.latency_session) latency_probe.Runner(AppShell).applyBegin(s);
         s.apply(s.shell.applyPending());
         if (s.latency_session) latency_probe.Runner(AppShell).applyEnd(s);
@@ -232,6 +349,14 @@ const AppShell = struct {
         if (s.shell.isHidden() and s.shell.panel.nextExpiryMs() == null) s.releaseIdle();
     }
 
+    fn openActionsMenu(ctx: ?*anyopaque) callconv(.c) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        const e = s.pending_menu orelse return;
+        s.pending_menu = null;
+        if (s.shell.isHidden()) return;
+        s.actionsMenu(e);
+    }
+
     fn actionsMenu(s: *AppShell, e: clipboard.Entry) void {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -249,26 +374,14 @@ const AppShell = struct {
         s.apply(s.shell.captureTick());
     }
 
-    const CompactJob = struct {
-        app: *AppShell,
-        images: []const u8,
-        job: clipboard.Compaction,
-        avif_bytes: ?usize = null,
-    };
-
     fn compactTick(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
         if (!s.shell.isHidden() or s.compacting) return nanoui.App.after(compact_next_ms, s, compactTick);
         const job = s.store.nextCompaction(clipboard.wallClock()) orelse return nanoui.App.after(compact_idle_ms, s, compactTick);
-        const state = gpa.create(CompactJob) catch {
-            std.log.err("clipboard compaction: out of memory", .{});
-            return nanoui.App.after(compact_idle_ms, s, compactTick);
-        };
-        state.* = .{ .app = s, .images = s.store.images, .job = job };
+        s.compact_job = .{ .app = s, .images = s.store.images, .job = job, .avif_bytes = null };
         s.compacting = true;
-        const th = std.Thread.spawn(.{}, compactWorker, .{state}) catch |err| {
+        const th = std.Thread.spawn(.{}, compactWorker, .{&s.compact_job}) catch |err| {
             s.compacting = false;
-            gpa.destroy(state);
             std.log.err("clipboard compaction: no worker thread: {s}", .{@errorName(err)});
             return nanoui.App.after(compact_idle_ms, s, compactTick);
         };
@@ -285,9 +398,9 @@ const AppShell = struct {
     fn compactionLanded(ctx: ?*anyopaque) callconv(.c) void {
         const state: *CompactJob = @ptrCast(@alignCast(ctx));
         const s = state.app;
+        std.debug.assert(state == &s.compact_job);
         const job = state.job;
         const avif_bytes = state.avif_bytes;
-        gpa.destroy(state);
         s.compacting = false;
         s.store.finishCompaction(job, avif_bytes);
         nanoui.App.after(compact_next_ms, s, compactTick);
@@ -299,49 +412,48 @@ const AppShell = struct {
         s.apply(s.shell.pruneClipboard());
     }
 
-    const SuggestRequest = struct {
-        app: *AppShell,
-        seq: u64,
-        query: []u8,
-    };
-
     fn onSuggest(ctx: ?*anyopaque, seq: u64, query: []const u8) void {
+        if (seq == 0 or query.len == 0 or query.len > max_suggest_query_bytes) return;
         const s: *AppShell = @ptrCast(@alignCast(ctx));
-        const q_copy = gpa.dupe(u8, query) catch return;
-        const req = gpa.create(SuggestRequest) catch {
-            gpa.free(q_copy);
-            return;
-        };
-        req.* = .{ .app = s, .seq = seq, .query = q_copy };
-        nanoui.App.after(suggest_debounce_ms, req, sendSuggest);
+        var found: ?*SuggestSlot = null;
+        for (0..max_suggest_slots) |offset| {
+            const idx = (s.suggest_next + offset) % max_suggest_slots;
+            if (!s.suggest_slots[idx].in_use) {
+                found = &s.suggest_slots[idx];
+                s.suggest_next = (idx + 1) % max_suggest_slots;
+                break;
+            }
+        }
+        const slot = found orelse return;
+        slot.app = s;
+        slot.seq = seq;
+        slot.len = @intCast(query.len);
+        slot.in_use = true;
+        @memcpy(slot.buf[0..query.len], query);
+        nanoui.App.after(suggest_debounce_ms, slot, sendSuggest);
     }
 
     fn sendSuggest(ctx: ?*anyopaque) callconv(.c) void {
-        const req: *SuggestRequest = @ptrCast(@alignCast(ctx));
-        const s = req.app;
-        if (!s.shell.shouldSendSuggest(req.seq)) {
-            gpa.free(req.query);
-            gpa.destroy(req);
+        const slot: *SuggestSlot = @ptrCast(@alignCast(ctx));
+        const s = slot.app;
+        if (!s.shell.shouldSendSuggest(slot.seq)) {
+            slot.in_use = false;
             return;
         }
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const url = search.webSuggestUrl(arena.allocator(), std.mem.trim(u8, req.query, " \t\r\n")) catch {
-            gpa.free(req.query);
-            gpa.destroy(req);
+        const url = search.webSuggestUrl(arena.allocator(), std.mem.trim(u8, slot.query(), " \t\r\n")) catch {
+            slot.in_use = false;
             return;
         };
-        nanoui.http.fetch(gpa, .{ .url = url }, req, receiveSuggest);
+        nanoui.http.fetch(gpa, .{ .url = url }, slot, receiveSuggest);
     }
 
-    fn receiveSuggest(req: *SuggestRequest, res: nanoui.http.Response) void {
-        defer {
-            gpa.free(req.query);
-            gpa.destroy(req);
-        }
+    fn receiveSuggest(slot: *SuggestSlot, res: nanoui.http.Response) void {
+        defer slot.in_use = false;
         if (res.err.len > 0 or res.status != 200) return;
-        const s = req.app;
-        s.apply(s.shell.receiveSuggestions(req.seq, req.query, res.body));
+        const s = slot.app;
+        s.apply(s.shell.receiveSuggestions(slot.seq, slot.query(), res.body));
     }
 
     fn ensureGuideWindow(s: *AppShell) ?*nanoui.Window {
@@ -404,11 +516,13 @@ const AppShell = struct {
     }
 
     fn onGrantRequest(ctx: ?*anyopaque) void {
-        objc.dispatchMain(ctx, flushGrant);
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.grant_flush_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, flushGrant);
     }
 
     fn flushGrant(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.grant_flush_pending.store(false, .release);
         s.applyGrant(s.grant.applyPending());
     }
 
@@ -423,59 +537,38 @@ const AppShell = struct {
     }
 };
 
-pub fn main(init: std.process.Init) !void {
-    const t_launch0 = latency_probe.nowNs();
-    const home = init.environ_map.get("HOME") orelse return error.NoHome;
-    const support = try std.fs.path.join(gpa, &.{ home, "Library/Application Support/Nanospot" });
-    defer gpa.free(support);
-    try std.Io.Dir.cwd().createDirPath(init.io, support);
+const StartupTimings = struct {
+    index_open_ns: u64,
+    app_scan_ns: u64,
+    clipboard_open_ns: u64,
+};
+
+fn openCatalogAndStore(
+    shell: *AppShell,
+    io: std.Io,
+    home: []const u8,
+    support: []const u8,
+    images_path: []const u8,
+    scratch_images: []const u8,
+    headless: bool,
+) !StartupTimings {
     const index_path = try std.fs.path.joinZ(gpa, &.{ support, "names.flix" });
     defer gpa.free(index_path);
 
-    const t_app_init0 = latency_probe.nowNs();
-    const app = try nanoui.App.create(init, .{ .name = "Nanospot", .quit_on_last_window_closed = false });
-    defer app.destroy();
-    mac.becomeAccessory(app.nsapp);
-    const app_init_ns = latency_probe.nowNs() -| t_app_init0;
-    // Snapshots and hidden runs draw the panel and touch nothing else: no
-    // hotkey, no System Settings, no scan of the home folder, no history on disk.
-    const headless = app.flags.hidden or app.flags.snapshot != null;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const memory_session = memory_probe.hasFlag(args, memory_probe.session_flag);
-    const memory_seed = memory_probe.hasFlag(args, memory_probe.seed_flag);
-    const latency_session = memory_probe.hasFlag(args, latency_probe.session_flag);
-    const latency_rounds = if (latency_session) latency_probe.resolveRoundsOrExit() else latency_probe.default_rounds;
-    const frame_latency_override = if (latency_session) latency_probe.resolveFrameLatencyOrExit() else null;
-
-    const shell = try gpa.create(AppShell);
-    defer gpa.destroy(shell);
-    shell.* = .{ .app = app, .catalog = .{ .gpa = gpa }, .latency_session = latency_session };
-    if (latency_session) {
-        const lat = try gpa.create(latency_probe.State);
-        lat.initInPlace(latency_rounds, memory_probe.hasFlag(args, latency_probe.open_flag));
-        shell.latency = lat;
-    }
-    defer if (shell.latency) |lat| gpa.destroy(lat);
-    defer shell.catalog.deinit();
-    defer if (shell.guide_icon) |p| gpa.free(p);
     const t_index0 = latency_probe.nowNs();
     try shell.catalog.openIndex(index_path, home);
     const index_open_ns = latency_probe.nowNs() -| t_index0;
+
     const t_apps0 = latency_probe.nowNs();
-    for (search.app_folders) |f| try search.scanApps(&shell.catalog, init.io, f);
+    for (search.app_folders) |f| try search.scanApps(&shell.catalog, io, f);
     const user_apps = try std.fs.path.join(gpa, &.{ home, "Applications" });
     defer gpa.free(user_apps);
-    try search.scanApps(&shell.catalog, init.io, user_apps);
+    try search.scanApps(&shell.catalog, io, user_apps);
     const app_scan_ns = latency_probe.nowNs() -| t_apps0;
 
     const store_path = try std.fs.path.joinZ(gpa, &.{ support, "clipboard.sqlite3" });
     defer gpa.free(store_path);
-    const images_path = try std.fs.path.join(gpa, &.{ support, "clipboard-images" });
-    defer gpa.free(images_path);
-    const tmp = std.mem.trimEnd(u8, std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), "/");
-    const scratch_images = try std.fmt.allocPrint(gpa, "{s}/nanospot-{d}-images", .{ tmp, std.c.getpid() });
-    defer gpa.free(scratch_images);
-    defer std.Io.Dir.cwd().deleteTree(init.io, scratch_images) catch {};
+
     const t_clip_open0 = latency_probe.nowNs();
     shell.store = if (headless)
         try clipboard.Store.open(":memory:", scratch_images)
@@ -484,33 +577,19 @@ pub fn main(init: std.process.Init) !void {
             std.log.err("clipboard history: {s} at {s}; keeping this session's in memory", .{ @errorName(err), store_path });
             break :fallback try clipboard.Store.open(":memory:", scratch_images);
         };
-    const clipboard_open_ns = latency_probe.nowNs() -| t_clip_open0;
-    defer shell.store.close();
-    if (memory_seed) return memory_probe.seedMemoryHistory(gpa, &shell.store);
+    std.debug.assert(shell.store.images.len > 0);
+    return .{
+        .index_open_ns = index_open_ns,
+        .app_scan_ns = app_scan_ns,
+        .clipboard_open_ns = latency_probe.nowNs() -| t_clip_open0,
+    };
+}
 
-    var host = shell_mod.macHost(shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
-    if (latency_session) {
-        host.open = AppShell.timedOpen;
-        host.reveal = AppShell.timedReveal;
-    }
-    shell.shell.init(
-        gpa,
-        &shell.catalog,
-        &shell.store,
-        host,
-    );
-    defer shell.shell.deinit();
-    if (!headless) {
-        shell.catalog.startWorker(init.io, .{ .ctx = shell, .wake = AppShell.searchWake });
-        shell.shell.startIconWorker(init.io, .{ .ctx = shell, .wake = AppShell.iconsWake });
-        shell.shell.prefetchFrequentIcons();
-    }
-    if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
-        defer gpa.free(v);
-        if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")) {
-            shell.shell.panel.setWebSuggestionsEnabled(false);
-        }
-    }
+fn openPanelWindow(
+    shell: *AppShell,
+    app: *nanoui.App,
+    frame_latency_override: ?f32,
+) !u64 {
     const initial_height: f32 = if (app.flags.snapshot != null and app.flags.script.len > 0)
         metrics.expanded_height
     else
@@ -538,43 +617,122 @@ pub fn main(init: std.process.Init) !void {
         shell.shell.display_scale = @max(1, surface.scale);
         if (shell.latency) |lat| latency_probe.configureDisplayLink(lat, surface, frame_latency_override);
     }
-    const panel_window_ns = latency_probe.nowNs() -| t_panel0;
+    return latency_probe.nowNs() -| t_panel0;
+}
 
-    shell.grant = .{
-        .read_anchors = AppShell.grantAnchors,
-        .on_request = AppShell.onGrantRequest,
-        .ctx = shell,
-    };
+pub fn main(init: std.process.Init) !void {
+    const t_launch0 = latency_probe.nowNs();
+    const home = init.environ_map.get("HOME") orelse return error.NoHome;
+    const support = try std.fs.path.join(gpa, &.{ home, "Library/Application Support/Nanospot" });
+    defer gpa.free(support);
+    try std.Io.Dir.cwd().createDirPath(init.io, support);
+    const images_path = try std.fs.path.join(gpa, &.{ support, "clipboard-images" });
+    defer gpa.free(images_path);
 
-    var hotkeys_ns: u64 = 0;
+    const t_app_init0 = latency_probe.nowNs();
+    const app = try nanoui.App.create(init, .{ .name = "Nanospot", .quit_on_last_window_closed = false });
+    defer app.destroy();
+    mac.becomeAccessory(app.nsapp);
+    const app_init_ns = latency_probe.nowNs() -| t_app_init0;
+    // Snapshots and hidden runs draw the panel and touch nothing else: no
+    // hotkey, no System Settings, no scan of the home folder, no history on disk.
+    const headless = app.flags.hidden or app.flags.snapshot != null;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const memory_session = memory_probe.hasFlag(args, memory_probe.session_flag);
+    const memory_seed = memory_probe.hasFlag(args, memory_probe.seed_flag);
+    const latency_session = memory_probe.hasFlag(args, latency_probe.session_flag);
+    const latency_rounds = if (latency_session) latency_probe.resolveRoundsOrExit() else latency_probe.default_rounds;
+    const frame_latency_override = if (latency_session) latency_probe.resolveFrameLatencyOrExit() else null;
+
+    const shell = try gpa.create(AppShell);
+    defer gpa.destroy(shell);
+    shell.* = .{ .app = app, .catalog = .{ .gpa = gpa }, .latency_session = latency_session };
+    if (latency_session) {
+        const lat = try gpa.create(latency_probe.State);
+        lat.initInPlace(latency_rounds, memory_probe.hasFlag(args, latency_probe.open_flag));
+        shell.latency = lat;
+    }
+    defer if (shell.latency) |lat| gpa.destroy(lat);
+    defer shell.catalog.deinit();
+    defer if (shell.guide_icon) |p| gpa.free(p);
+
+    const tmp = std.mem.trimEnd(u8, std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), "/");
+    const scratch_images = try std.fmt.allocPrint(gpa, "{s}/nanospot-{d}-images", .{ tmp, std.c.getpid() });
+    defer gpa.free(scratch_images);
+    defer std.Io.Dir.cwd().deleteTree(init.io, scratch_images) catch {};
+
+    const startup = try openCatalogAndStore(shell, init.io, home, support, images_path, scratch_images, headless);
+    defer shell.store.close();
+    if (memory_seed) return memory_probe.seedMemoryHistory(gpa, &shell.store);
+
+    var host = shell_mod.macHost(shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
+    if (latency_session) {
+        host.open = AppShell.timedOpen;
+        host.reveal = AppShell.timedReveal;
+    }
+    shell.shell.init(gpa, &shell.catalog, &shell.store, host);
+    defer shell.shell.deinit();
+    configureShellWorkers(shell, init.io, headless);
+
+    const panel_window_ns = try openPanelWindow(shell, app, frame_latency_override);
+    shell.grant = .{ .read_anchors = AppShell.grantAnchors, .on_request = AppShell.onGrantRequest, .ctx = shell };
+    const hotkeys_ns = try startInteractiveSession(shell, headless, memory_session, latency_session);
+    recordLaunchTimings(shell, app_init_ns, startup, panel_window_ns, hotkeys_ns, latency_probe.nowNs() -| t_launch0);
+    try app.run();
+    std.debug.assert(headless);
+}
+
+fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
     if (!headless) {
-        const t_hotkeys0 = latency_probe.nowNs();
-        try mac.registerHotKeys(shell, AppShell.hotKey);
-        hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;
-        shell.shell.syncPasteboardCount();
-        nanoui.App.after(clipboard_poll_ms, shell, AppShell.captureTick);
-        nanoui.App.after(compact_next_ms, shell, AppShell.compactTick);
-        nanoui.App.after(prune_ms, shell, AppShell.pruneTick);
-        if (memory_session) {
-            nanoui.App.after(0, shell, memory_probe.Runner(AppShell).launched);
-        } else if (latency_session) {
-            nanoui.App.after(0, shell, latency_probe.Runner(AppShell).launched);
-        } else {
-            shell.applyGrant(shell.grant.begin(mac.fullDiskAccessGranted()));
-            nanoui.App.after(0, shell, AppShell.launched);
+        shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
+        shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
+        shell.shell.prefetchFrequentIcons();
+    }
+    if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
+        defer gpa.free(v);
+        if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")) {
+            shell.shell.panel.setWebSuggestionsEnabled(false);
         }
     }
-    if (shell.latency) |lat| {
-        lat.index_entries = if (shell.catalog.files) |*fi| if (fi.view()) |v| v.count() else 0 else 0;
-        lat.launch = .{
-            .app_init_ns = app_init_ns,
-            .index_open_ns = index_open_ns,
-            .app_scan_ns = app_scan_ns,
-            .clipboard_open_ns = clipboard_open_ns,
-            .panel_window_ns = panel_window_ns,
-            .hotkeys_ns = hotkeys_ns,
-            .total_ns = latency_probe.nowNs() -| t_launch0,
-        };
+}
+
+fn recordLaunchTimings(
+    shell: *AppShell,
+    app_init_ns: u64,
+    startup: StartupTimings,
+    panel_window_ns: u64,
+    hotkeys_ns: u64,
+    total_ns: u64,
+) void {
+    const lat = shell.latency orelse return;
+    lat.index_entries = if (shell.catalog.files) |*fi| if (fi.view()) |v| v.count() else 0 else 0;
+    lat.launch = .{
+        .app_init_ns = app_init_ns,
+        .index_open_ns = startup.index_open_ns,
+        .app_scan_ns = startup.app_scan_ns,
+        .clipboard_open_ns = startup.clipboard_open_ns,
+        .panel_window_ns = panel_window_ns,
+        .hotkeys_ns = hotkeys_ns,
+        .total_ns = total_ns,
+    };
+}
+
+fn startInteractiveSession(shell: *AppShell, headless: bool, memory_session: bool, latency_session: bool) !u64 {
+    if (headless) return 0;
+    const t_hotkeys0 = latency_probe.nowNs();
+    try mac.registerHotKeys(shell, AppShell.hotKey);
+    const hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;
+    shell.shell.syncPasteboardCount();
+    nanoui.App.after(clipboard_poll_ms, shell, AppShell.captureTick);
+    nanoui.App.after(compact_next_ms, shell, AppShell.compactTick);
+    nanoui.App.after(prune_ms, shell, AppShell.pruneTick);
+    if (memory_session) {
+        nanoui.App.after(0, shell, memory_probe.Runner(AppShell).launched);
+    } else if (latency_session) {
+        nanoui.App.after(0, shell, latency_probe.Runner(AppShell).launched);
+    } else {
+        shell.applyGrant(shell.grant.begin(mac.fullDiskAccessGranted()));
+        nanoui.App.after(0, shell, AppShell.launched);
     }
-    try app.run();
+    return hotkeys_ns;
 }

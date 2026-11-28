@@ -4,6 +4,7 @@ const search = @import("../search.zig");
 
 pub const ttl: f64 = 5 * 60;
 pub const min_bytes = 2;
+pub const max_entries = 32;
 
 pub const Entry = struct {
     query: []u8,
@@ -44,6 +45,14 @@ pub const Cache = struct {
                 continue;
             }
             i += 1;
+        }
+        while (c.entries.items.len >= max_entries) {
+            var oldest_idx: usize = 0;
+            for (c.entries.items[1..], 1..) |entry, idx| {
+                if (entry.fetched_at < c.entries.items[oldest_idx].fetched_at) oldest_idx = idx;
+            }
+            freeEntry(gpa, c.entries.items[oldest_idx]);
+            _ = c.entries.swapRemove(oldest_idx);
         }
         const kept = nonEmpty(items);
         const q_copy = gpa.dupe(u8, query) catch return;
@@ -134,7 +143,10 @@ pub const State = struct {
         s.seq += 1;
         s.pending_seq = s.seq;
         s.pending_query.clearRetainingCapacity();
-        s.pending_query.appendSlice(gpa, text) catch {};
+        s.pending_query.appendSlice(gpa, text) catch {
+            s.cancel();
+            return 0;
+        };
         return s.pending_seq;
     }
 

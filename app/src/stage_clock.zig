@@ -107,12 +107,15 @@ pub fn summarize(samples: []u64) Summary {
     if (samples.len == 0) return .{ .runs = 0, .p50_ns = 0, .p99_ns = 0, .max_ns = 0 };
     std.sort.pdq(u64, samples, {}, std.sort.asc(u64));
     const n = samples.len;
-    return .{
+    const sum: Summary = .{
         .runs = n,
-        .p50_ns = samples[n / 2],
-        .p99_ns = samples[@min(n - 1, n * 99 / 100)],
+        .p50_ns = samples[@divFloor(n, 2)],
+        .p99_ns = samples[@min(n - 1, @divFloor(n * 99, 100))],
         .max_ns = samples[n - 1],
     };
+    std.debug.assert(sum.p50_ns <= sum.p99_ns);
+    std.debug.assert(sum.p99_ns <= sum.max_ns);
+    return sum;
 }
 
 const t = std.testing;

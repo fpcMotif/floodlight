@@ -169,6 +169,11 @@ pub const LaunchTimings = struct {
 const queries = [_][]const u8{ "a", "s", "c", "m", "t", "p", "n", "f", "d", "r" };
 
 const max_presented_slots: usize = max_rounds * std.enums.values(FrameMetric).len;
+const max_watch_slots: usize = 64;
+
+comptime {
+    std.debug.assert(max_presented_slots == 120);
+}
 
 const PresentedSlot = struct {
     presented_time_bits: std.atomic.Value(u64) = .init(0),
@@ -177,19 +182,25 @@ const PresentedSlot = struct {
     fn reset(slot: *PresentedSlot) void {
         slot.presented_time_bits.store(0, .monotonic);
         slot.handler_fired.store(false, .monotonic);
+        std.debug.assert(!slot.handler_fired.load(.monotonic));
     }
 
     fn read(slot: *const PresentedSlot) struct { fired: bool, presented_time: f64 } {
         const fired = slot.handler_fired.load(.acquire);
         const bits = slot.presented_time_bits.load(.acquire);
-        return .{ .fired = fired, .presented_time = @bitCast(bits) };
+        const presented_time: f64 = @bitCast(bits);
+        std.debug.assert(!std.math.isNan(presented_time));
+        return .{ .fired = fired, .presented_time = presented_time };
     }
 };
 
 fn onDrawablePresented(slot: *PresentedSlot, drawable: objc.Object) void {
+    std.debug.assert(!slot.handler_fired.load(.monotonic));
     const presented_time = objc.msg(f64, drawable, "presentedTime", .{});
-    slot.presented_time_bits.store(@bitCast(presented_time), .release);
+    const clean_time: f64 = if (std.math.isFinite(presented_time)) presented_time else 0;
+    slot.presented_time_bits.store(@bitCast(clean_time), .release);
     slot.handler_fired.store(true, .release);
+    std.debug.assert(slot.handler_fired.load(.monotonic));
 }
 
 const PendingDisplay = struct {
@@ -202,8 +213,23 @@ const PendingDisplay = struct {
     slot: ?*PresentedSlot,
 };
 
-pub fn displaySource(runs: usize, display_runs: usize, fallback_runs: u32) []const u8 {
+pub const DisplaySample = struct {
+    metric: FrameMetric,
+    total_ns: u64,
+    now_media: f64,
+    target_media: f64,
+    presented_time: f64,
+    refresh_hz: f32,
+};
+
+const WatchSlot = struct {
+    shell: ?*anyopaque = null,
+    generation: u32 = 0,
+};
+
+pub fn displaySource(runs: usize, display_runs: u32, fallback_runs: u32) []const u8 {
     std.debug.assert(display_runs + fallback_runs <= runs);
+    std.debug.assert(runs == 0 or display_runs + fallback_runs == runs);
     if (runs == 0) return "none";
     if (fallback_runs == 0) return "presented";
     if (display_runs == 0) return "at_target_fallback";
@@ -231,11 +257,13 @@ pub const State = struct {
     frame_at_display_counts: [std.enums.values(FrameMetric).len]usize = @splat(0),
     frame_at_display: [std.enums.values(FrameMetric).len][max_rounds]u64 = undefined,
     frame_missed: [std.enums.values(FrameMetric).len]u32 = @splat(0),
-    frame_display_runs: [std.enums.values(FrameMetric).len]usize = @splat(0),
+    frame_display_runs: [std.enums.values(FrameMetric).len]u32 = @splat(0),
     frame_display_fallback: [std.enums.values(FrameMetric).len]u32 = @splat(0),
     frame_handler_nonzero: [std.enums.values(FrameMetric).len]u32 = @splat(0),
     presented_slots: [max_presented_slots]PresentedSlot = @splat(.{}),
     presented_slot_next: usize = 0,
+    watch_slots: [max_watch_slots]WatchSlot = @splat(.{}),
+    watch_next: usize = 0,
     default_frame_latency: f32 = 0,
     preferred_frame_latency: f32 = 0,
     refresh_hz: f32 = 60,
@@ -286,20 +314,20 @@ pub const State = struct {
         st.frame_at_target_counts[i] = k + 1;
     }
 
-    fn recordDisplay(st: *State, m: FrameMetric, total_ns: u64, now_media: f64, target_media: f64, presented_time: f64, refresh_hz: f32) void {
+    fn recordDisplay(st: *State, s: DisplaySample) void {
         std.debug.assert(st.rounds > 0);
         std.debug.assert(st.rounds <= max_rounds);
-        std.debug.assert(refresh_hz > 0);
-        const i = @backingInt(m);
+        std.debug.assert(s.refresh_hz > 0);
+        const i = @backingInt(s.metric);
         const k = st.frame_at_display_counts[i];
         if (k >= st.rounds) return;
-        if (presented_time > 0) {
+        if (s.presented_time > 0) {
             st.frame_display_runs[i] += 1;
-            if (isMissedFrame(presented_time, target_media, refresh_hz)) st.frame_missed[i] += 1;
-            st.frame_at_display[i][k] = addLagNs(total_ns, presented_time - now_media);
+            if (isMissedFrame(s.presented_time, s.target_media, s.refresh_hz)) st.frame_missed[i] += 1;
+            st.frame_at_display[i][k] = addLagNs(s.total_ns, s.presented_time - s.now_media);
         } else {
             st.frame_display_fallback[i] += 1;
-            st.frame_at_display[i][k] = addLagNs(total_ns, target_media - now_media);
+            st.frame_at_display[i][k] = addLagNs(s.total_ns, s.target_media - s.now_media);
         }
         st.frame_at_display_counts[i] = k + 1;
     }
@@ -333,6 +361,18 @@ pub const State = struct {
 
 pub fn Runner(comptime Shell: type) type {
     return struct {
+        const DisplayReport = struct {
+            name: []const u8,
+            refresh_hz: f32,
+            handed: []u64,
+            at_target: []u64,
+            at_display: []u64,
+            missed: u32,
+            display_runs: u32,
+            fallback_runs: u32,
+            handler_nonzero: u32,
+        };
+
         fn state(s: *Shell) *State {
             std.debug.assert(s.latency != null);
             return s.latency.?;
@@ -416,6 +456,8 @@ pub fn Runner(comptime Shell: type) type {
             const pending = st.pending_display orelse return;
             st.pending_display = null;
             defer objc.release(pending.drawable);
+
+            std.debug.assert(pending.refresh_hz > 0);
             var target = pending.target_media;
             if (target == 0) {
                 if (s.panel_window.surface) |surface| {
@@ -434,7 +476,15 @@ pub fn Runner(comptime Shell: type) type {
             }
             const direct_time = objc.msg(f64, pending.drawable, "presentedTime", .{});
             const presented_time = if (handler_time > 0) handler_time else direct_time;
-            st.recordDisplay(pending.metric, pending.total_ns, pending.now_media, target, presented_time, pending.refresh_hz);
+            st.recordDisplay(.{
+                .metric = pending.metric,
+                .total_ns = pending.total_ns,
+                .now_media = pending.now_media,
+                .target_media = target,
+                .presented_time = presented_time,
+                .refresh_hz = pending.refresh_hz,
+            });
+            std.debug.assert(st.pending_display == null);
         }
 
         pub fn switchResized(s: *Shell) void {
@@ -522,18 +572,17 @@ pub fn Runner(comptime Shell: type) type {
         fn armWatchIfWaiting(s: *Shell) void {
             const st = state(s);
             if (st.waiting == null) return;
-            const tag = std.heap.c_allocator.create(Watch) catch return;
-            tag.* = .{ .shell = s, .generation = st.generation };
-            nanoui.App.after(frame_timeout_ms, tag, timedOut);
+            const slot = &st.watch_slots[st.watch_next % max_watch_slots];
+            st.watch_next +%= 1;
+            slot.* = .{ .shell = s, .generation = st.generation };
+            nanoui.App.after(frame_timeout_ms, slot, timedOut);
         }
 
-        const Watch = struct { shell: *Shell, generation: u32 };
-
         fn timedOut(ctx: ?*anyopaque) callconv(.c) void {
-            const tag: *Watch = @ptrCast(@alignCast(ctx));
-            const s = tag.shell;
-            const generation = tag.generation;
-            std.heap.c_allocator.destroy(tag);
+            const slot: *WatchSlot = @ptrCast(@alignCast(ctx));
+            const raw_shell = slot.shell orelse return;
+            const s: *Shell = @ptrCast(@alignCast(raw_shell));
+            const generation = slot.generation;
             const st = state(s);
             if (st.waiting == null or st.generation != generation) return;
             st.waiting = null;
@@ -546,7 +595,7 @@ pub fn Runner(comptime Shell: type) type {
             settlePendingDisplay(s);
             const st = state(s);
             const steps_per_round = 7;
-            const round = st.step / steps_per_round;
+            const round = @divFloor(st.step, steps_per_round);
             const step = st.step % steps_per_round;
             st.step += 1;
             if (round >= st.rounds) return finish(s);
@@ -622,59 +671,47 @@ pub fn Runner(comptime Shell: type) type {
             );
             for (std.enums.values(FrameMetric)) |m| {
                 const i = @backingInt(m);
-                printDisplay(
-                    @tagName(m),
-                    st.refresh_hz,
-                    st.frame_handed[i][0..st.frame_counts[i]],
-                    st.frame_at_target[i][0..st.frame_at_target_counts[i]],
-                    st.frame_at_display[i][0..st.frame_at_display_counts[i]],
-                    st.frame_missed[i],
-                    st.frame_display_runs[i],
-                    st.frame_display_fallback[i],
-                    st.frame_handler_nonzero[i],
-                );
+                printDisplay(&.{
+                    .name = @tagName(m),
+                    .refresh_hz = st.refresh_hz,
+                    .handed = st.frame_handed[i][0..st.frame_counts[i]],
+                    .at_target = st.frame_at_target[i][0..st.frame_at_target_counts[i]],
+                    .at_display = st.frame_at_display[i][0..st.frame_at_display_counts[i]],
+                    .missed = st.frame_missed[i],
+                    .display_runs = st.frame_display_runs[i],
+                    .fallback_runs = st.frame_display_fallback[i],
+                    .handler_nonzero = st.frame_handler_nonzero[i],
+                });
             }
+            finishLatencies(s, st);
+            std.debug.print(
+                "NANOSPOT_LATENCY done rounds={d} entries={d} timeouts={d} switch_decodes={d} kept_thumbs={d} kept_thumb_bytes={d}\n",
+                .{ st.rounds, st.index_entries, st.timeouts, st.switch_decodes, s.shell.icons.keptCount(), s.shell.icons.keptBytes() },
+            );
+            std.process.exit(0);
+        }
+
+        fn finishLatencies(s: *Shell, st: *State) void {
+            _ = s;
             printScalar(st.rounds, "summon_placed", st.scalar_samples[@backingInt(ScalarMetric.summon_placed)][0..st.scalar_counts[@backingInt(ScalarMetric.summon_placed)]]);
             printScalar(st.rounds, "summon_built", st.scalar_samples[@backingInt(ScalarMetric.summon_built)][0..st.scalar_counts[@backingInt(ScalarMetric.summon_built)]]);
             printScalar(st.rounds, "keystroke_files_shown", st.scalar_samples[@backingInt(ScalarMetric.keystroke_files_shown)][0..st.scalar_counts[@backingInt(ScalarMetric.keystroke_files_shown)]]);
             for (std.enums.values(FrameMetric)) |m| {
                 const i = @backingInt(m);
                 const n = st.frame_counts[i];
-                printFrame(
-                    st.rounds,
-                    @tagName(m),
-                    st.frame_total[i][0..n],
-                    st.frame_publish[i][0..n],
-                    st.frame_build[i][0..n],
-                    st.frame_present[i][0..n],
-                    m.budgetP99Us(),
-                );
+                printFrame(st.rounds, @tagName(m), st.frame_total[i][0..n], st.frame_publish[i][0..n], st.frame_build[i][0..n], st.frame_present[i][0..n], m.budgetP99Us());
             }
             for (std.enums.values(ActionMetric)) |m| {
                 const i = @backingInt(m);
                 const n = st.action_counts[i];
-                printAction(
-                    st.rounds,
-                    @tagName(m),
-                    st.action_total[i][0..n],
-                    st.action_publish[i][0..n],
-                    st.action_action[i][0..n],
-                    st.action_hide[i][0..n],
-                    st.action_handoff[i][0..n],
-                    m.budgetP99Us(),
-                );
+                printAction(st.rounds, @tagName(m), st.action_total[i][0..n], st.action_publish[i][0..n], st.action_action[i][0..n], st.action_hide[i][0..n], st.action_handoff[i][0..n], m.budgetP99Us());
             }
             printScalar(st.rounds, "switch_presence", st.scalar_samples[@backingInt(ScalarMetric.switch_presence)][0..st.scalar_counts[@backingInt(ScalarMetric.switch_presence)]]);
             printScalar(st.rounds, "switch_store_query", st.scalar_samples[@backingInt(ScalarMetric.switch_store_query)][0..st.scalar_counts[@backingInt(ScalarMetric.switch_store_query)]]);
             printScalar(st.rounds, "switch_resize", st.scalar_samples[@backingInt(ScalarMetric.switch_resize)][0..st.scalar_counts[@backingInt(ScalarMetric.switch_resize)]]);
             printScalar(st.rounds, "switch_order_in", st.scalar_samples[@backingInt(ScalarMetric.switch_order_in)][0..st.scalar_counts[@backingInt(ScalarMetric.switch_order_in)]]);
             printScalar(st.rounds, "hide", st.scalar_samples[@backingInt(ScalarMetric.hide)][0..st.scalar_counts[@backingInt(ScalarMetric.hide)]]);
-            printResize(
-                st.rounds,
-                st.resize_samples[0..st.resize_runs],
-                st.resize_delay_samples[0..st.resize_delay_runs],
-                st.resize_waited_count,
-            );
+            printResize(st.rounds, st.resize_samples[0..st.resize_runs], st.resize_delay_samples[0..st.resize_delay_runs], st.resize_waited_count);
             std.debug.print(
                 "NANOSPOT_LATENCY metric=launch rounds={d} runs=1 app_init_us={d:.0} index_open_us={d:.0} app_scan_us={d:.0} clipboard_open_us={d:.0} clipboard_prune_us={d:.0} panel_window_us={d:.0} guide_window_us={d:.0} hotkeys_us={d:.0} total_us={d:.0}\n",
                 .{
@@ -700,11 +737,6 @@ pub fn Runner(comptime Shell: type) type {
                 }
                 printScalar(st.rounds, "open_handoff", &opens);
             }
-            std.debug.print(
-                "NANOSPOT_LATENCY done rounds={d} entries={d} timeouts={d} switch_decodes={d} kept_thumbs={d} kept_thumb_bytes={d}\n",
-                .{ st.rounds, st.index_entries, st.timeouts, st.switch_decodes, s.shell.icons.keptCount(), s.shell.icons.keptBytes() },
-            );
-            std.process.exit(0);
         }
 
         fn us(ns: u64) f64 {
@@ -765,27 +797,17 @@ pub fn Runner(comptime Shell: type) type {
             );
         }
 
-        fn printDisplay(
-            name: []const u8,
-            refresh_hz: f32,
-            handed: []u64,
-            at_target: []u64,
-            at_display: []u64,
-            missed: u32,
-            display_runs: usize,
-            fallback_runs: u32,
-            handler_nonzero: u32,
-        ) void {
-            const hnd = stage_clock.summarize(handed);
-            const tgt = stage_clock.summarize(at_target);
-            const dsp = stage_clock.summarize(at_display);
-            const src = displaySource(hnd.runs, display_runs, fallback_runs);
+        fn printDisplay(r: *const DisplayReport) void {
+            const hnd = stage_clock.summarize(r.handed);
+            const tgt = stage_clock.summarize(r.at_target);
+            const dsp = stage_clock.summarize(r.at_display);
+            const src = displaySource(hnd.runs, r.display_runs, r.fallback_runs);
             std.debug.print(
                 "NANOSPOT_DISPLAY metric={s} runs={d} refresh_hz={d:.0} handed_p50_us={d:.0} handed_p99_us={d:.0} at_target_p50_us={d:.0} at_target_p99_us={d:.0} at_display_p50_us={d:.0} at_display_p99_us={d:.0} at_display_source={s} fallback={d}/{d} handler_nonzero={d}/{d} missed={d}/{d}\n",
                 .{
-                    name,
+                    r.name,
                     hnd.runs,
-                    refresh_hz,
+                    r.refresh_hz,
                     us(hnd.p50_ns),
                     us(hnd.p99_ns),
                     us(tgt.p50_ns),
@@ -793,12 +815,12 @@ pub fn Runner(comptime Shell: type) type {
                     us(dsp.p50_ns),
                     us(dsp.p99_ns),
                     src,
-                    fallback_runs,
+                    r.fallback_runs,
                     hnd.runs,
-                    handler_nonzero,
+                    r.handler_nonzero,
                     hnd.runs,
-                    missed,
-                    display_runs,
+                    r.missed,
+                    r.display_runs,
                 },
             );
         }
@@ -897,20 +919,20 @@ test "displaySource and State.recordDisplay handle presented times and at-target
     const sum_i = @backingInt(FrameMetric.summon);
     const same_i = @backingInt(FrameMetric.keystroke_same_rows);
 
-    st.recordDisplay(.summon, 10_000_000, 100.000, 100.050, 0.0, 60.0);
-    st.recordDisplay(.summon, 10_000_000, 101.000, 101.045, 0.0, 60.0);
+    st.recordDisplay(.{ .metric = .summon, .total_ns = 10_000_000, .now_media = 100.000, .target_media = 100.050, .presented_time = 0.0, .refresh_hz = 60.0 });
+    st.recordDisplay(.{ .metric = .summon, .total_ns = 10_000_000, .now_media = 101.000, .target_media = 101.045, .presented_time = 0.0, .refresh_hz = 60.0 });
     try t.expectEqual(@as(usize, 2), st.frame_at_display_counts[sum_i]);
-    try t.expectEqual(@as(usize, 0), st.frame_display_runs[sum_i]);
+    try t.expectEqual(@as(u32, 0), st.frame_display_runs[sum_i]);
     try t.expectEqual(@as(u32, 2), st.frame_display_fallback[sum_i]);
     try t.expectEqual(@as(u32, 0), st.frame_missed[sum_i]);
     try t.expectEqual(@as(u64, 60_000_000), st.frame_at_display[sum_i][0]);
     try t.expectEqual(@as(u64, 55_000_000), st.frame_at_display[sum_i][1]);
 
-    st.recordDisplay(.keystroke_same_rows, 5_000_000, 200.000, 200.050, 200.050, 60.0);
-    st.recordDisplay(.keystroke_same_rows, 5_000_000, 201.000, 201.050, 201.067, 60.0);
-    st.recordDisplay(.keystroke_same_rows, 5_000_000, 202.000, 202.050, 0.0, 60.0);
+    st.recordDisplay(.{ .metric = .keystroke_same_rows, .total_ns = 5_000_000, .now_media = 200.000, .target_media = 200.050, .presented_time = 200.050, .refresh_hz = 60.0 });
+    st.recordDisplay(.{ .metric = .keystroke_same_rows, .total_ns = 5_000_000, .now_media = 201.000, .target_media = 201.050, .presented_time = 201.067, .refresh_hz = 60.0 });
+    st.recordDisplay(.{ .metric = .keystroke_same_rows, .total_ns = 5_000_000, .now_media = 202.000, .target_media = 202.050, .presented_time = 0.0, .refresh_hz = 60.0 });
     try t.expectEqual(@as(usize, 3), st.frame_at_display_counts[same_i]);
-    try t.expectEqual(@as(usize, 2), st.frame_display_runs[same_i]);
+    try t.expectEqual(@as(u32, 2), st.frame_display_runs[same_i]);
     try t.expectEqual(@as(u32, 1), st.frame_display_fallback[same_i]);
     try t.expectEqual(@as(u32, 1), st.frame_missed[same_i]);
     try t.expectEqual(@as(u64, 55_000_000), st.frame_at_display[same_i][0]);

@@ -267,9 +267,9 @@ const code_markers = [_][]const u8{ "func ", "struct ", "import ", "class ", "co
 fn codeLanguage(text: []const u8) ?[]const u8 {
     const wrapped = text.len >= 2 and ((text[0] == '{' and text[text.len - 1] == '}') or (text[0] == '[' and text[text.len - 1] == ']'));
     if (wrapped) {
-        var buf: [512]u8 = undefined;
-        var fallback = std.heap.BufferFirstAllocator.init(&buf, std.heap.c_allocator);
-        if (std.json.validate(fallback.allocator(), text) catch false) return "JSON";
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        if (std.json.validate(fba.allocator(), text) catch false) return "JSON";
     }
     for (code_markers) |m| if (std.mem.indexOf(u8, text, m) != null) return "Code";
     if (std.mem.startsWith(u8, text, "<!DOCTYPE") or std.mem.startsWith(u8, text, "<html")) return "HTML";
@@ -319,6 +319,10 @@ pub const Filter = enum {
     images,
 
     pub const options = [_]Filter{ .all, .text, .files, .images };
+
+    comptime {
+        std.debug.assert(options.len == std.enums.values(Filter).len);
+    }
 
     pub fn title(f: Filter) []const u8 {
         return switch (f) {
@@ -458,12 +462,15 @@ pub fn captures(arena: std.mem.Allocator, board: Pasteboard, source: []const u8)
     for (skipped_types) |ty| if (board.has_type(board.ctx, ty)) return &.{};
     var out: std.ArrayList(Capture) = .empty;
     for (board.file_paths(board.ctx, arena)) |path| {
+        if (path.len == 0) continue;
         const seen = for (out.items) |cap| {
             if (std.mem.eql(u8, cap.file, path)) break true;
         } else false;
-        if (path.len > 0 and !seen) out.append(arena, .{ .file = path }) catch {};
+        if (!seen) {
+            if (out.items.len >= max_file_count) return &.{};
+            out.append(arena, .{ .file = path }) catch return &.{};
+        }
     }
-    if (out.items.len > max_file_count) return &.{};
     if (out.items.len > 0) return out.items;
     if (board.image_byte_count(board.ctx)) |n| if (n <= max_image_bytes) if (board.image(board.ctx, arena)) |img| {
         const screenshot = std.mem.eql(u8, source, "com.apple.screencapture") or std.mem.eql(u8, source, "com.apple.screencaptureui");
@@ -523,9 +530,15 @@ pub fn readFile(a: std.mem.Allocator, path: [:0]const u8, len: usize) ?[]const u
     const fd = std.c.open(path, .{});
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
+
     const buf = a.alloc(u8, len) catch return null;
     var got: usize = 0;
-    while (got < len) {
+    var spins: u32 = 0;
+    while (got < len) : (spins += 1) {
+        if (spins > len + 64) {
+            a.free(buf);
+            return null;
+        }
         const n = std.c.read(fd, buf[got..].ptr, len - got);
         if (n < 0 and std.c.errno(n) == .INTR) continue;
         if (n <= 0) {
@@ -534,6 +547,7 @@ pub fn readFile(a: std.mem.Allocator, path: [:0]const u8, len: usize) ?[]const u
         }
         got += @intCast(n);
     }
+    std.debug.assert(got == len);
     return buf;
 }
 
@@ -548,8 +562,8 @@ pub const search_limit = 200;
 
 /// Seconds since 1970, as the store keeps them.
 pub fn wallClock() f64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
+    var ts: std.posix.timespec = std.mem.zeroes(std.posix.timespec);
+    if (std.posix.system.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s;
 }
 

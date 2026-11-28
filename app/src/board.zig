@@ -44,10 +44,12 @@ pub fn noDecodeImage(_: ?*anyopaque, _: []const u8, _: []const u8, _: u32, _: u3
 }
 
 pub fn thumbKey(buf: *[32]u8, id: i64) ?[]const u8 {
+    comptime std.debug.assert(32 >= "entry.-9223372036854775808".len);
     return std.fmt.bufPrint(buf, "entry.{d}", .{id}) catch null;
 }
 
 pub fn fullImageKey(buf: *[40]u8, id: i64) ?[]const u8 {
+    comptime std.debug.assert(40 >= "entry.full.-9223372036854775808".len);
     return std.fmt.bufPrint(buf, "entry.full.{d}", .{id}) catch null;
 }
 
@@ -495,7 +497,13 @@ pub const Board = struct {
         chrome.boundOverscroll(c, col.id());
         chrome.revealSelection(c, &b.list, col.id(), m.list_height - 2 * metrics.row_padding);
         const total_len = b.totalVisibleCount();
-        const shown = list.rowsInView(c.scroll.get(col.id()) orelse 0, total_len, metrics.row_height, m.list_height, margin_rows);
+        const shown = list.rowsInView(.{
+            .offset = c.scroll.get(col.id()) orelse 0,
+            .len = total_len,
+            .row_h = metrics.row_height,
+            .view_h = m.list_height,
+            .margin = margin_rows,
+        });
         if (b.hasPartialRows() and shown.end > b.list.visible.len) b.ensureFullRows();
         const visible = b.list.visible;
         const clamped_end = @min(shown.end, visible.len);
@@ -772,15 +780,18 @@ fn mediaBox(c: *ui.Context, img: ?icons.Image, width: f32) void {
 fn codeLines(c: *ui.Context, text: []const u8) void {
     const th = c.theme;
     const quiet = chrome.tone(th).secondary;
-    const total = std.mem.count(u8, text, "\n") + 1;
-    const shown = @min(total, max_code_lines);
+    var lines: [max_code_lines][]const u8 = undefined;
+    var shown: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (shown < max_code_lines) {
+        lines[shown] = it.next() orelse break;
+        shown += 1;
+    }
+    const truncated = it.peek() != null;
     const gutter = board_metrics.gutter_widths[@min(board_metrics.gutter_widths.len - 1, std.math.log10_int(@max(1, shown)))];
     const box = ui.div(c).column().wFull().p(space.pad).gap(space.text).rounded(metrics.media_radius).bg(th.muted.alpha(fill.code));
     defer box.end();
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var i: usize = 0;
-    while (it.next()) |line| : (i += 1) {
-        if (i == shown) break;
+    for (lines[0..shown], 0..) |line, i| {
         ui.keyInt(c, i);
         const row = ui.div(c).row().gap(space.pad).itemsStart();
         defer row.end();
@@ -791,5 +802,5 @@ fn codeLines(c: *ui.Context, text: []const u8) void {
         }
         ui.text(c, if (line.len == 0) " " else std.mem.trimEnd(u8, shownHead(line, 1), "\r"), .{ .size = type_size.chip, .mono = true, .truncate = .ellipsis });
     }
-    if (total > shown) ui.text(c, "Preview truncated", .{ .size = type_size.caption, .weight = .medium, .color = quiet });
+    if (truncated) ui.text(c, "Preview truncated", .{ .size = type_size.caption, .weight = .medium, .color = quiet });
 }
