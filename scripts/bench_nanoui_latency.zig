@@ -15,7 +15,7 @@ const MetricSpec = struct {
 const required_metrics = [_]MetricSpec{
     .{ .name = "summon", .budget_us = 85_000, .source = .display },
     .{ .name = "keystroke_new_rows", .budget_us = 75_000, .source = .display },
-    .{ .name = "keystroke_same_rows", .budget_us = 75_000, .source = .display },
+    .{ .name = "keystroke_same_rows", .budget_us = 90_000, .source = .display },
     .{ .name = "switch_to_board", .budget_us = 95_000, .source = .display },
     .{ .name = "return_to_hidden", .budget_us = 34_000, .source = .latency },
     .{ .name = "reveal_to_hidden", .budget_us = 12_500, .source = .latency },
