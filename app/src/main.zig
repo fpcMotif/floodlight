@@ -79,6 +79,9 @@ const AppShell = struct {
     latency_session: bool = false,
     /// The panel is faded out and waits for `orderOutFaded`.
     fade_pending: bool = false,
+    /// Bench mode (`NANOSPOT_BENCH_SCREEN`, probe sessions only): the panel
+    /// opens on this display and never takes the keyboard.
+    bench_screen: ?usize = null,
 
     pub fn apply(s: *AppShell, out: shell_mod.Outcome) void {
         switch (out.window) {
@@ -95,7 +98,7 @@ const AppShell = struct {
                 if (s.latency_session) latency_probe.Runner(AppShell).switchResized(s);
                 mac.setAlpha(s.panel_window, entrance_alpha);
                 mac.restoreGlyphAtlas(s.panel_window);
-                s.panel_window.show();
+                s.showPanel();
                 mac.drawBeforeOcclusionUpdate(s.panel_window);
                 if (s.latency_session) latency_probe.Runner(AppShell).switchOrderedIn(s);
             },
@@ -104,7 +107,7 @@ const AppShell = struct {
                 if (s.latency_session) latency_probe.Runner(AppShell).switchResized(s);
                 mac.setAlpha(s.panel_window, 1);
                 mac.restoreGlyphAtlas(s.panel_window);
-                s.panel_window.show();
+                s.showPanel();
                 mac.drawBeforeOcclusionUpdate(s.panel_window);
                 if (s.latency_session) latency_probe.Runner(AppShell).switchOrderedIn(s);
             },
@@ -112,7 +115,7 @@ const AppShell = struct {
                 s.positionOnPointerScreen(sz);
                 if (s.latency_session) latency_probe.Runner(AppShell).switchResized(s);
                 mac.restoreGlyphAtlas(s.panel_window);
-                s.panel_window.show();
+                s.showPanel();
                 if (s.latency_session) latency_probe.Runner(AppShell).switchOrderedIn(s);
             },
             .reveal => mac.setAlpha(s.panel_window, 1),
@@ -329,10 +332,15 @@ const AppShell = struct {
     }
 
     fn positionOnPointerScreen(s: *AppShell, sz: shell_mod.Size) void {
-        const screen = mac.pointerScreenVisibleFrame();
+        const bench = if (s.bench_screen) |i| mac.screenVisibleFrame(i) else null;
+        const screen = bench orelse mac.pointerScreenVisibleFrame();
         const want = presence.panelFrame(screen, sz.w, sz.h);
         if (presence.sameFrame(mac.frameOf(s.panel_window), want)) return;
         mac.setFrame(s.panel_window, want);
+    }
+
+    fn showPanel(s: *AppShell) void {
+        if (s.bench_screen != null) mac.showWithoutFocus(s.panel_window) else s.panel_window.show();
     }
 
     /// Keeps the top edge and the horizontal centre where they are.
@@ -664,7 +672,12 @@ pub fn main(init: std.process.Init) !void {
 
     const shell = try gpa.create(AppShell);
     defer gpa.destroy(shell);
-    shell.* = .{ .app = app, .catalog = .{ .gpa = gpa }, .latency_session = latency_session };
+    shell.* = .{
+        .app = app,
+        .catalog = .{ .gpa = gpa },
+        .latency_session = latency_session,
+        .bench_screen = if (latency_session or memory_session) latency_probe.resolveBenchScreenOrExit() else null,
+    };
     if (latency_session) {
         const lat = try gpa.create(latency_probe.State);
         lat.initInPlace(latency_rounds, memory_probe.hasFlag(args, latency_probe.open_flag));

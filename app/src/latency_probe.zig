@@ -32,6 +32,27 @@ const frame_timeout_ms = 1000;
 
 pub const ParseRoundsError = error{InvalidRounds};
 pub const ParseFrameLatencyError = error{InvalidFrameLatency};
+pub const ParseBenchScreenError = error{InvalidBenchScreen};
+/// Matches the screen cap in `mac.pointerScreenVisibleFrame`.
+pub const max_screens: usize = 32;
+
+/// `NANOSPOT_BENCH_SCREEN` counts displays from 1, as System Settings does;
+/// the result indexes `NSScreen.screens` from 0.
+pub fn parseBenchScreen(raw: ?[]const u8) ParseBenchScreenError!?usize {
+    const slice = raw orelse return null;
+    const n = std.fmt.parseInt(usize, slice, 10) catch return error.InvalidBenchScreen;
+    if (n < 1 or n > max_screens) return error.InvalidBenchScreen;
+    return n - 1;
+}
+
+pub fn resolveBenchScreenOrExit() ?usize {
+    const raw = std.c.getenv("NANOSPOT_BENCH_SCREEN");
+    const slice: ?[]const u8 = if (raw) |p| std.mem.span(p) else null;
+    return parseBenchScreen(slice) catch {
+        std.debug.print("NANOSPOT_LATENCY error invalid NANOSPOT_BENCH_SCREEN={s} (expected 1..{d})\n", .{ slice orelse "", max_screens });
+        std.process.exit(1);
+    };
+}
 
 pub fn parseRounds(raw: ?[]const u8) ParseRoundsError!usize {
     const slice = raw orelse return default_rounds;
@@ -906,6 +927,17 @@ test "parseFrameLatency accepts positive floats and rejects invalid values" {
     try t.expectError(error.InvalidFrameLatency, parseFrameLatency("nan"));
     try t.expectError(error.InvalidFrameLatency, parseFrameLatency("inf"));
     try t.expectError(error.InvalidFrameLatency, parseFrameLatency("abc"));
+}
+
+test "parseBenchScreen maps a 1-based display number to a screen index" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, null), try parseBenchScreen(null));
+    try t.expectEqual(@as(?usize, 0), try parseBenchScreen("1"));
+    try t.expectEqual(@as(?usize, 1), try parseBenchScreen("2"));
+    try t.expectError(error.InvalidBenchScreen, parseBenchScreen(""));
+    try t.expectError(error.InvalidBenchScreen, parseBenchScreen("0"));
+    try t.expectError(error.InvalidBenchScreen, parseBenchScreen("33"));
+    try t.expectError(error.InvalidBenchScreen, parseBenchScreen("two"));
 }
 
 test "addLagNs and isMissedFrame compute at-target, at-display, and half-refresh threshold" {

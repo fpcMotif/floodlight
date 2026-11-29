@@ -205,6 +205,22 @@ pub fn pointerScreenVisibleFrame() permission.Rect {
     return mainScreenVisibleFrame();
 }
 
+/// The visible frame of `NSScreen.screens[index]`, or null when that display
+/// is not connected.
+pub fn screenVisibleFrame(index: usize) ?permission.Rect {
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    if (index >= objc.msg(objc.NSUInteger, screens, "count", .{})) return null;
+    const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{@as(objc.NSUInteger, index)});
+    return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
+}
+
+/// Orders the window in without making it key, so the user's active window
+/// keeps the keyboard. nanoui's `show` makes the window key.
+pub fn showWithoutFocus(window: *nanoui.Window) void {
+    objc.msg(void, window.nswindow, "orderFrontRegardless", .{});
+    if (window.surface) |s| s.occlusionChanged();
+}
+
 fn primaryScreenHeight() f64 {
     const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
     if (objc.msg(objc.NSUInteger, screens, "count", .{}) == 0) return 900;
