@@ -1,5 +1,6 @@
 //! Panel Presence: whether the search panel is on screen, and every rule
 //! that brings it up or sends it away. The shell carries out each effect.
+const std = @import("std");
 const mac = @import("mac.zig");
 const panel = @import("panel.zig");
 const chrome = @import("chrome.zig");
@@ -10,6 +11,10 @@ const search_field_centre = 0.68;
 pub fn panelFrame(screen: Rect, w: f64, h: f64) Rect {
     const top = screen.y + screen.h * search_field_centre + chrome.metrics.search_height / 2;
     return .{ .x = screen.x + (screen.w - w) / 2, .y = @max(screen.y, top - h), .w = w, .h = h };
+}
+
+pub fn sameFrame(a: Rect, b: Rect) bool {
+    return @abs(a.x - b.x) < 0.5 and @abs(a.y - b.y) < 0.5 and @abs(a.w - b.w) < 0.5 and @abs(a.h - b.h) < 0.5;
 }
 
 pub const Phase = enum {
@@ -123,6 +128,7 @@ pub const Presence = struct {
     /// A panel left see-through would be worse than one old frame.
     pub fn entranceTimedOut(p: *Presence) void {
         p.timers_fired += 1;
+        std.debug.assert(p.timers_fired <= p.entrances);
         if (p.phase == .entering and p.timers_fired == p.entrances) p.reveal();
     }
 
@@ -156,6 +162,7 @@ pub const Presence = struct {
         p.phase = .shown;
         p.endSummon();
         p.run(.reveal);
+        std.debug.assert(p.phase == .shown);
     }
 
     fn endSummon(p: *Presence) void {
@@ -170,6 +177,7 @@ pub const Presence = struct {
         p.phase = .hidden;
         p.run(.hide_window);
         p.run(.end_session);
+        std.debug.assert(p.phase == .hidden);
     }
 
     fn run(p: *Presence, e: Effect) void {

@@ -40,12 +40,12 @@ test "a list narrows to its filter, selecting its first row and asking to show i
     try t.expectEqual(@as(usize, 3), l.count(.odd));
     l.move(true);
     l.move(true);
-    _ = l.takeScroll(0, 1000, 10);
+    _ = l.takeScroll(.{ .now = 0, .view_h = 1000, .row_h = 10 });
     l.selectFilter(.odd);
     try t.expectEqual(@as(usize, 3), l.visible.len);
     for (l.visible) |x| try t.expect(x.odd);
     try t.expectEqual(@as(i64, 1), l.selection().?.id);
-    try t.expectEqual(@as(?f32, 0), l.takeScroll(50, 1000, 10));
+    try t.expectEqual(@as(?f32, 0), l.takeScroll(.{ .now = 50, .view_h = 1000, .row_h = 10 }));
     l.reset();
     try t.expectEqual(ToyFilter.all, l.filter);
     try t.expectEqual(@as(?Toy, null), l.selection());
@@ -119,27 +119,39 @@ test "the selection scrolls into view once, up or down, and not when already sho
     defer l.deinit();
     try answer(&l, "", 0, 20);
     // Rows 10 high, 30 in view: row 0 is shown at the top.
-    try t.expectEqual(@as(?f32, null), l.takeScroll(0, 30, 10));
+    try t.expectEqual(@as(?f32, null), l.takeScroll(.{ .now = 0, .view_h = 30, .row_h = 10 }));
     for (0..5) |_| l.move(true);
-    try t.expectEqual(@as(?f32, 30), l.takeScroll(0, 30, 10));
-    try t.expectEqual(@as(?f32, null), l.takeScroll(0, 30, 10));
+    try t.expectEqual(@as(?f32, 30), l.takeScroll(.{ .now = 0, .view_h = 30, .row_h = 10 }));
+    try t.expectEqual(@as(?f32, null), l.takeScroll(.{ .now = 0, .view_h = 30, .row_h = 10 }));
     l.move(false);
-    try t.expectEqual(@as(?f32, null), l.takeScroll(30, 30, 10));
+    try t.expectEqual(@as(?f32, null), l.takeScroll(.{ .now = 30, .view_h = 30, .row_h = 10 }));
     l.clampSelection(1);
-    try t.expectEqual(@as(?f32, 10), l.takeScroll(30, 30, 10));
+    try t.expectEqual(@as(?f32, 10), l.takeScroll(.{ .now = 30, .view_h = 30, .row_h = 10 }));
 }
 
 test "only the rows in view and a margin are built, within the list" {
-    const r0 = list_mod.rowsInView(0, 100, 10, 30, 2);
+    const r0 = list_mod.rowsInView(.{ .offset = 0, .len = 100, .row_h = 10, .view_h = 30, .margin = 2 });
     try t.expectEqual(@as(usize, 0), r0.first);
     try t.expectEqual(@as(usize, 5), r0.end);
-    const mid = list_mod.rowsInView(255, 100, 10, 30, 2);
+    const mid = list_mod.rowsInView(.{ .offset = 255, .len = 100, .row_h = 10, .view_h = 30, .margin = 2 });
     try t.expectEqual(@as(usize, 23), mid.first);
     try t.expectEqual(@as(usize, 30), mid.end);
-    const bottom = list_mod.rowsInView(990, 100, 10, 30, 2);
+    const bottom = list_mod.rowsInView(.{ .offset = 990, .len = 100, .row_h = 10, .view_h = 30, .margin = 2 });
     try t.expectEqual(@as(usize, 100), bottom.end);
-    const above = list_mod.rowsInView(-15, 100, 10, 30, 2);
+    const above = list_mod.rowsInView(.{ .offset = -15, .len = 100, .row_h = 10, .view_h = 30, .margin = 2 });
     try t.expectEqual(@as(usize, 0), above.first);
-    const short = list_mod.rowsInView(0, 2, 10, 30, 2);
+    const short = list_mod.rowsInView(.{ .offset = 0, .len = 2, .row_h = 10, .view_h = 30, .margin = 2 });
     try t.expectEqual(@as(usize, 2), short.end);
+
+    const nan = list_mod.rowsInView(.{ .offset = std.math.nan(f32), .len = 10, .row_h = 10, .view_h = std.math.inf(f32), .margin = 2 });
+    try t.expectEqual(@as(usize, 0), nan.first);
+    try t.expectEqual(@as(usize, 10), nan.end);
+
+    const zero_h = list_mod.rowsInView(.{ .offset = 50, .len = 10, .row_h = 0, .view_h = 30, .margin = 2 });
+    try t.expectEqual(@as(usize, 0), zero_h.first);
+    try t.expectEqual(@as(usize, 0), zero_h.end);
+
+    const huge = list_mod.rowsInView(.{ .offset = 1e30, .len = 10, .row_h = 10, .view_h = 30, .margin = 2 });
+    try t.expectEqual(@as(usize, 8), huge.first);
+    try t.expectEqual(@as(usize, 10), huge.end);
 }

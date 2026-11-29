@@ -1,100 +1,78 @@
-.PHONY: build bundle check check-architecture check-build check-dead-code check-format \
-	check-lint check-rules clean debug dmg docs format icons install install-tools run \
-	test test-address-sanitizer test-performance test-sanitizers test-thread-sanitizer \
-	install-zig test-core test-nanoui bench-nanoui-memory
+.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig run spec test test-core test-nanoui
 
-debug:
-	swift build
+ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zig "$$NANOSPOT_ZIG_VERSION" version)
 
-# The gate. One command, every mechanical check, same verdict as CI.
-#
-# Ordered cheapest-first so a formatting slip fails in a second rather than
-# after a full index build. Each step is its own script, so you can run just
-# the one you are iterating on.
-check: check-format check-lint check-rules check-architecture check-build check-dead-code
-	@echo "check: all gates passed"
+check:
+	@status=0; \
+	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)" || status=1; \
+	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)" || status=1; \
+	"$(ZIG)" run -lc scripts/bench_nanoui_latency.zig -- "$(ZIG)" || status=1; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	echo "check: all gates passed"
 
-check-format:
-	./scripts/check-format.sh
+test: test-core test-nanoui
 
-check-lint:
-	./scripts/check-lint.sh
-
-check-rules:
-	./scripts/check-rules.sh
-
-check-architecture:
-	./scripts/check-architecture.sh
-
-check-build:
-	./scripts/check-build.sh
-
-check-dead-code:
-	./scripts/check-dead-code.sh
-
-# Fixes everything `check-format` would complain about. Formatting feedback is
-# never something to hand-edit.
 format:
-	./scripts/format.sh
-
-# Downloads the pinned tool versions into .tools/bin. Anything already on PATH
-# at the right version is left alone.
-install-tools:
-	./scripts/install-tools.sh
+	"$(ZIG)" fmt core/build.zig core/src
+	"$(ZIG)" fmt app/build.zig app/build.zig.zon app/src
+	"$(ZIG)" fmt scripts/*.zig
 
 build:
-	swift build -c release
+	cd app && "$(ZIG)" build --release
 
-run: debug
-	./scripts/run.sh
+bundle:
+	cd app && "$(ZIG)" build bundle --release
 
-test:
-	swift test
+install:
+	"$(ZIG)" run -lc scripts/install_app.zig -- "$(ZIG)"
 
-test-address-sanitizer:
-	./scripts/test-address-sanitizer.sh
+run:
+	cd app && "$(ZIG)" build run
 
-test-thread-sanitizer:
-	./scripts/test-thread-sanitizer.sh
-
-test-sanitizers: test-address-sanitizer test-thread-sanitizer
-
-# The latency budgets, in release configuration — debug numbers are meaningless
-# for a search path. This is what CI runs as its own step.
-test-performance:
-	./scripts/test-performance.sh
-
-bundle: build
-	./scripts/bundle.sh
-
-icons:
-	./scripts/build-app-icon.sh
-
-dmg: bundle
-	./scripts/create-dmg.sh
-
-docs:
-	npm --prefix docs run build
-
-install: bundle
-	./scripts/install.sh
-
-# Build products only. `.tools` is deliberately left alone: it holds pinned
-# binaries verified by checksum, and re-downloading them is not what anyone
-# means by "clean". Remove it by hand to force a re-fetch.
-clean:
-	swift package clean
-
-# The Zig file index in core/. Separate from `make check` and `make test` so a
-# Swift-only change never waits on a second toolchain; CI runs it as its own job.
 install-zig:
 	./scripts/install-zig.sh
 
 test-core:
-	./scripts/test-core.sh
+	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)"
 
 test-nanoui:
-	./scripts/test-nanoui.sh
+	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)"
+
+bench-nanoui-latency:
+	"$(ZIG)" run -lc scripts/bench_nanoui_latency.zig -- "$(ZIG)"
 
 bench-nanoui-memory:
-	./scripts/bench-nanoui-memory.sh
+	"$(ZIG)" run -lc scripts/bench_nanoui_memory.zig -- "$(ZIG)"
+
+BENCH_BASE ?= origin/main
+BENCH_BASE_DIR = .build/bench-base
+
+bench-regression:
+	@rm -rf "$(BENCH_BASE_DIR)"; git worktree prune
+	git worktree add --detach "$(BENCH_BASE_DIR)" "$(BENCH_BASE)"
+	@status=0; \
+	"$(ZIG)" run scripts/bench_regression.zig -- "$(ZIG)" "$(BENCH_BASE_DIR)" || status=$$?; \
+	git worktree remove --force "$(BENCH_BASE_DIR)"; \
+	exit "$$status"
+
+docs:
+	bun --cwd=docs run build
+
+EVERYSTATE = bunx everystate@0.4.1
+
+spec:
+	@status=0; \
+	for model in CatalogRebuild FileIndexRebuild FileIndexGenerations SearchAdopt; do \
+		$(EVERYSTATE) -workers auto specs/$$model.tla > /dev/null; code=$$?; \
+		if [ "$$code" -ne 0 ]; then echo "spec: $$model failed (exit $$code)"; status=1; fi; \
+	done; \
+	for mutant in CatalogRebuild:CatalogRebuildCapped FileIndexRebuild:FileIndexRebuildCapped FileIndexGenerations:FileIndexGenerationsUnguarded SearchAdopt:SearchAdoptUnguarded; do \
+		model=$${mutant%%:*}; cfg=$${mutant#*:}; \
+		$(EVERYSTATE) -config specs/$$cfg.cfg specs/$$model.tla > /dev/null; code=$$?; \
+		if [ "$$code" -ne 12 ]; then echo "spec: mutant $$cfg not caught (exit $$code)"; status=1; fi; \
+	done; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	echo "spec: models pass and mutants fail"
+
+clean:
+	rm -rf .build core/.zig-cache core/zig-out app/.zig-cache app/zig-out

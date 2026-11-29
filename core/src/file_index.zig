@@ -3,8 +3,10 @@
 
 const std = @import("std");
 const index = @import("index.zig");
+const live = @import("live.zig");
 const scan_mod = @import("scan.zig");
 const sys = @import("sys.zig");
+const assert = std.debug.assert;
 
 /// The walk a rebuild runs. Tests substitute one that records and interleaves.
 pub const Scanner = struct {
@@ -26,54 +28,160 @@ pub const Notify = struct {
 };
 
 /// Scans `root` and writes the index to `path`; returns the entry count.
-pub fn writeIndex(gpa: std.mem.Allocator, scanner: Scanner, root: []const u8, path: []const u8) !u32 {
+pub fn writeIndex(
+    gpa: std.mem.Allocator,
+    scanner: Scanner,
+    root: []const u8,
+    path: []const u8,
+) !u32 {
+    assert(path.len > 0);
+
     var b = index.Builder.init(gpa);
     defer b.deinit();
+
     try scanner.run(scanner.ctx, &b, root);
     try b.writeFile(sys.cwd, path);
-    return b.count();
+    const total = b.count();
+    assert(total <= index.no_parent);
+    return total;
 }
+
+/// A generation waiting for the query thread: its own mapping of the base
+/// file and the delta over it. Every generation carries its own mapping, so
+/// dropping a stale one never unmaps pages another holder reads.
+const Next = struct {
+    base: ?index.Mapped,
+    gen: u64,
+    live: ?*live.Frozen,
+
+    fn destroy(n: *Next, gpa: std.mem.Allocator) void {
+        if (n.base) |*m| m.close();
+        if (n.live) |f| f.destroy(gpa);
+        gpa.destroy(n);
+    }
+};
+
+/// A base file a full rebuild wrote, handed to the updater.
+const BaseFile = struct {
+    fd: sys.fd_t,
+    gen: u64,
+
+    fn destroy(bf: *BaseFile, gpa: std.mem.Allocator) void {
+        sys.close(bf.fd);
+        gpa.destroy(bf);
+    }
+};
+
+/// The updater's own generation: a descriptor and mapping of its base, and
+/// the delta it applies events to.
+const Work = struct {
+    fd: ?sys.fd_t,
+    mapped: ?index.Mapped,
+    gen: u64,
+    delta: live.Delta,
+
+    fn baseView(w: *const Work) ?*const index.View {
+        return if (w.mapped) |*m| &m.view else null;
+    }
+
+    fn deinit(w: *Work) void {
+        if (w.mapped) |*m| m.close();
+        if (w.fd) |fd| sys.close(fd);
+        w.delta.deinit();
+        w.* = undefined;
+    }
+};
+
+pub const Updated = enum { unchanged, published };
 
 pub const FileIndex = struct {
     gpa: std.mem.Allocator,
     path: []const u8,
     root: []const u8,
     scanner: Scanner,
+    /// Query thread only, like `adopt`.
     current: ?index.Mapped = null,
-    ready: std.atomic.Value(?*index.Mapped) = .init(null),
+    current_gen: u64 = 0,
+    current_live: ?*live.Frozen = null,
+    ready: std.atomic.Value(?*Next) = .init(null),
     running: std.atomic.Value(bool) = .init(false),
     requested: std.atomic.Value(u32) = .init(0),
+    /// Generations number in the order their content began: a scan takes
+    /// its number before it walks, a compaction before it folds.
+    next_gen: std.atomic.Value(u64) = .init(0),
+    inbox: std.atomic.Value(?*BaseFile) = .init(null),
+    /// Updater only.
+    work: ?Work = null,
+    updating: std.atomic.Mutex = .unlocked,
+    compact_after: u32 = live.compact_after,
 
     /// Maps the last good index at `path` if one is there, and starts empty
     /// otherwise. Removes temp files a crashed build left beside it.
-    pub fn open(gpa: std.mem.Allocator, path: []const u8, root: []const u8, scanner: Scanner) !FileIndex {
+    pub fn open(
+        gpa: std.mem.Allocator,
+        path: []const u8,
+        root: []const u8,
+        scanner: Scanner,
+    ) !FileIndex {
+        assert(path.len > 0);
+
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
+
         const owned_root = try gpa.dupe(u8, root);
+        errdefer gpa.free(owned_root);
+
         removeStaleTemps(gpa, path);
-        return .{
+        var fi: FileIndex = .{
             .gpa = gpa,
             .path = owned_path,
             .root = owned_root,
             .scanner = scanner,
-            .current = index.Mapped.open(sys.cwd, path) catch null,
         };
+        fi.mapExisting();
+        assert(owned_path.len == path.len);
+        return fi;
+    }
+
+    /// The file at `path` becomes generation 0, for queries and the updater.
+    fn mapExisting(fi: *FileIndex) void {
+        const fd = sys.openat(sys.cwd, fi.path, .read) catch return;
+        fi.current = index.Mapped.openFd(fd) catch {
+            sys.close(fd);
+            return;
+        };
+        fi.handBase(fd, 0);
     }
 
     pub fn close(fi: *FileIndex) void {
         if (fi.current) |*m| m.close();
-        if (fi.ready.swap(null, .acq_rel)) |m| {
-            m.close();
-            fi.gpa.destroy(m);
-        }
+        if (fi.current_live) |f| f.destroy(fi.gpa);
+        if (fi.ready.swap(null, .acq_rel)) |n| n.destroy(fi.gpa);
+        if (fi.inbox.swap(null, .acq_rel)) |bf| bf.destroy(fi.gpa);
+        if (fi.work) |*w| w.deinit();
         fi.gpa.free(fi.path);
         fi.gpa.free(fi.root);
         fi.* = undefined;
     }
 
-    /// The current index; query thread only, like `adopt`.
+    /// The current mapped index without its delta; query thread only.
     pub fn view(fi: *const FileIndex) ?index.View {
         return if (fi.current) |m| m.view else null;
+    }
+
+    /// The current index with its delta; query thread only. The slices live
+    /// until the next `adopt` that returns true.
+    pub fn layers(fi: *const FileIndex) ?live.Layers {
+        var out: live.Layers = .{};
+        if (fi.current) |m| out.base = m.view;
+        if (fi.current_live) |f| {
+            out.base_dead = f.base_dead;
+            out.overlay_dead = f.overlay_dead;
+            out.overlay_ghost = f.overlay_ghost;
+            if (f.overlay.count() > 0) out.overlay = f.overlay;
+        }
+        if (out.base == null and out.overlay == null) return null;
+        return out;
     }
 
     /// True while a scan runs or one is queued. Safe from any thread.
@@ -81,20 +189,155 @@ pub const FileIndex = struct {
         return fi.running.load(.seq_cst) or fi.requested.load(.seq_cst) > 0;
     }
 
-    /// Swaps in the newest finished index and unmaps the old one; true when
-    /// the index changed. Call it on the thread that runs queries.
+    /// Swaps in the newest finished generation and unmaps the old one; true
+    /// when the index changed. Call it on the thread that runs queries.
     pub fn adopt(fi: *FileIndex) bool {
+        assert(fi.path.len > 0);
         const next = fi.ready.swap(null, .acq_rel) orelse return false;
+        // An updater that had not seen a newer scan yet published over it.
+        if (next.gen < fi.current_gen) {
+            next.destroy(fi.gpa);
+            return false;
+        }
         if (fi.current) |*m| m.close();
-        fi.current = next.*;
+        if (fi.current_live) |f| f.destroy(fi.gpa);
+        fi.current = next.base;
+        fi.current_gen = next.gen;
+        fi.current_live = next.live;
         fi.gpa.destroy(next);
+        assert(fi.current != null or fi.current_live != null);
         return true;
+    }
+
+    fn publish(fi: *FileIndex, next: *Next) void {
+        assert(next.base != null or next.live != null);
+        if (fi.ready.swap(next, .acq_rel)) |stale| stale.destroy(fi.gpa);
+    }
+
+    fn handBase(fi: *FileIndex, fd: sys.fd_t, gen: u64) void {
+        const bf = fi.gpa.create(BaseFile) catch {
+            sys.close(fd);
+            return;
+        };
+        bf.* = .{ .fd = fd, .gen = gen };
+        if (fi.inbox.swap(bf, .acq_rel)) |stale| stale.destroy(fi.gpa);
+    }
+
+    /// Applies changed absolute `paths`, takes any base a rebuild handed
+    /// over, compacts past `compact_after`, and publishes for `adopt`. One
+    /// updater thread at a time, never the query thread: it reads the disk.
+    pub fn update(fi: *FileIndex, paths: []const []const u8) !Updated {
+        const locked = fi.updating.tryLock();
+        assert(locked);
+        defer fi.updating.unlock();
+
+        var changed = false;
+        if (fi.inbox.swap(null, .acq_rel)) |bf| changed = try fi.takeBase(bf);
+        if (fi.work == null) {
+            fi.work = .{ .fd = null, .mapped = null, .gen = 0, .delta = try .init(fi.gpa, fi.root) };
+        }
+        const w = &fi.work.?;
+        const before = w.delta.edits;
+        for (paths) |p| {
+            const rel = fi.relative(w, p) orelse continue;
+            try w.delta.apply(w.baseView(), rel);
+        }
+        changed = changed or w.delta.edits != before;
+        // A scan in flight will replace the base; folding now would race it.
+        if (w.delta.size() > fi.compact_after and !fi.busy()) {
+            try fi.compact();
+            changed = true;
+        }
+        if (!changed) return .unchanged;
+        try fi.publishWork();
+        return .published;
+    }
+
+    fn relative(fi: *const FileIndex, w: *const Work, abs: []const u8) ?[]const u8 {
+        const root = w.delta.root();
+        // The index file and its temps change on every write of the index.
+        if (std.mem.startsWith(u8, abs, fi.path)) return null;
+        if (abs.len <= root.len + 1 or !std.mem.startsWith(u8, abs, root)) return null;
+        if (abs[root.len] != '/') return null;
+        const rel = std.mem.trimEnd(u8, abs[root.len + 1 ..], "/");
+        return if (rel.len == 0) null else rel;
+    }
+
+    /// True when `bf` became the updater's base. Paths the old delta changed
+    /// are probed again on it, since the scan may have passed them before
+    /// they changed.
+    fn takeBase(fi: *FileIndex, bf: *BaseFile) !bool {
+        if (fi.work) |*w| {
+            if (w.mapped != null and bf.gen <= w.gen) {
+                bf.destroy(fi.gpa);
+                return false;
+            }
+        }
+        var mapped = index.Mapped.openFd(bf.fd) catch |e| {
+            bf.destroy(fi.gpa);
+            return e;
+        };
+        var next: Work = .{
+            .fd = bf.fd,
+            .mapped = mapped,
+            .gen = bf.gen,
+            .delta = live.Delta.init(fi.gpa, mapped.view.root) catch |e| {
+                mapped.close();
+                bf.destroy(fi.gpa);
+                return e;
+            },
+        };
+        fi.gpa.destroy(bf);
+        errdefer next.deinit();
+
+        if (fi.work) |*old| {
+            for (old.delta.journal.keys()) |rel| try next.delta.apply(next.baseView(), rel);
+            old.deinit();
+        }
+        fi.work = next;
+        return true;
+    }
+
+    fn compact(fi: *FileIndex) !void {
+        const w = &fi.work.?;
+        const gen = fi.next_gen.fetchAdd(1, .seq_cst) + 1;
+        var merged = try live.compact(fi.gpa, w.baseView(), &w.delta);
+        defer merged.deinit();
+
+        const fd = try merged.writeFileOpen(sys.cwd, fi.path);
+        errdefer sys.close(fd);
+
+        var mapped = try index.Mapped.openFd(fd);
+        errdefer mapped.close();
+
+        const delta = try live.Delta.init(fi.gpa, mapped.view.root);
+        w.deinit();
+        w.* = .{ .fd = fd, .mapped = mapped, .gen = gen, .delta = delta };
+        assert(w.delta.size() == 0);
+    }
+
+    fn publishWork(fi: *FileIndex) !void {
+        const w = &fi.work.?;
+        const next = try fi.gpa.create(Next);
+        errdefer fi.gpa.destroy(next);
+
+        var base: ?index.Mapped = if (w.fd) |fd| try index.Mapped.openFd(fd) else null;
+        errdefer if (base) |*m| m.close();
+
+        const frozen: ?*live.Frozen = if (w.delta.size() > 0) try w.delta.freeze(fi.gpa) else null;
+        next.* = .{ .base = base, .gen = w.gen, .live = frozen };
+        if (base == null and frozen == null) {
+            fi.gpa.destroy(next);
+            return;
+        }
+        fi.publish(next);
     }
 
     /// Blocks the calling thread for a scan that begins after this call.
     /// When a scan is already running, it returns at once and the running
     /// caller scans once more, so a burst of requests costs one extra scan.
     pub fn rebuild(fi: *FileIndex, notify: Notify) void {
+        assert(fi.path.len > 0);
         _ = fi.requested.fetchAdd(1, .seq_cst);
         while (fi.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) == null) {
             _ = fi.requested.swap(0, .seq_cst);
@@ -106,30 +349,41 @@ pub const FileIndex = struct {
     }
 
     fn buildOnce(fi: *FileIndex) Outcome {
-        const mapped = fi.gpa.create(index.Mapped) catch |e| return .{ .failed = e };
-        mapped.* = fi.buildAndOpen() catch |e| {
-            fi.gpa.destroy(mapped);
+        const gen = fi.next_gen.fetchAdd(1, .seq_cst) + 1;
+        const next = fi.gpa.create(Next) catch |e| return .{ .failed = e };
+        const fd = fi.buildFile() catch |e| {
+            fi.gpa.destroy(next);
+            return .{ .failed = e };
+        };
+        const mapped = index.Mapped.openFd(fd) catch |e| {
+            sys.close(fd);
+            fi.gpa.destroy(next);
             return .{ .failed = e };
         };
         const count = mapped.view.count();
-        if (fi.ready.swap(mapped, .acq_rel)) |stale| {
-            stale.close();
-            fi.gpa.destroy(stale);
-        }
+        next.* = .{ .base = mapped, .gen = gen, .live = null };
+        fi.publish(next);
+        fi.handBase(fd, gen);
         return .{ .built = count };
     }
 
-    fn buildAndOpen(fi: *FileIndex) !index.Mapped {
-        _ = try writeIndex(fi.gpa, fi.scanner, fi.root, fi.path);
-        return index.Mapped.open(sys.cwd, fi.path);
+    fn buildFile(fi: *FileIndex) !sys.fd_t {
+        var b = index.Builder.init(fi.gpa);
+        defer b.deinit();
+
+        try fi.scanner.run(fi.scanner.ctx, &b, fi.root);
+        assert(b.count() <= index.no_parent);
+        return b.writeFileOpen(sys.cwd, fi.path);
     }
 };
 
 fn removeStaleTemps(gpa: std.mem.Allocator, path: []const u8) void {
     const dir = std.fs.path.dirname(path) orelse ".";
     const base = std.fs.path.basename(path);
+
     var listing = index.Builder.init(gpa);
     defer listing.deinit();
+
     scan_mod.scan(&listing, dir, .{ .skip_hidden = false, .max_depth = 1 }) catch return;
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     for (0..listing.count()) |i| {
@@ -151,6 +405,7 @@ const Probe = struct {
     fi: *FileIndex = undefined,
     scans: u32 = 0,
     requests_during_first_scan: u32 = 0,
+    request_during_scans: u32 = 0,
     fail_on_scan: ?u32 = null,
     busy_while_scanning: bool = true,
     outcomes: std.ArrayList(Outcome) = .empty,
@@ -172,9 +427,11 @@ const Probe = struct {
         if (p.scans == 1) {
             for (0..p.requests_during_first_scan) |_| p.fi.rebuild(p.notify());
         }
+        if (p.scans <= p.request_during_scans) p.fi.rebuild(p.notify());
         try b.setRoot(root);
         var name_buf: [16]u8 = undefined;
-        _ = try b.add(index.no_parent, try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans}), .{});
+        const name = try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans});
+        _ = try b.add(index.no_parent, name, .{});
     }
 
     fn ready(ctx: ?*anyopaque, outcome: Outcome) void {
@@ -232,6 +489,24 @@ test "a rebuild asked for during a scan runs one follow-up scan" {
     try t.expect(!fi.adopt());
 }
 
+test "a request during every scan of a long burst still gets its scan" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var probe: Probe = .{ .request_during_scans = 100 };
+    defer probe.deinit();
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, probe.scanner());
+    defer fi.close();
+    probe.fi = &fi;
+
+    fi.rebuild(probe.notify());
+
+    try t.expectEqual(@as(u32, 101), probe.scans);
+    try t.expect(!fi.busy());
+    try t.expect(fi.adopt());
+    try t.expectEqualStrings("scan-101", Fixture.firstName(&fi));
+}
+
 test "rebuilds from many threads at once leave one valid index" {
     var f: Fixture = .{ .tmp = undefined };
     try f.init();
@@ -250,7 +525,10 @@ test "rebuilds from many threads at once leave one valid index" {
     };
     var tally: Tally = .{};
     var threads: [8]std.Thread = undefined;
-    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, Notify{ .ctx = &tally, .ready = Tally.ready } });
+    const notify: Notify = .{ .ctx = &tally, .ready = Tally.ready };
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, notify });
+    }
     for (threads) |th| th.join();
 
     try t.expectEqual(@as(u32, 0), tally.failures.load(.monotonic));
@@ -322,10 +600,150 @@ test "opens empty over a missing or corrupt index" {
     defer missing.close();
     try t.expect(missing.view() == null);
 
-    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix", .data = "FLIX" ++ @as([200]u8, @splat(0)) });
+    try f.tmp.dir.writeFile(t.io, .{
+        .sub_path = "names.flix",
+        .data = "FLIX" ++ @as([200]u8, @splat(0)),
+    });
     var corrupt = try FileIndex.open(t.allocator, f.path, f.root, .{});
     defer corrupt.close();
     try t.expect(corrupt.view() == null);
+}
+
+fn topPath(fi: *const FileIndex, q: []const u8, buf: []u8) ?[]const u8 {
+    const l = fi.layers() orelse return null;
+    var hits: [8]@import("search.zig").Hit = undefined;
+    const n = l.search(q, &hits);
+    if (n == 0) return null;
+    return l.relativePath(hits[0].id, buf);
+}
+
+fn absPath(f: *Fixture, buf: []u8, rel: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ f.root, rel }) catch unreachable;
+}
+
+test "a file created after the scan is found once the update is adopted" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    try f.tmp.dir.createDirPath(t.io, "Documents");
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/old.txt", .data = "" });
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+    fi.rebuild(.{ .ready = struct {
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+    }.ready });
+    try t.expect(fi.adopt());
+    var buf: [256]u8 = undefined;
+    try t.expect(topPath(&fi, "fresh", &buf) == null);
+
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/fresh-notes.md", .data = "" });
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    try t.expectEqual(Updated.published, try fi.update(&.{absPath(&f, &abs_buf, "Documents/fresh-notes.md")}));
+    try t.expect(topPath(&fi, "fresh", &buf) == null);
+    try t.expect(fi.adopt());
+
+    try t.expectEqualStrings("Documents/fresh-notes.md", topPath(&fi, "fresh", &buf).?);
+    try t.expectEqual(Updated.unchanged, try fi.update(&.{absPath(&f, &abs_buf, "Documents/old.txt")}));
+}
+
+test "an update with no index on disk starts from an empty base" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+    try t.expect(fi.layers() == null);
+
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "first.txt", .data = "" });
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    try t.expectEqual(Updated.published, try fi.update(&.{absPath(&f, &abs_buf, "first.txt")}));
+    try t.expect(fi.adopt());
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("first.txt", topPath(&fi, "first", &buf).?);
+}
+
+test "compaction past the limit rewrites the mapped file with the changes" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "doomed.txt", .data = "" });
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+    fi.compact_after = 2;
+    fi.rebuild(.{ .ready = struct {
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+    }.ready });
+    try t.expect(fi.adopt());
+    try t.expectEqual(@as(u32, 1), fi.view().?.count());
+
+    var bufs: [3][std.posix.PATH_MAX]u8 = undefined;
+    for ([_][]const u8{ "one.txt", "two.txt" }) |p| try f.tmp.dir.writeFile(t.io, .{ .sub_path = p, .data = "" });
+    try f.tmp.dir.deleteFile(t.io, "doomed.txt");
+    _ = try fi.update(&.{
+        absPath(&f, &bufs[0], "one.txt"),
+        absPath(&f, &bufs[1], "two.txt"),
+        absPath(&f, &bufs[2], "doomed.txt"),
+    });
+    try t.expect(fi.adopt());
+
+    try t.expectEqual(@as(u32, 2), fi.view().?.count());
+    try t.expect(fi.current_live == null);
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("two.txt", topPath(&fi, "two", &buf).?);
+
+    var reopened = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer reopened.close();
+    try t.expectEqual(@as(u32, 2), reopened.view().?.count());
+    try t.expect(topPath(&reopened, "doomed", &buf) == null);
+}
+
+test "a rebuild hands its base to the updater, which replays what changed" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var probe: Probe = .{};
+    defer probe.deinit();
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, probe.scanner());
+    defer fi.close();
+    probe.fi = &fi;
+
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "late.txt", .data = "" });
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    _ = try fi.update(&.{absPath(&f, &abs_buf, "late.txt")});
+    // The probe's scan never lists late.txt, like a walk that passed its
+    // folder before the file appeared.
+    fi.rebuild(probe.notify());
+    try t.expect(fi.adopt());
+    var buf: [256]u8 = undefined;
+    try t.expect(topPath(&fi, "late", &buf) == null);
+
+    try t.expectEqual(Updated.published, try fi.update(&.{}));
+    try t.expect(fi.adopt());
+    try t.expectEqualStrings("late.txt", topPath(&fi, "late", &buf).?);
+    try t.expectEqualStrings("scan-1", topPath(&fi, "scan", &buf).?);
+}
+
+test "adopt drops a generation older than the one it holds" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var probe: Probe = .{};
+    defer probe.deinit();
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, probe.scanner());
+    defer fi.close();
+    probe.fi = &fi;
+
+    fi.rebuild(probe.notify());
+    _ = try fi.update(&.{});
+    try t.expect(fi.adopt());
+    fi.rebuild(probe.notify());
+    try t.expect(fi.adopt());
+    try t.expectEqualStrings("scan-2", Fixture.firstName(&fi));
+
+    // The updater still holds scan-1 and publishes before it sees scan-2.
+    try fi.publishWork();
+    try t.expect(!fi.adopt());
+    try t.expectEqualStrings("scan-2", Fixture.firstName(&fi));
 }
 
 test "open removes the temp files a crashed build left" {

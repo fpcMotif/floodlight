@@ -7,6 +7,7 @@
 //! keystroke and the window is right for names, which is what people type.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 pub const score_match: i32 = 16;
 pub const bonus_boundary: i32 = 8;
@@ -26,18 +27,21 @@ inline fn isSeparator(c: u8) bool {
     };
 }
 
-/// `needle` must already be lowercase. `name_start` is where the last path
-/// component begins inside `hay` (0 when `hay` is the name itself), so a
-/// match inside the file name outranks the same letters spread across
-/// directories.
-pub fn score(hay: []const u8, needle: []const u8, name_start: usize) ?i32 {
-    if (needle.len == 0) return 0;
-    if (needle.len > hay.len) return null;
+const Window = struct {
+    start: usize,
+    end: usize,
+};
+
+fn findWindow(hay: []const u8, needle: []const u8) ?Window {
+    assert(needle.len > 0);
+    assert(needle.len <= hay.len);
 
     var j: usize = 0;
+    var first: usize = 0;
     var end: usize = 0;
     for (hay, 0..) |c, i| {
         if (std.ascii.toLower(c) == needle[j]) {
+            if (j == 0) first = i;
             j += 1;
             if (j == needle.len) {
                 end = i;
@@ -48,25 +52,41 @@ pub fn score(hay: []const u8, needle: []const u8, name_start: usize) ?i32 {
 
     // Walk back from the end so the window starts at the last possible
     // place: "abc" in "a_xx_abc" scores the tight "abc", not the spread one.
-    var start = end;
-    j = needle.len;
-    var i = end + 1;
-    while (i > 0) {
-        i -= 1;
-        if (std.ascii.toLower(hay[i]) == needle[j - 1]) {
-            j -= 1;
-            if (j == 0) {
-                start = i;
-                break;
+    var start = first;
+    if (needle.len > 1) {
+        j = needle.len;
+        var i = end + 1;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.toLower(hay[i]) == needle[j - 1]) {
+                j -= 1;
+                if (j == 0) {
+                    start = i;
+                    break;
+                }
             }
         }
     }
+    assert(start <= end);
+    assert(end < hay.len);
+    return .{ .start = start, .end = end };
+}
 
+/// `needle` must already be lowercase. `name_start` is where the last path
+/// component begins inside `hay` (0 when `hay` is the name itself), so a
+/// match inside the file name outranks the same letters spread across
+/// directories.
+pub fn score(hay: []const u8, needle: []const u8, name_start: usize) ?i32 {
+    assert(name_start <= hay.len);
+    if (needle.len == 0) return 0;
+    if (needle.len > hay.len) return null;
+
+    const win = findWindow(hay, needle) orelse return null;
     var total: i32 = 0;
     var prev_match: ?usize = null;
-    j = 0;
-    var k = start;
-    while (k <= end) : (k += 1) {
+    var j: usize = 0;
+    var k = win.start;
+    while (k <= win.end) : (k += 1) {
         const c = hay[k];
         if (std.ascii.toLower(c) != needle[j]) continue;
 
@@ -96,6 +116,7 @@ pub fn score(hay: []const u8, needle: []const u8, name_start: usize) ?i32 {
         j += 1;
         if (j == needle.len) break;
     }
+    assert(j == needle.len);
 
     const name = hay[name_start..];
     if (name.len >= needle.len and startsWithFold(name, needle)) {
@@ -113,6 +134,11 @@ const first_max = score_match + 2 * bonus_name_start + bonus_in_name;
 const next_max = score_match + bonus_boundary + bonus_in_name + bonus_consecutive;
 /// A first character anywhere but position 0 can at most sit on a boundary.
 const first_inner_max = score_match + 2 * bonus_boundary + bonus_in_name;
+
+comptime {
+    assert(first_max > first_inner_max);
+    assert(bonus_exact_name > bonus_name_prefix);
+}
 
 /// No `score(hay, needle, _)` can exceed this. Search compares it with the
 /// worst hit it is keeping, so a candidate that cannot place is rejected on a
