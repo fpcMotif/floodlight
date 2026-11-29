@@ -15,4 +15,5 @@ comptime {
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("properties.zig");
 }
