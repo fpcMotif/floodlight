@@ -10,6 +10,7 @@ const log_line_count_max = 4096;
 const Metric = struct {
     name_buf: [metric_name_size_max]u8 = undefined,
     name_len: u32 = 0,
+    gate: Gate = .fails_job,
     base_min_us: f64 = std.math.inf(f64),
     head_min_us: f64 = std.math.inf(f64),
 
@@ -19,6 +20,8 @@ const Metric = struct {
 };
 
 const Side = enum { base, head };
+
+const Gate = enum { fails_job, report_only };
 
 const Tree = struct {
     side: Side,
@@ -162,10 +165,10 @@ fn parseCoreLog(log: []const u8, side: Side, table: *Table) void {
         const query_end = std.mem.indexOf(u8, line, " hits=") orelse continue;
         const query = std.mem.trim(u8, line["query=".len..query_end], " ");
         if (fieldNumber(line, " 1t_p50_us=")) |value_us| {
-            record(table, side, .{ "core/", query, "/1t" }, value_us);
+            record(table, side, .fails_job, .{ "core/", query, "/1t" }, value_us);
         }
         if (fieldNumber(line, " par_p50_us=")) |value_us| {
-            record(table, side, .{ "core/", query, "/par" }, value_us);
+            record(table, side, .report_only, .{ "core/", query, "/par" }, value_us);
         }
     }
     assert(line_index <= log_line_count_max);
@@ -179,14 +182,23 @@ fn parseAppLog(log: []const u8, side: Side, table: *Table) void {
         const line = lines.next() orelse break;
         if (!std.mem.startsWith(u8, line, prefix)) continue;
         const metric = fieldText(line, " metric=") orelse continue;
+        const gate = appGate(metric);
         if (fieldNumber(line, " p50_us=")) |value_us| {
-            record(table, side, .{ "app/", metric, "" }, value_us);
+            record(table, side, gate, .{ "app/", metric, "" }, value_us);
         }
         if (fieldNumber(line, " m_p50_us=")) |value_us| {
-            record(table, side, .{ "app/", metric, "/m" }, value_us);
+            record(table, side, gate, .{ "app/", metric, "/m" }, value_us);
         }
     }
     assert(line_index <= log_line_count_max);
+}
+
+// The first frame with icons waits on the icon worker thread, so like `/par`
+// it varies with runner thread scheduling: one CI run measured +27% with no
+// app change.
+fn appGate(metric: []const u8) Gate {
+    assert(metric.len > 0);
+    return if (std.mem.eql(u8, metric, "first_frame_with_icons")) .report_only else .fails_job;
 }
 
 fn fieldText(line: []const u8, key: []const u8) ?[]const u8 {
@@ -206,20 +218,21 @@ fn fieldNumber(line: []const u8, key: []const u8) ?f64 {
     return value;
 }
 
-fn record(table: *Table, side: Side, parts: [3][]const u8, value_us: f64) void {
+fn record(table: *Table, side: Side, gate: Gate, parts: [3][]const u8, value_us: f64) void {
     assert(value_us >= 0);
     assert(table.count <= metric_count_max);
     var name_buf: [metric_name_size_max]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "{s}{s}{s}", .{ parts[0], parts[1], parts[2] }) catch
         return;
-    const metric = findOrAdd(table, name) orelse return;
+    const metric = findOrAdd(table, name, gate) orelse return;
+    assert(metric.gate == gate);
     switch (side) {
         .base => metric.base_min_us = @min(metric.base_min_us, value_us),
         .head => metric.head_min_us = @min(metric.head_min_us, value_us),
     }
 }
 
-fn findOrAdd(table: *Table, name: []const u8) ?*Metric {
+fn findOrAdd(table: *Table, name: []const u8, gate: Gate) ?*Metric {
     assert(name.len > 0);
     assert(name.len <= metric_name_size_max);
     for (table.metrics[0..table.count]) |*metric| {
@@ -227,7 +240,7 @@ fn findOrAdd(table: *Table, name: []const u8) ?*Metric {
     }
     if (table.count == metric_count_max) return null;
     const metric = &table.metrics[table.count];
-    metric.* = .{ .name_len = @intCast(name.len) };
+    metric.* = .{ .name_len = @intCast(name.len), .gate = gate };
     @memcpy(metric.name_buf[0..name.len], name);
     table.count += 1;
     assert(table.count <= metric_count_max);
@@ -238,18 +251,28 @@ fn report(out: *std.Io.Writer, table: *const Table, options: *const Options) !u3
     assert(table.count <= metric_count_max);
     try out.print(
         "### Bench regression\n\nMinimum p50 over {d} rounds per tree. A metric regresses " ++
-            "when head exceeds base by more than {d:.0}% and {d:.1} us.\n\n",
+            "when head exceeds base by more than {d:.0}% and {d:.1} us. Parallel search " ++
+            "(`/par`) and `app/first_frame_with_icons` vary with runner thread scheduling, " ++
+            "so they report without failing the job.\n\n",
         .{ options.rounds, options.tolerance_pct, options.floor_us },
     );
     try out.writeAll("| metric | base p50 us | head p50 us | change | status |\n");
     try out.writeAll("|---|---:|---:|---:|---|\n");
     var regressions: u32 = 0;
+    var regressions_report_only: u32 = 0;
     for (table.metrics[0..table.count]) |*metric| {
         const status = classify(metric, options);
-        if (status == .regressed) regressions += 1;
+        if (status == .regressed) {
+            switch (metric.gate) {
+                .fails_job => regressions += 1,
+                .report_only => regressions_report_only += 1,
+            }
+        }
         try writeRow(out, metric, status);
     }
-    try out.print("\n{d} regressed of {d} metrics.\n", .{ regressions, table.count });
+    try out.print("\n{d} regressed of {d} metrics, plus {d} report-only.\n", .{
+        regressions, table.count, regressions_report_only,
+    });
     assert(regressions <= table.count);
     return regressions;
 }
@@ -278,7 +301,10 @@ fn writeRow(out: *std.Io.Writer, metric: *const Metric, status: Status) !void {
             else
                 0;
             const label = switch (status) {
-                .regressed => "**regressed**",
+                .regressed => switch (metric.gate) {
+                    .fails_job => "**regressed**",
+                    .report_only => "regressed (report-only)",
+                },
                 .improved => "improved",
                 else => "ok",
             };
