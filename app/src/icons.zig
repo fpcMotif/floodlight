@@ -123,7 +123,13 @@ pub const Cache = struct {
     wake: Wake = .{},
 
     pub fn init(gpa: std.mem.Allocator, icon_px: f64) Cache {
-        return .{ .gpa = gpa, .icon_px = icon_px };
+        var c: Cache = undefined;
+        c.initInPlace(gpa, icon_px);
+        return c;
+    }
+
+    pub fn initInPlace(c: *Cache, gpa: std.mem.Allocator, icon_px: f64) void {
+        c.* = .{ .gpa = gpa, .icon_px = icon_px };
     }
 
     pub fn deinit(c: *Cache) void {
@@ -252,13 +258,16 @@ pub const Cache = struct {
                 old.value.deinit(c.gpa);
             }
         }
-        var dead_seen: std.ArrayList([]const u8) = .empty;
-        defer dead_seen.deinit(c.gpa);
+        var dead_seen: [max_seen][]const u8 = undefined;
+        var dead_seen_n: usize = 0;
         var sit = c.kept_seen.keyIterator();
         while (sit.next()) |k| {
-            if (!containsSlice(live_keys, k.*)) dead_seen.append(c.gpa, k.*) catch {};
+            if (!containsSlice(live_keys, k.*) and dead_seen_n < dead_seen.len) {
+                dead_seen[dead_seen_n] = k.*;
+                dead_seen_n += 1;
+            }
         }
-        for (dead_seen.items) |k| {
+        for (dead_seen[0..dead_seen_n]) |k| {
             if (c.kept_seen.fetchRemove(k)) |old| c.gpa.free(old.key);
         }
     }
@@ -344,90 +353,101 @@ pub const Cache = struct {
 
         var changed = false;
         for (batch.items) |res| {
-            switch (res.bucket) {
-                .icon => {
-                    if (res.seq != c.session_seq) {
-                        c.gpa.free(res.key);
-                        if (res.icon) |ic| ic.deinit(c.gpa);
-                        continue;
-                    }
-                    c.in_flight -|= 1;
-                    if (res.icon) |ic| {
-                        if (c.entries.count() < max_icons and !c.entries.contains(res.key)) {
-                            if (c.entries.put(c.gpa, res.key, ic)) |_| {
-                                if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                                changed = true;
-                                continue;
-                            } else |_| {}
-                        }
-                        if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                        c.gpa.free(res.key);
-                        ic.deinit(c.gpa);
-                        continue;
-                    }
-                    if (c.seen.getPtr(res.key)) |st| st.* = .failed;
-                    c.gpa.free(res.key);
-                },
-                .kept_image => {
-                    c.kept_in_flight -|= 1;
-                    if (!c.kept_seen.contains(res.key)) {
-                        c.gpa.free(res.key);
-                        if (res.icon) |ic| ic.deinit(c.gpa);
-                        continue;
-                    }
-                    if (res.icon) |ic| {
-                        if (c.kept_images.count() < max_kept_thumbnails and !c.kept_images.contains(res.key)) {
-                            if (c.kept_images.put(c.gpa, res.key, ic)) |_| {
-                                if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                                changed = true;
-                                continue;
-                            } else |_| {}
-                        }
-                        if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                        c.gpa.free(res.key);
-                        ic.deinit(c.gpa);
-                        continue;
-                    }
-                    if (c.kept_seen.getPtr(res.key)) |st| st.* = .failed;
-                    c.gpa.free(res.key);
-                },
-                .transient_image => {
-                    if (res.seq != c.session_seq) {
-                        c.gpa.free(res.key);
-                        if (res.icon) |ic| ic.deinit(c.gpa);
-                        continue;
-                    }
-                    c.transient_in_flight -|= 1;
-                    if (res.icon) |ic| {
-                        if (!c.transient_images.contains(res.key) and ic.bgra.len <= max_transient_bytes) {
-                            while (c.transient_images.count() >= max_transient_images or
-                                (c.transient_bytes + ic.bgra.len > max_transient_bytes and c.transient_images.count() > 0))
-                            {
-                                const old_key = c.transient_images.keys()[0];
-                                const old_val = c.transient_images.values()[0];
-                                c.transient_bytes -|= old_val.bgra.len;
-                                c.transient_images.orderedRemoveAt(0);
-                                c.gpa.free(old_key);
-                                old_val.deinit(c.gpa);
-                            }
-                            if (c.transient_images.put(c.gpa, res.key, ic)) |_| {
-                                c.transient_bytes += ic.bgra.len;
-                                if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                                changed = true;
-                                continue;
-                            } else |_| {}
-                        }
-                        if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                        c.gpa.free(res.key);
-                        ic.deinit(c.gpa);
-                        continue;
-                    }
-                    if (c.transient_seen.getPtr(res.key)) |st| st.* = .failed;
-                    c.gpa.free(res.key);
-                },
-            }
+            const added = switch (res.bucket) {
+                .icon => c.pollIcon(res),
+                .kept_image => c.pollKeptImage(res),
+                .transient_image => c.pollTransientImage(res),
+            };
+            changed = changed or added;
         }
         return changed;
+    }
+
+    fn pollIcon(c: *Cache, res: Result) bool {
+        if (res.seq != c.session_seq) {
+            c.gpa.free(res.key);
+            if (res.icon) |ic| ic.deinit(c.gpa);
+            return false;
+        }
+        std.debug.assert(c.in_flight > 0);
+        c.in_flight -= 1;
+        if (res.icon) |ic| {
+            if (c.entries.count() < max_icons and !c.entries.contains(res.key)) {
+                if (c.entries.put(c.gpa, res.key, ic)) |_| {
+                    if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+                    return true;
+                } else |_| {}
+            }
+            if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+            c.gpa.free(res.key);
+            ic.deinit(c.gpa);
+            return false;
+        }
+        if (c.seen.getPtr(res.key)) |st| st.* = .failed;
+        c.gpa.free(res.key);
+        return false;
+    }
+
+    fn pollKeptImage(c: *Cache, res: Result) bool {
+        std.debug.assert(c.kept_in_flight > 0);
+        c.kept_in_flight -= 1;
+        if (!c.kept_seen.contains(res.key)) {
+            c.gpa.free(res.key);
+            if (res.icon) |ic| ic.deinit(c.gpa);
+            return false;
+        }
+        if (res.icon) |ic| {
+            if (c.kept_images.count() < max_kept_thumbnails and !c.kept_images.contains(res.key)) {
+                if (c.kept_images.put(c.gpa, res.key, ic)) |_| {
+                    if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+                    return true;
+                } else |_| {}
+            }
+            if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+            c.gpa.free(res.key);
+            ic.deinit(c.gpa);
+            return false;
+        }
+        if (c.kept_seen.getPtr(res.key)) |st| st.* = .failed;
+        c.gpa.free(res.key);
+        return false;
+    }
+
+    fn pollTransientImage(c: *Cache, res: Result) bool {
+        if (res.seq != c.session_seq) {
+            c.gpa.free(res.key);
+            if (res.icon) |ic| ic.deinit(c.gpa);
+            return false;
+        }
+        std.debug.assert(c.transient_in_flight > 0);
+        c.transient_in_flight -= 1;
+        if (res.icon) |ic| {
+            if (!c.transient_images.contains(res.key) and ic.bgra.len <= max_transient_bytes) {
+                while (c.transient_images.count() >= max_transient_images or
+                    (c.transient_bytes + ic.bgra.len > max_transient_bytes and c.transient_images.count() > 0))
+                {
+                    const old_key = c.transient_images.keys()[0];
+                    const old_val = c.transient_images.values()[0];
+                    std.debug.assert(c.transient_bytes >= old_val.bgra.len);
+                    c.transient_bytes -= old_val.bgra.len;
+                    c.transient_images.orderedRemoveAt(0);
+                    c.gpa.free(old_key);
+                    old_val.deinit(c.gpa);
+                }
+                if (c.transient_images.put(c.gpa, res.key, ic)) |_| {
+                    c.transient_bytes += ic.bgra.len;
+                    if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+                    return true;
+                } else |_| {}
+            }
+            if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
+            c.gpa.free(res.key);
+            ic.deinit(c.gpa);
+            return false;
+        }
+        if (c.transient_seen.getPtr(res.key)) |st| st.* = .failed;
+        c.gpa.free(res.key);
+        return false;
     }
 
     pub fn clear(c: *Cache) void {
@@ -537,7 +557,7 @@ pub const Cache = struct {
 
     fn run(c: *Cache) void {
         _ = pthread_set_qos_class_self_np(qos_class_user_initiated, 0);
-        while (true) {
+        while (!c.stopped) {
             var job: Job = undefined;
             {
                 c.mutex.lockUncancelable(c.io);

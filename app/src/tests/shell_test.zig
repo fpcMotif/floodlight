@@ -27,6 +27,7 @@ const HostSpy = struct {
     opened: std.ArrayList([]u8) = .empty,
     revealed: std.ArrayList([]u8) = .empty,
     clipboard_writes: usize = 0,
+    deliver_checks: usize = 0,
     icon_calls: std.atomic.Value(usize) = .init(0),
     decode_calls: std.atomic.Value(usize) = .init(0),
     main_thread_calls: std.atomic.Value(usize) = .init(0),
@@ -76,6 +77,7 @@ const HostSpy = struct {
 
     fn canDeliver(ctx: ?*anyopaque) bool {
         const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        spy.deliver_checks += 1;
         return spy.trusted;
     }
 
@@ -986,6 +988,27 @@ test "warming the board while hidden prepares first-page rows and thumbnails, re
     tester.settle(1);
     try t.expect(tester.hasText("28 entries"));
     try t.expect(tester.hasText("copied while hidden"));
+}
+
+test "warmHost at launch leaves the first hide no cold host calls" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    sh.warmHost();
+    try t.expectEqual(@as(usize, 1), spy.deliver_checks);
+    _ = sh.hotKey(.search, false);
+    const hide_out = sh.hotKey(.search, true);
+    try t.expectEqual(shell_mod.WindowOp.hide, hide_out.window);
+    try t.expectEqual(@as(usize, 1), spy.deliver_checks);
 }
 
 test "search writes leave warm rows valid, pinned overflow still selects a hidden capture, and clear wakes ready kept images" {

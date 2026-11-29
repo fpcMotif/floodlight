@@ -20,7 +20,7 @@ pub fn render(p: anytype, c: *ui.Context) void {
     searchBar(p, c);
     if (p.mode == .clipboard) {
         const cx: board_mod.Context = .{ .ctx = p.hooks.ctx, .app_icon = p.hooks.app_icon, .lookup_image = p.hooks.lookup_image, .decode_image = p.hooks.decode_image, .detailed_date = p.hooks.detailed_date, .query = p.field.text() };
-        if (p.board.view(c, cx)) |a| p.ask(.{ .clipboard = a });
+        if (p.board.view(c, &cx)) |a| p.ask(.{ .clipboard = a });
     } else if (p.field.text().len > 0 or p.list.visible.len > 0) {
         const well = chrome.well(c);
         defer well.end();
@@ -46,7 +46,7 @@ pub fn render(p: anytype, c: *ui.Context) void {
 /// Return on the board pastes; Space on an empty filter triggers Quick Look.
 fn boardField(p: anytype, r: anytype) void {
     if (r.changed) {
-        if (std.mem.eql(u8, p.field.text(), " ")) if (p.board.list.selection()) |e| if (p.board.previewable(e)) {
+        if (std.mem.eql(u8, p.field.text(), " ")) if (p.board.list.selection()) |e| if (p.board.previewable(&e)) {
             p.field.clear();
             return p.ask(.{ .clipboard = .{ .preview = e } });
         };
@@ -127,7 +127,13 @@ fn resultList(p: anytype, c: *ui.Context) void {
     const view_h = metrics.list_height - 2 * metrics.row_padding;
     chrome.revealSelection(c, &p.list, box.id(), view_h);
     const visible = p.list.visible;
-    const shown = list.rowsInView(c.scroll.get(box.id()) orelse 0, visible.len, metrics.row_height, view_h, 2);
+    const shown = list.rowsInView(.{
+        .offset = c.scroll.get(box.id()) orelse 0,
+        .len = visible.len,
+        .row_h = metrics.row_height,
+        .view_h = view_h,
+        .margin = 2,
+    });
     chrome.rowSpacer(c, "above", shown.first);
     for (shown.first..shown.end) |i| rowView(p, c, i);
     chrome.rowSpacer(c, "below", visible.len - shown.end);
@@ -151,7 +157,7 @@ fn rowView(p: anytype, c: *ui.Context, i: usize) void {
         search.stamp(a, r);
         if (r.modified) |secs| r.modified_label = p.hooks.describe_date(p.hooks.ctx, secs, a);
     }
-    const row = r.*;
+    const row: *const search.Row = r;
     ui.keyInt(c, i);
     const selected = i == p.list.selected;
     const top_hit = p.isTopHit(i);
@@ -204,7 +210,7 @@ fn suggestionTitle(p: anytype, c: *ui.Context, title: []const u8) void {
     ui.richText(c, title, spans, style);
 }
 
-fn subtitleLine(c: *ui.Context, row: search.Row, top_hit: bool) void {
+fn subtitleLine(c: *ui.Context, row: *const search.Row, top_hit: bool) void {
     const style: ui.TextStyle = .{ .size = type_size.chip, .weight = .medium, .color = chrome.tone(c.theme).secondary };
     const line = ui.div(c).row().gap(space.snug).itemsCenter();
     defer line.end();
@@ -235,7 +241,7 @@ fn iconKind(kind: search.Kind) icons.Kind {
     };
 }
 
-fn iconView(p: anytype, c: *ui.Context, row: search.Row, size: f32) void {
+fn iconView(p: anytype, c: *ui.Context, row: *const search.Row, size: f32) void {
     if (row.kind != .web) if (p.hooks.app_icon(p.hooks.ctx, row.path, iconKind(row.kind))) |img| {
         _ = ui.image(c, .{ .key = img.key, .source = .{ .pixels = img.pixels }, .max_width = size, .max_height = size, .radius = 0 });
         return;

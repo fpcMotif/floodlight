@@ -234,17 +234,17 @@ test "a copied path keeps what the inspector found until the selection moves" {
     const p = &f.p;
     const tester = &f.tester;
     try t.expect(tester.hasText("line two"));
-    try t.expect(p.board.previewable(p.board.list.selection().?));
+    try t.expect(p.board.previewable(&p.board.list.selection().?));
 
     try f.ts.tmp.dir.deleteFile(t.io, "note.txt");
     tester.frame();
-    try t.expect(p.board.previewable(p.board.list.selection().?));
+    try t.expect(p.board.previewable(&p.board.list.selection().?));
 
     _ = tester.shortcut(.{ .key = ui.Shortcut.down });
     tester.settle(1);
     _ = tester.shortcut(.{ .key = ui.Shortcut.up });
     tester.settle(1);
-    try t.expect(!p.board.previewable(p.board.list.selection().?));
+    try t.expect(!p.board.previewable(&p.board.list.selection().?));
 }
 
 test "a push past the board's ends stretches half a row at most, then rests" {

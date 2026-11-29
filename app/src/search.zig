@@ -45,7 +45,7 @@ pub const Row = struct {
     /// One of `web_engines`, listed under Google; never a Link Row.
     engine: bool = false,
 
-    pub fn extension(r: Row) []const u8 {
+    pub fn extension(r: *const Row) []const u8 {
         if (r.kind != .file) return "";
         const ext = std.fs.path.extension(r.title);
         return if (ext.len > 1) ext[1..] else "";
@@ -252,20 +252,21 @@ pub const Catalog = struct {
             cat.pending_query.appendSliceAssumeCapacity(text);
             cat.next_seq += 1;
             cat.pending_seq = cat.next_seq;
-            cat.searcher.submit(cat.pending_seq, v, text);
+            cat.searcher.submit(cat.pending_seq, &v, text);
             return cat.rank(arena, text, null, &.{});
         }
         cat.cancel();
         var hits: [max_file_hits]core.search.Hit = undefined;
-        const n = searchFiles(v, text, &hits);
-        return cat.rank(arena, text, v, hits[0..n]);
+        const n = searchFiles(&v, text, &hits);
+        return cat.rank(arena, text, &v, hits[0..n]);
     }
 
     pub fn poll(cat: *Catalog, session: Session) Poll {
+        var res: FileSearcher.Result = undefined;
         const taken: FileSearcher.Taken = if (cat.worker_started)
-            cat.searcher.takeResult()
+            cat.searcher.takeResult(&res)
         else
-            .{ .result = null, .active = false };
+            .{ .has_result = false, .active = false };
 
         var adopted = cat.inline_adopted;
         cat.inline_adopted = false;
@@ -287,14 +288,14 @@ pub const Catalog = struct {
             };
         }
 
-        if (taken.result) |res| {
+        if (taken.has_result) {
             if (cat.pending_seq != 0 and res.seq == cat.pending_seq) {
                 const answered_query = cat.pending_query.items;
                 cat.pending_seq = 0;
                 switch (session) {
                     .live => |live| {
                         if (!std.mem.eql(u8, live.query, answered_query)) return .stale;
-                        const rows = cat.rank(live.arena, live.query, res.view, res.slice()) catch |err| return .{ .failed = err };
+                        const rows = cat.rank(live.arena, live.query, &res.view, res.slice()) catch |err| return .{ .failed = err };
                         return .{ .merged = rows };
                     },
                     .retained => return .stale,
@@ -330,8 +331,11 @@ pub const Catalog = struct {
 
     fn runRebuild(cat: *Catalog) void {
         const fi = &(cat.files orelse unreachable);
-        while (true) {
-            while (cat.scan_pending.swap(false, .seq_cst)) {
+        const max_cycles: u32 = 1024;
+        var cycles: u32 = 0;
+        while (cycles < max_cycles) : (cycles += 1) {
+            var inner: u32 = 0;
+            while (inner < max_cycles and cat.scan_pending.swap(false, .seq_cst)) : (inner += 1) {
                 fi.rebuild(.{ .ctx = cat, .ready = onScanOutcome });
             }
             cat.scan_thread_alive.store(false, .seq_cst);
@@ -341,13 +345,7 @@ pub const Catalog = struct {
         cat.wake.wake(cat.wake.ctx);
     }
 
-    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?core.index.View, hits: []const core.search.Hit) ![]Row {
-        var rows: std.ArrayList(Row) = .empty;
-        const trimmed = std.mem.trim(u8, text, " ");
-        if (trimmed.len == 0) return rows.items;
-
-        const terms = core.search.Query.parse(trimmed);
-        try rows.ensureTotalCapacity(arena, cat.apps.items.len + max_rows);
+    fn scoreApps(cat: *const Catalog, arena: std.mem.Allocator, trimmed: []const u8, terms: *const core.search.Query, rows: *std.ArrayList(Row)) !void {
         apps: for (cat.apps.items) |a| {
             if (a.name_mask & terms.path_mask != terms.path_mask) continue;
             var s: i32 = 0;
@@ -355,31 +353,43 @@ pub const Catalog = struct {
             if (std.ascii.startsWithIgnoreCase(a.name, trimmed)) s += app_prefix_bonus;
             try rows.append(arena, .{ .kind = .app, .title = a.name, .subtitle = a.subtitle, .path = a.path, .score = s + app_bonus });
         }
+    }
 
-        if (file_view) |v| {
-            const root = v.root;
-            var file_rows: usize = 0;
-            for (hits) |h| {
-                var buf: [4096]u8 = undefined;
-                const rel = v.relativePath(h.id, &buf) orelse continue;
-                // Bundles are apps, listed above from the catalog; their insides are no one's.
-                if (std.mem.endsWith(u8, rel, ".app") or std.mem.indexOf(u8, rel, ".app/") != null) continue;
-                const path = try std.fs.path.join(arena, &.{ root, rel });
-                const subtitle = if (path.len >= rel.len and std.mem.eql(u8, path[path.len - rel.len ..], rel))
-                    path[path.len - rel.len ..]
-                else
-                    try arena.dupe(u8, rel);
-                try rows.append(arena, .{
-                    .kind = if (v.flags[h.id].dir) .folder else .file,
-                    .title = std.fs.path.basename(path),
-                    .subtitle = subtitle,
-                    .path = path,
-                    .score = h.score,
-                });
-                file_rows += 1;
-                if (file_rows == max_rows) break;
-            }
+    fn collectFileRows(arena: std.mem.Allocator, v: *const core.index.View, hits: []const core.search.Hit, rows: *std.ArrayList(Row)) !void {
+        const root = v.root;
+        var file_rows: usize = 0;
+        for (hits) |h| {
+            var buf: [4096]u8 = undefined;
+            const rel = v.relativePath(h.id, &buf) orelse continue;
+            // Bundles are apps, listed above from the catalog; their insides are no one's.
+            if (std.mem.endsWith(u8, rel, ".app") or std.mem.indexOf(u8, rel, ".app/") != null) continue;
+            const path = try std.fs.path.join(arena, &.{ root, rel });
+            const subtitle = if (path.len >= rel.len and std.mem.eql(u8, path[path.len - rel.len ..], rel))
+                path[path.len - rel.len ..]
+            else
+                try arena.dupe(u8, rel);
+            try rows.append(arena, .{
+                .kind = if (v.flags[h.id].dir) .folder else .file,
+                .title = std.fs.path.basename(path),
+                .subtitle = subtitle,
+                .path = path,
+                .score = h.score,
+            });
+            file_rows += 1;
+            if (file_rows == max_rows) break;
         }
+    }
+
+    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.index.View, hits: []const core.search.Hit) ![]Row {
+        var rows: std.ArrayList(Row) = .empty;
+        const trimmed = std.mem.trim(u8, text, " ");
+        if (trimmed.len == 0) return rows.items;
+
+        const terms = core.search.Query.parse(trimmed);
+        try rows.ensureTotalCapacity(arena, cat.apps.items.len + max_rows);
+        try cat.scoreApps(arena, trimmed, &terms, &rows);
+        if (file_view) |v| try collectFileRows(arena, v, hits, &rows);
+
         const link = try detectLink(arena, trimmed);
         const extra: usize = if (link != null) 2 else 1;
         const ranked_len = @min(rows.items.len, max_rows - extra);
@@ -458,20 +468,69 @@ fn buildQueryUrl(arena: std.mem.Allocator, prefix: []const u8, query: []const u8
     return out.items;
 }
 
-pub fn parseSuggestions(arena: std.mem.Allocator, body: []const u8) [][]const u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch return &.{};
-    defer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len < 2) return &.{};
-    const second = parsed.value.array.items[1];
-    if (second != .array) return &.{};
-    var out: std.ArrayList([]const u8) = .empty;
-    for (second.array.items) |item| {
-        if (item != .string or item.string.len == 0) continue;
-        const copy = arena.dupe(u8, item.string) catch break;
-        out.append(arena, copy) catch break;
-        if (out.items.len == max_suggestions) break;
+fn skipJsonValue(scanner: *std.json.Scanner, arena: std.mem.Allocator, initial_depth: u32) bool {
+    const max_depth: u32 = 16;
+    const max_tokens: u32 = 4096;
+    var depth: u32 = initial_depth;
+    var steps: u32 = 0;
+    while (steps < max_tokens) : (steps += 1) {
+        const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return false;
+        switch (tok) {
+            .array_begin, .object_begin => {
+                depth += 1;
+                if (depth > max_depth) return false;
+            },
+            .array_end, .object_end => {
+                if (depth == 0) return false;
+                depth -= 1;
+                if (depth == 0) return true;
+            },
+            .end_of_document => return false,
+            else => if (depth == 0) return true,
+        }
     }
-    return out.items;
+    return false;
+}
+
+pub fn parseSuggestions(arena: std.mem.Allocator, body: []const u8) [][]const u8 {
+    if (body.len == 0 or body.len > 256 * 1024) return &.{};
+    var scanner = std.json.Scanner.initCompleteInput(arena, body);
+    defer scanner.deinit();
+
+    if ((scanner.nextAlloc(arena, .alloc_if_needed) catch return &.{}) != .array_begin) return &.{};
+    if (!skipJsonValue(&scanner, arena, 0)) return &.{};
+    if ((scanner.nextAlloc(arena, .alloc_if_needed) catch return &.{}) != .array_begin) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    const max_items: u32 = 512;
+    var seen: u32 = 0;
+    var closed = false;
+    while (seen < max_items) : (seen += 1) {
+        const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return &.{};
+        switch (tok) {
+            .array_end => {
+                closed = true;
+                break;
+            },
+            .string => |s| if (s.len > 0 and out.items.len < max_suggestions) {
+                const copy = arena.dupe(u8, s) catch break;
+                out.append(arena, copy) catch break;
+            },
+            .allocated_string => |s| if (s.len > 0 and out.items.len < max_suggestions) {
+                out.append(arena, s) catch break;
+            },
+            .array_begin, .object_begin => if (!skipJsonValue(&scanner, arena, 1)) return &.{},
+            .object_end, .end_of_document => return &.{},
+            else => {},
+        }
+    }
+    if (!closed) return &.{};
+    const tail_limit = body.len + 2;
+    var tail: usize = 0;
+    while (tail < tail_limit) : (tail += 1) {
+        const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return &.{};
+        if (tok == .end_of_document) return out.items;
+    }
+    return &.{};
 }
 
 const web_tlds = [_][]const u8{
@@ -587,7 +646,7 @@ pub fn scanApps(cat: *Catalog, io: std.Io, folder: []const u8) !void {
     }
 }
 
-fn searchFiles(view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
+fn searchFiles(view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
     const trimmed = std.mem.trim(u8, text, " ");
     if (trimmed.len == 0) return 0;
     return core.search.search(view, trimmed, out);
@@ -598,7 +657,7 @@ const qos_class_user_interactive: c_uint = 0x21;
 
 const FileSearcher = struct {
     const max_query_bytes = 256;
-    const SearchFn = *const fn (?*anyopaque, core.index.View, []const u8, []core.search.Hit) usize;
+    const SearchFn = *const fn (?*anyopaque, *const core.index.View, []const u8, []core.search.Hit) usize;
     const ReadyFn = *const fn (?*anyopaque) void;
 
     const Result = struct {
@@ -613,7 +672,7 @@ const FileSearcher = struct {
     };
 
     const Taken = struct {
-        result: ?Result,
+        has_result: bool,
         active: bool,
     };
 
@@ -635,7 +694,7 @@ const FileSearcher = struct {
     ready_ctx: ?*anyopaque = null,
     ready_fn: ReadyFn = noReady,
 
-    fn defaultSearch(_: ?*anyopaque, view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
+    fn defaultSearch(_: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
         return searchFiles(view, text, out);
     }
 
@@ -664,30 +723,36 @@ const FileSearcher = struct {
         fs.thread = null;
     }
 
-    fn submit(fs: *FileSearcher, seq: u64, view: core.index.View, text: []const u8) void {
+    fn submit(fs: *FileSearcher, seq: u64, view: *const core.index.View, text: []const u8) void {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
         fs.req_seq = seq;
-        fs.req_view = view;
+        fs.req_view = view.*;
         const n = truncateUtf8(text, max_query_bytes);
         @memcpy(fs.req_buf[0..n], text[0..n]);
         fs.req_len = n;
         fs.cond.signal(fs.io);
     }
 
-    fn takeResult(fs: *FileSearcher) Taken {
+    fn takeResult(fs: *FileSearcher, out: *Result) Taken {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
-        const res: ?Result = if (fs.has_result) fs.result else null;
-        fs.has_result = false;
-        return .{ .result = res, .active = fs.busy or fs.req_seq > fs.served_seq };
+        const had = fs.has_result;
+        if (had) {
+            out.seq = fs.result.seq;
+            out.view = fs.result.view;
+            out.len = fs.result.len;
+            @memcpy(out.hits[0..out.len], fs.result.hits[0..out.len]);
+            fs.has_result = false;
+        }
+        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq };
     }
 
     fn run(fs: *FileSearcher) void {
         _ = pthread_set_qos_class_self_np(qos_class_user_interactive, 0);
         var query_buf: [max_query_bytes]u8 = undefined;
         var hits_buf: [max_file_hits]core.search.Hit = undefined;
-        while (true) {
+        while (!fs.stopped) {
             var seq: u64 = 0;
             var view: core.index.View = undefined;
             var query_len: usize = 0;
@@ -705,7 +770,7 @@ const FileSearcher = struct {
                 @memcpy(query_buf[0..query_len], fs.req_buf[0..query_len]);
                 fs.busy = true;
             }
-            const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, view, query_buf[0..query_len], &hits_buf));
+            const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, &view, query_buf[0..query_len], &hits_buf));
             var ready_fn: ReadyFn = undefined;
             var ready_ctx: ?*anyopaque = undefined;
             {
@@ -738,7 +803,7 @@ test "the worker searches only the newest waiting query" {
         seen_lens: [8]usize = @splat(0),
         seen_count: usize = 0,
 
-        fn searchFn(raw: ?*anyopaque, _: core.index.View, text: []const u8, _: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, _: *const core.index.View, text: []const u8, _: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             c.mutex.lockUncancelable(c.io);
             const idx = c.seen_count;
@@ -807,7 +872,7 @@ test "index adoption waits while the worker searches and supersedes unpolled hit
         abort: std.atomic.Value(bool) = .init(false),
         block_first: bool = true,
 
-        fn searchFn(raw: ?*anyopaque, view: core.index.View, text: []const u8, out: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             if (c.block_first) {
                 c.block_first = false;

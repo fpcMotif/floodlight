@@ -134,7 +134,7 @@ test "the inspector lays out only the head of a long text, cut between character
 test "the store skips a repeat of the newest entry only, pins, finds and prunes" {
     var ts = try TmpStore.init();
     defer ts.deinit();
-    const store = try openMemory(&ts);
+    var store = try openMemory(&ts);
     defer store.close();
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

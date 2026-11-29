@@ -31,7 +31,12 @@ fn errnoOf(err: anyerror) c_int {
 export fn ns_index_build(root: ?[*:0]const u8, out_path: ?[*:0]const u8) c_int {
     const r = root orelse return -22;
     const o = out_path orelse return -22;
-    const n = file_index.writeIndex(gpa, .{}, std.mem.span(r), std.mem.span(o)) catch |e| return errnoOf(e);
+    const n = file_index.writeIndex(
+        gpa,
+        .{},
+        std.mem.span(r),
+        std.mem.span(o),
+    ) catch |e| return errnoOf(e);
     return @intCast(@min(n, std.math.maxInt(c_int)));
 }
 
@@ -66,7 +71,9 @@ export fn ns_search(h: ?*const Handle, query: ?[*:0]const u8, out: ?[*]search.Hi
     const q = query orelse return 0;
     const dst = out orelse return 0;
     if (cap == 0) return 0;
-    const n = search.search(handle.view, std.mem.span(q), dst[0..@min(cap, search.max_k)]);
+    const limit = @min(cap, search.max_k);
+    const n = search.search(&handle.view, std.mem.span(q), dst[0..limit]);
+    std.debug.assert(n <= limit);
     return @intCast(n);
 }
 
@@ -74,13 +81,14 @@ export fn ns_relative_path(h: ?*const Handle, id: u32, buf: ?[*]u8, cap: u32) u3
     const handle = h orelse return 0;
     const dst = buf orelse return 0;
     if (cap == 0) return 0;
-    const v = handle.view;
+    const v = &handle.view;
     if (id >= v.count()) return 0;
     var scratch: [4096]u8 = undefined;
     const p = v.relativePath(id, &scratch) orelse return 0;
     if (p.len + 1 > cap) return 0;
     @memcpy(dst[0..p.len], p);
     dst[p.len] = 0;
+    std.debug.assert(dst[p.len] == 0);
     return @intCast(p.len);
 }
 

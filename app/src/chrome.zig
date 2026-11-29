@@ -216,7 +216,11 @@ pub fn rowSpacer(c: *ui.Context, name: []const u8, rows: usize) void {
 
 /// Scrolls a list box `view_h` tall so its selection shows, when asked to.
 pub fn revealSelection(c: *ui.Context, l: anytype, scroll_box: u64, view_h: f32) void {
-    if (l.takeScroll(c.scroll.get(scroll_box) orelse 0, view_h, metrics.row_height)) |y| c.setScroll(scroll_box, .y, y);
+    if (l.takeScroll(.{
+        .now = c.scroll.get(scroll_box) orelse 0,
+        .view_h = view_h,
+        .row_h = metrics.row_height,
+    })) |y| c.setScroll(scroll_box, .y, y);
 }
 
 /// The row the filter chips sit in; the caller ends it.
@@ -360,14 +364,14 @@ pub fn rowKey(c: *ui.Context, key: RowKey) void {
 
 pub fn compactCount(c: *ui.Context, n: usize) []const u8 {
     if (n < 1000) return c.print("{d}", .{n});
-    const tenths = (n + 50) / 100;
-    if (tenths % 10 == 0) return c.print("{d}K", .{tenths / 10});
-    return c.print("{d}.{d}K", .{ tenths / 10, tenths % 10 });
+    const tenths = @divFloor(n + 50, 100);
+    if (tenths % 10 == 0) return c.print("{d}K", .{@divFloor(tenths, 10)});
+    return c.print("{d}.{d}K", .{ @divFloor(tenths, 10), tenths % 10 });
 }
 
 pub fn formatSize(c: *ui.Context, bytes: u64) []const u8 {
     if (bytes < 1000) return c.print("{d} bytes", .{bytes});
-    if (bytes < 1_000_000) return c.print("{d} KB", .{(bytes + 500) / 1000});
+    if (bytes < 1_000_000) return c.print("{d} KB", .{@divFloor(bytes + 500, 1000)});
     const units = [_][]const u8{ "MB", "GB", "TB" };
     var scaled: f64 = @as(f64, @floatFromInt(bytes)) / 1_000_000;
     var u: usize = 0;

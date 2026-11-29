@@ -30,6 +30,16 @@ Every change must leave `make check` green. `make test-nanoui` runs `zig build b
 
 A comment says **why** because the code already says what. `///` states the contract: invariants, preconditions, units, ownership, and thread rules. `//` states the reason: constraints, measurements, and subtle bugs avoided. Neither repeats the operation on the next line.
 
+## Zig style
+
+Zig code in `core/` and `app/` follows TigerStyle (`~/.config/agent-guidance/languages/zig.md`) with five Nanospot overrides:
+
+- Pin control-plane state at startup and keep per-frame paths free of `gpa` allocations. Use bounded session arenas while visible and release idle memory per `docs/adr/0015-session-retention.md`.
+- Keep `core/` free of external dependencies, and limit `app/` to `nanoui` and macOS SDK frameworks. Write post-bootstrap repository scripts as `scripts/*.zig` or `build.zig` steps.
+- Coalesce background worker wakes onto the main queue. Run AppKit frame, hotkey, and drag callbacks to completion without synchronous I/O or nested run loops.
+- Assert `headless` after `app.run()` returns in `app/src/main.zig`. Keep explicit stop conditions on background worker loops so `deinit` and tests join threads cleanly.
+- Keep standard Zig `camelCase` function names across `core/` and `app/`. Put at least two assertions on state transitions, index math, queues, and C, SQLite, or disk boundaries. Keep `else if` where clear, and place blank lines around non-UI resource `defer` blocks.
+
 ## Design work
 
 - **Keep layout metrics in token tables.** Shared panel metrics live in `app/src/chrome.zig` (`metrics`, `space`, `type_size`, `fill`), and board metrics live in `app/src/board.zig` (`board_metrics`). Do not put raw layout literals at call sites.

@@ -85,11 +85,13 @@ pub const PasteboardReader = struct {
             objc.nsString("NSPasteboardURLReadingFileURLsOnlyKey"),
         });
         const urls = objc.msg(?objc.Object, of(ctx).board, "readObjectsForClasses:options:", .{ url_class, files_only }) orelse return &.{};
+        const total = objc.msg(objc.NSUInteger, urls, "count", .{});
+        const cap = @min(total, clipboard.max_file_count * 2 + 1);
         var out: std.ArrayList([]const u8) = .empty;
-        for (0..objc.msg(objc.NSUInteger, urls, "count", .{})) |i| {
+        for (0..cap) |i| {
             const url = objc.msg(objc.Object, objc.msg(objc.Object, urls, "objectAtIndex:", .{i}), "standardizedURL", .{});
-            const path = arena.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, url, "path", .{}))) catch continue;
-            out.append(arena, path) catch {};
+            const path = arena.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, url, "path", .{}))) catch return &.{};
+            out.append(arena, path) catch return &.{};
         }
         return out.items;
     }
@@ -209,6 +211,17 @@ const alpha_premultiplied_last: u32 = 1;
 const avif_quality: f64 = 0.75;
 const avif_most_of_png = 9;
 const max_image_pixels: usize = 64 * 1024 * 1024;
+const max_opaque_check_pixels: usize = 16 * 1024 * 1024;
+
+fn allPixelsOpaque(pixels: []const u8) bool {
+    std.debug.assert(pixels.len > 0);
+    std.debug.assert(pixels.len % 4 == 0);
+    var i: usize = 3;
+    while (i < pixels.len) : (i += 4) {
+        if (pixels[i] != 255) return false;
+    }
+    return true;
+}
 
 fn everyPixelOpaque(image: *anyopaque) bool {
     switch (CGImageGetAlphaInfo(image)) {
@@ -219,19 +232,21 @@ fn everyPixelOpaque(image: *anyopaque) bool {
     const h = CGImageGetHeight(image);
     if (w == 0 or h == 0) return false;
     const pixel_count = std.math.mul(usize, w, h) catch return false;
-    if (pixel_count > max_image_pixels) return false;
+    if (pixel_count > max_opaque_check_pixels) return false;
     const row_bytes = std.math.mul(usize, w, 4) catch return false;
     const byte_len = std.math.mul(usize, pixel_count, 4) catch return false;
+
     const pixels = std.heap.page_allocator.alloc(u8, byte_len) catch return false;
     defer std.heap.page_allocator.free(pixels);
+
     const space = CGColorSpaceCreateDeviceRGB() orelse return false;
     defer CFRelease(space);
+
     const context = CGBitmapContextCreate(pixels.ptr, w, h, 8, row_bytes, space, alpha_premultiplied_last) orelse return false;
     defer CFRelease(context);
+
     CGContextDrawImage(context, .{ .size = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) } }, image);
-    var i: usize = 3;
-    while (i < pixels.len) : (i += 4) if (pixels[i] != 255) return false;
-    return true;
+    return allPixelsOpaque(pixels);
 }
 
 pub fn compactImage(arena: std.mem.Allocator, png: []const u8) ?[]const u8 {
@@ -303,18 +318,25 @@ pub fn togglePreview(path: []const u8) void {
 /// An image entry's bytes as a file Quick Look can open.
 pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8 {
     if (png.len == 0) return null;
-    const dir = std.fs.path.join(gpa, &.{ std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), "NanospotPreviews" }) catch return null;
-    defer gpa.free(dir);
-    const dir_z = gpa.dupeSentinel(u8, dir, 0) catch return null;
-    defer gpa.free(dir_z);
+    const tmp = std.mem.trimEnd(u8, std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), "/");
+    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir_z = std.fmt.bufPrintSentinel(&dir_buf, "{s}/NanospotPreviews", .{tmp}, 0) catch return null;
     _ = std.c.mkdir(dir_z, 0o700);
-    const path = std.fmt.allocPrintSentinel(gpa, "{s}/{d}.png", .{ dir, id }, 0) catch return null;
+    const path = std.fmt.allocPrintSentinel(gpa, "{s}/{d}.png", .{ dir_z, id }, 0) catch return null;
     errdefer gpa.free(path);
     const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return null;
+    if (fd < 0) {
+        gpa.free(path);
+        return null;
+    }
     var ok = true;
     var written: usize = 0;
-    while (written < png.len) {
+    var spins: u32 = 0;
+    while (written < png.len) : (spins += 1) {
+        if (spins > png.len + 64) {
+            ok = false;
+            break;
+        }
         const n = std.c.write(fd, png[written..].ptr, png.len - written);
         if (n < 0 and std.c.errno(n) == .INTR) continue;
         if (n <= 0) {
@@ -329,6 +351,7 @@ pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8
         gpa.free(path);
         return null;
     }
+    std.debug.assert(written == png.len);
     return path;
 }
 

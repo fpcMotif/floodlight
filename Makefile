@@ -4,9 +4,9 @@ ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zi
 
 check:
 	@status=0; \
-	./scripts/test-core.sh || status=1; \
-	./scripts/test-nanoui.sh || status=1; \
-	./scripts/bench-nanoui-latency.sh || status=1; \
+	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)" || status=1; \
+	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)" || status=1; \
+	"$(ZIG)" run -lc scripts/bench_nanoui_latency.zig -- "$(ZIG)" || status=1; \
 	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
 	echo "check: all gates passed"
 
@@ -15,6 +15,7 @@ test: test-core test-nanoui
 format:
 	"$(ZIG)" fmt core/build.zig core/src
 	"$(ZIG)" fmt app/build.zig app/build.zig.zon app/src
+	"$(ZIG)" fmt scripts/*.zig
 
 build:
 	cd app && "$(ZIG)" build --release
@@ -23,7 +24,7 @@ bundle:
 	cd app && "$(ZIG)" build bundle --release
 
 install:
-	./scripts/install-app.sh
+	"$(ZIG)" run -lc scripts/install_app.zig -- "$(ZIG)"
 
 run:
 	cd app && "$(ZIG)" build run
@@ -32,16 +33,16 @@ install-zig:
 	./scripts/install-zig.sh
 
 test-core:
-	./scripts/test-core.sh
+	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)"
 
 test-nanoui:
-	./scripts/test-nanoui.sh
+	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)"
 
 bench-nanoui-latency:
-	./scripts/bench-nanoui-latency.sh
+	"$(ZIG)" run -lc scripts/bench_nanoui_latency.zig -- "$(ZIG)"
 
 bench-nanoui-memory:
-	./scripts/bench-nanoui-memory.sh
+	"$(ZIG)" run -lc scripts/bench_nanoui_memory.zig -- "$(ZIG)"
 
 docs:
 	bun --cwd=docs run build

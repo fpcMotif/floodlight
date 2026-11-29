@@ -122,7 +122,7 @@ const SubmitSpy = struct {
 pub fn populateCatalog(cat: *search.Catalog, count: usize) !void {
     for (0..count) |i| {
         const stem = app_stems[i % app_stems.len];
-        const tier = i / app_stems.len;
+        const tier = @divFloor(i, app_stems.len);
         const path = if (tier == 0)
             try std.fmt.allocPrint(cat.gpa, "/Applications/{s}.app", .{stem})
         else
@@ -132,11 +132,12 @@ pub fn populateCatalog(cat: *search.Catalog, count: usize) !void {
 }
 
 fn summarize(samples: []u64) Stats {
+    std.debug.assert(samples.len > 0);
     std.sort.pdq(u64, samples, {}, std.sort.asc(u64));
     const n = samples.len;
-    const p99_idx = @min(n - 1, (n * 99) / 100);
+    const p99_idx = @min(n - 1, @divFloor(n * 99, 100));
     return .{
-        .p50_ns = samples[n / 2],
+        .p50_ns = samples[@divFloor(n, 2)],
         .p99_ns = samples[p99_idx],
         .runs = n,
     };
@@ -524,7 +525,8 @@ fn measureBoardKeystrokes(gpa: std.mem.Allocator, runs: usize) !BoardBenchResult
 
     const samples = try gpa.alloc(u64, runs);
     defer gpa.free(samples);
-    const single_samples = try gpa.alloc(u64, @max(1, runs / board_queries.len));
+    const single_cap = try std.math.divCeil(usize, @max(1, runs), board_queries.len);
+    const single_samples = try gpa.alloc(u64, single_cap);
     defer gpa.free(single_samples);
     var single_n: usize = 0;
     for (samples, 0..) |*s, i| {

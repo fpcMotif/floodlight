@@ -5,6 +5,9 @@ const std = @import("std");
 const index = @import("index.zig");
 const scan_mod = @import("scan.zig");
 const sys = @import("sys.zig");
+const assert = std.debug.assert;
+
+const max_coalesced_rebuilds: u32 = 64;
 
 /// The walk a rebuild runs. Tests substitute one that records and interleaves.
 pub const Scanner = struct {
@@ -26,12 +29,22 @@ pub const Notify = struct {
 };
 
 /// Scans `root` and writes the index to `path`; returns the entry count.
-pub fn writeIndex(gpa: std.mem.Allocator, scanner: Scanner, root: []const u8, path: []const u8) !u32 {
+pub fn writeIndex(
+    gpa: std.mem.Allocator,
+    scanner: Scanner,
+    root: []const u8,
+    path: []const u8,
+) !u32 {
+    assert(path.len > 0);
+
     var b = index.Builder.init(gpa);
     defer b.deinit();
+
     try scanner.run(scanner.ctx, &b, root);
     try b.writeFile(sys.cwd, path);
-    return b.count();
+    const total = b.count();
+    assert(total <= index.no_parent);
+    return total;
 }
 
 pub const FileIndex = struct {
@@ -46,11 +59,20 @@ pub const FileIndex = struct {
 
     /// Maps the last good index at `path` if one is there, and starts empty
     /// otherwise. Removes temp files a crashed build left beside it.
-    pub fn open(gpa: std.mem.Allocator, path: []const u8, root: []const u8, scanner: Scanner) !FileIndex {
+    pub fn open(
+        gpa: std.mem.Allocator,
+        path: []const u8,
+        root: []const u8,
+        scanner: Scanner,
+    ) !FileIndex {
+        assert(path.len > 0);
+
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
+
         const owned_root = try gpa.dupe(u8, root);
         removeStaleTemps(gpa, path);
+        assert(owned_path.len == path.len);
         return .{
             .gpa = gpa,
             .path = owned_path,
@@ -84,10 +106,12 @@ pub const FileIndex = struct {
     /// Swaps in the newest finished index and unmaps the old one; true when
     /// the index changed. Call it on the thread that runs queries.
     pub fn adopt(fi: *FileIndex) bool {
+        assert(fi.path.len > 0);
         const next = fi.ready.swap(null, .acq_rel) orelse return false;
         if (fi.current) |*m| m.close();
         fi.current = next.*;
         fi.gpa.destroy(next);
+        assert(fi.current != null);
         return true;
     }
 
@@ -95,8 +119,10 @@ pub const FileIndex = struct {
     /// When a scan is already running, it returns at once and the running
     /// caller scans once more, so a burst of requests costs one extra scan.
     pub fn rebuild(fi: *FileIndex, notify: Notify) void {
+        assert(fi.path.len > 0);
         _ = fi.requested.fetchAdd(1, .seq_cst);
-        while (fi.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) == null) {
+        for (0..max_coalesced_rebuilds) |_| {
+            if (fi.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) break;
             _ = fi.requested.swap(0, .seq_cst);
             const outcome = fi.buildOnce();
             fi.running.store(false, .seq_cst);
@@ -128,8 +154,10 @@ pub const FileIndex = struct {
 fn removeStaleTemps(gpa: std.mem.Allocator, path: []const u8) void {
     const dir = std.fs.path.dirname(path) orelse ".";
     const base = std.fs.path.basename(path);
+
     var listing = index.Builder.init(gpa);
     defer listing.deinit();
+
     scan_mod.scan(&listing, dir, .{ .skip_hidden = false, .max_depth = 1 }) catch return;
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     for (0..listing.count()) |i| {
@@ -174,7 +202,8 @@ const Probe = struct {
         }
         try b.setRoot(root);
         var name_buf: [16]u8 = undefined;
-        _ = try b.add(index.no_parent, try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans}), .{});
+        const name = try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans});
+        _ = try b.add(index.no_parent, name, .{});
     }
 
     fn ready(ctx: ?*anyopaque, outcome: Outcome) void {
@@ -250,7 +279,10 @@ test "rebuilds from many threads at once leave one valid index" {
     };
     var tally: Tally = .{};
     var threads: [8]std.Thread = undefined;
-    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, Notify{ .ctx = &tally, .ready = Tally.ready } });
+    const notify: Notify = .{ .ctx = &tally, .ready = Tally.ready };
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, FileIndex.rebuild, .{ &fi, notify });
+    }
     for (threads) |th| th.join();
 
     try t.expectEqual(@as(u32, 0), tally.failures.load(.monotonic));
@@ -322,7 +354,10 @@ test "opens empty over a missing or corrupt index" {
     defer missing.close();
     try t.expect(missing.view() == null);
 
-    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix", .data = "FLIX" ++ @as([200]u8, @splat(0)) });
+    try f.tmp.dir.writeFile(t.io, .{
+        .sub_path = "names.flix",
+        .data = "FLIX" ++ @as([200]u8, @splat(0)),
+    });
     var corrupt = try FileIndex.open(t.allocator, f.path, f.root, .{});
     defer corrupt.close();
     try t.expect(corrupt.view() == null);

@@ -44,10 +44,12 @@ pub fn noDecodeImage(_: ?*anyopaque, _: []const u8, _: []const u8, _: u32, _: u3
 }
 
 pub fn thumbKey(buf: *[32]u8, id: i64) ?[]const u8 {
+    comptime std.debug.assert(32 >= "entry.-9223372036854775808".len);
     return std.fmt.bufPrint(buf, "entry.{d}", .{id}) catch null;
 }
 
 pub fn fullImageKey(buf: *[40]u8, id: i64) ?[]const u8 {
+    comptime std.debug.assert(40 >= "entry.full.-9223372036854775808".len);
     return std.fmt.bufPrint(buf, "entry.full.{d}", .{id}) catch null;
 }
 
@@ -101,7 +103,7 @@ pub const Action = union(enum) {
 };
 
 pub const Board = struct {
-    store: ?*const clipboard.Store,
+    store: ?*clipboard.Store,
     list: History,
     scratch_arena: std.heap.ArenaAllocator,
     /// The selection's payload: a full image, a file's head.
@@ -128,10 +130,23 @@ pub const Board = struct {
     total_counts: ?[Filter.options.len]usize = null,
     truncated: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, store: ?*const clipboard.Store, clock: clipboard.Clock) Board {
-        var b: Board = .{ .store = store, .clock = clock, .list = .init(gpa), .scratch_arena = .init(gpa), .detail_arena = .init(gpa), .thumb_arena = .init(gpa), .warm_arena = .init(gpa) };
-        b.list.markStale();
+    pub fn init(gpa: std.mem.Allocator, store: ?*clipboard.Store, clock: clipboard.Clock) Board {
+        var b: Board = undefined;
+        b.initInPlace(gpa, store, clock);
         return b;
+    }
+
+    pub fn initInPlace(b: *Board, gpa: std.mem.Allocator, store: ?*clipboard.Store, clock: clipboard.Clock) void {
+        b.* = .{
+            .store = store,
+            .clock = clock,
+            .list = .init(gpa),
+            .scratch_arena = .init(gpa),
+            .detail_arena = .init(gpa),
+            .thumb_arena = .init(gpa),
+            .warm_arena = .init(gpa),
+        };
+        b.list.markStale();
     }
 
     pub fn deinit(b: *Board) void {
@@ -305,7 +320,7 @@ pub const Board = struct {
         return std.fmt.allocPrint(arena, "Paste to {s}", .{b.paste_target}) catch "Paste";
     }
 
-    pub fn previewable(b: *Board, e: Entry) bool {
+    pub fn previewable(b: *Board, e: *const Entry) bool {
         return b.factsOf(e).previewable;
     }
 
@@ -356,7 +371,7 @@ pub const Board = struct {
         }
     }
 
-    fn thumbnailOf(b: *Board, e: Entry) []const u8 {
+    fn thumbnailOf(b: *Board, e: *const Entry) []const u8 {
         if (b.thumbnails.get(e.id)) |bytes| return bytes;
         const gpa = b.thumb_arena.child_allocator;
         if (b.thumbnails.count() >= max_thumbnails) {
@@ -369,7 +384,7 @@ pub const Board = struct {
     }
 
     /// Loads what the inspector shows for the selection, once per entry.
-    fn loadDetail(b: *Board, c: *ui.Context, e: Entry) void {
+    fn loadDetail(b: *Board, c: *ui.Context, e: *const Entry) void {
         if (b.detail_id != e.id) {
             b.detail_passing = b.detail_id != null and c.time - b.detail_at < held_key_gap_seconds;
             b.detail_id = e.id;
@@ -386,7 +401,7 @@ pub const Board = struct {
     }
 
     /// One `stat` per entry the selection lands on, never one per frame.
-    fn factsOf(b: *Board, e: Entry) clipboard.Facts {
+    fn factsOf(b: *Board, e: *const Entry) clipboard.Facts {
         if (b.facts_id != e.id) {
             b.facts = clipboard.facts(e);
             b.facts_id = e.id;
@@ -416,13 +431,13 @@ pub const Board = struct {
         if (c.shortcut(.{ .key = '.', .cmd = true })) b.togglePin();
         if (c.shortcut(.{ .key = 'd', .cmd = true })) b.delete();
         if (c.shortcut(.{ .key = 'k', .cmd = true })) return .{ .actions = e };
-        if (c.shortcut(.{ .key = 'y', .cmd = true }) and b.previewable(e)) return .{ .preview = e };
-        if (field_empty and c.shortcut(.{ .key = ' ' }) and b.previewable(e)) return .{ .preview = e };
+        if (c.shortcut(.{ .key = 'y', .cmd = true }) and b.previewable(&e)) return .{ .preview = e };
+        if (field_empty and c.shortcut(.{ .key = ' ' }) and b.previewable(&e)) return .{ .preview = e };
         return null;
     }
 
     /// The well below the search row; returns what a click asked for.
-    pub fn view(b: *Board, c: *ui.Context, host: Context) ?Action {
+    pub fn view(b: *Board, c: *ui.Context, host: *const Context) ?Action {
         const m = board_metrics;
         const well = chrome.well(c);
         defer well.end();
@@ -458,7 +473,7 @@ pub const Board = struct {
         const counts = b.total_counts orelse blk: {
             var out: [Filter.options.len]usize = @splat(0);
             out[0] = b.list.rows.len;
-            for (b.list.rows) |e| {
+            for (b.list.rows) |*e| {
                 switch (e.kind) {
                     .text => out[1] += 1,
                     .file => out[2] += 1,
@@ -475,28 +490,34 @@ pub const Board = struct {
         }
     }
 
-    fn historyList(b: *Board, c: *ui.Context, host: Context) ?Action {
+    fn historyList(b: *Board, c: *ui.Context, host: *const Context) ?Action {
         const m = board_metrics;
         const col = ui.div(c).column().w(m.list_width).h(m.list_height).scrollY().p(metrics.row_padding);
         defer col.end();
         chrome.boundOverscroll(c, col.id());
         chrome.revealSelection(c, &b.list, col.id(), m.list_height - 2 * metrics.row_padding);
         const total_len = b.totalVisibleCount();
-        const shown = list.rowsInView(c.scroll.get(col.id()) orelse 0, total_len, metrics.row_height, m.list_height, margin_rows);
+        const shown = list.rowsInView(.{
+            .offset = c.scroll.get(col.id()) orelse 0,
+            .len = total_len,
+            .row_h = metrics.row_height,
+            .view_h = m.list_height,
+            .margin = margin_rows,
+        });
         if (b.hasPartialRows() and shown.end > b.list.visible.len) b.ensureFullRows();
         const visible = b.list.visible;
         const clamped_end = @min(shown.end, visible.len);
         const clamped_first = @min(shown.first, clamped_end);
         chrome.rowSpacer(c, "above", clamped_first);
         var asked: ?Action = null;
-        for (visible[clamped_first..clamped_end], clamped_first..) |e, i| if (b.rowView(c, host, e, i)) |a| {
+        for (visible[clamped_first..clamped_end], clamped_first..) |*e, i| if (b.rowView(c, host, e, i)) |a| {
             asked = a;
         };
         chrome.rowSpacer(c, "below", b.totalVisibleCount() -| clamped_end);
         return asked;
     }
 
-    fn rowView(b: *Board, c: *ui.Context, host: Context, e: Entry, i: usize) ?Action {
+    fn rowView(b: *Board, c: *ui.Context, host: *const Context, e: *const Entry, i: usize) ?Action {
         const quiet = chrome.tone(c.theme).secondary;
         ui.keyInt(c, @intCast(e.id));
         const selected = i == b.list.selected;
@@ -517,10 +538,10 @@ pub const Board = struct {
             }
         }
         chrome.rowKey(c, if (selected) .enter else .none);
-        return if (it.double_clicked) .{ .paste = e } else null;
+        return if (it.double_clicked) .{ .paste = e.* } else null;
     }
 
-    fn iconView(b: *Board, c: *ui.Context, host: Context, e: Entry, i: usize) void {
+    fn iconView(b: *Board, c: *ui.Context, host: *const Context, e: *const Entry, i: usize) void {
         const size = metrics.icon_size;
         const th = c.theme;
         const blue = chrome.hue(th, .blue);
@@ -574,7 +595,7 @@ pub const Board = struct {
         return .unknown;
     }
 
-    fn inspector(b: *Board, c: *ui.Context, host: Context) void {
+    fn inspector(b: *Board, c: *ui.Context, host: *const Context) void {
         const th = c.theme;
         const pane = ui.div(c).column().grow().hFull().bg(th.text.alpha(fill.inspector)).scrollY().p(space.edge).gap(space.edge);
         defer pane.end();
@@ -583,13 +604,13 @@ pub const Board = struct {
             ui.text(c, "Select an entry", .{ .size = type_size.empty_state, .weight = .medium, .color = chrome.tone(th).tertiary });
             return;
         };
-        b.loadDetail(c, e);
-        b.preview(c, host, e);
+        b.loadDetail(c, &e);
+        b.preview(c, host, &e);
         chrome.divider(c, .across);
-        b.information(c, host, e);
+        b.information(c, host, &e);
     }
 
-    fn rowThumbnail(b: *Board, c: *ui.Context, host: Context, e: Entry, size: f32, keep: bool) ?icons.Image {
+    fn rowThumbnail(b: *Board, c: *ui.Context, host: *const Context, e: *const Entry, size: f32, keep: bool) ?icons.Image {
         var key_buf: [32]u8 = undefined;
         const key = thumbKey(&key_buf, e.id) orelse return null;
         if (host.lookup_image(host.ctx, key)) |img| return img;
@@ -599,7 +620,7 @@ pub const Board = struct {
         return host.decode_image(host.ctx, key, thumb, px, px, keep);
     }
 
-    fn preview(b: *Board, c: *ui.Context, host: Context, e: Entry) void {
+    fn preview(b: *Board, c: *ui.Context, host: *const Context, e: *const Entry) void {
         const th = c.theme;
         const quiet = chrome.tone(th).secondary;
         const title_style: ui.TextStyle = .{ .size = type_size.row_title, .weight = .semibold, .wrap = true, .max_lines = 2 };
@@ -665,7 +686,7 @@ pub const Board = struct {
         }
     }
 
-    fn information(b: *Board, c: *ui.Context, host: Context, e: Entry) void {
+    fn information(b: *Board, c: *ui.Context, host: *const Context, e: *const Entry) void {
         const a = c.arena.allocator();
         const col = ui.div(c).column().wFull().gap(space.pad);
         defer col.end();
@@ -714,7 +735,7 @@ pub const Board = struct {
         const e = b.list.selection();
         var asked: ?Action = null;
         if (chrome.footerChip(c, b.pasteLabel(c.arena.allocator()), "↵", e != null)) asked = .{ .paste = e.? };
-        const can_preview = if (e) |x| b.previewable(x) else false;
+        const can_preview = if (e) |*x| b.previewable(x) else false;
         if (chrome.footerChip(c, "Preview", "Space", can_preview)) asked = .{ .preview = e.? };
         if (chrome.footerChip(c, "Actions", "⌘K", e != null)) asked = .{ .actions = e.? };
         return asked;
@@ -759,15 +780,18 @@ fn mediaBox(c: *ui.Context, img: ?icons.Image, width: f32) void {
 fn codeLines(c: *ui.Context, text: []const u8) void {
     const th = c.theme;
     const quiet = chrome.tone(th).secondary;
-    const total = std.mem.count(u8, text, "\n") + 1;
-    const shown = @min(total, max_code_lines);
+    var lines: [max_code_lines][]const u8 = undefined;
+    var shown: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (shown < max_code_lines) {
+        lines[shown] = it.next() orelse break;
+        shown += 1;
+    }
+    const truncated = it.peek() != null;
     const gutter = board_metrics.gutter_widths[@min(board_metrics.gutter_widths.len - 1, std.math.log10_int(@max(1, shown)))];
     const box = ui.div(c).column().wFull().p(space.pad).gap(space.text).rounded(metrics.media_radius).bg(th.muted.alpha(fill.code));
     defer box.end();
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var i: usize = 0;
-    while (it.next()) |line| : (i += 1) {
-        if (i == shown) break;
+    for (lines[0..shown], 0..) |line, i| {
         ui.keyInt(c, i);
         const row = ui.div(c).row().gap(space.pad).itemsStart();
         defer row.end();
@@ -778,5 +802,5 @@ fn codeLines(c: *ui.Context, text: []const u8) void {
         }
         ui.text(c, if (line.len == 0) " " else std.mem.trimEnd(u8, shownHead(line, 1), "\r"), .{ .size = type_size.chip, .mono = true, .truncate = .ellipsis });
     }
-    if (total > shown) ui.text(c, "Preview truncated", .{ .size = type_size.caption, .weight = .medium, .color = quiet });
+    if (truncated) ui.text(c, "Preview truncated", .{ .size = type_size.caption, .weight = .medium, .color = quiet });
 }

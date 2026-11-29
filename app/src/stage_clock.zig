@@ -20,7 +20,7 @@ pub const FrameSample = struct {
     built_ns: ?u64 = null,
     presented_ns: ?u64 = null,
 
-    pub fn deltas(s: FrameSample) ?FrameDeltas {
+    pub fn deltas(s: *const FrameSample) ?FrameDeltas {
         const pres_t = s.presented_ns orelse return null;
         const pub_t = s.published_ns orelse s.input_ns;
         const built_t = s.built_ns orelse pres_t;
@@ -55,7 +55,7 @@ pub const SwitchSample = struct {
     resized_ns: ?u64 = null,
     ordered_ns: ?u64 = null,
 
-    pub fn deltas(s: SwitchSample) SwitchDeltas {
+    pub fn deltas(s: *const SwitchSample) SwitchDeltas {
         const pres_t = s.presence_ns orelse s.input_ns;
         const query_t = s.store_query_ns orelse pres_t;
         const res_t = s.resized_ns orelse query_t;
@@ -77,7 +77,7 @@ pub const ActionSample = struct {
     hide_start_ns: ?u64 = null,
     hide_end_ns: ?u64 = null,
 
-    pub fn deltas(s: ActionSample) ?ActionDeltas {
+    pub fn deltas(s: *const ActionSample) ?ActionDeltas {
         const hide_end = s.hide_end_ns orelse return null;
         const apply_t = s.apply_ns orelse s.input_ns;
         const action_ns = if (s.action_start_ns != null and s.action_end_ns != null)
@@ -107,12 +107,15 @@ pub fn summarize(samples: []u64) Summary {
     if (samples.len == 0) return .{ .runs = 0, .p50_ns = 0, .p99_ns = 0, .max_ns = 0 };
     std.sort.pdq(u64, samples, {}, std.sort.asc(u64));
     const n = samples.len;
-    return .{
+    const sum: Summary = .{
         .runs = n,
-        .p50_ns = samples[n / 2],
-        .p99_ns = samples[@min(n - 1, n * 99 / 100)],
+        .p50_ns = samples[@divFloor(n, 2)],
+        .p99_ns = samples[@min(n - 1, @divFloor(n * 99, 100))],
         .max_ns = samples[n - 1],
     };
+    std.debug.assert(sum.p50_ns <= sum.p99_ns);
+    std.debug.assert(sum.p99_ns <= sum.max_ns);
+    return sum;
 }
 
 const t = std.testing;

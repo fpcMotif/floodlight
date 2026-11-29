@@ -31,6 +31,10 @@ pub const Filter = enum {
     pub const primary = [_]Filter{ .all, .apps, .files, .folders };
     pub const dynamic = [_]Filter{ .pdfs, .images, .documents };
 
+    comptime {
+        std.debug.assert(primary.len + dynamic.len == std.enums.values(Filter).len);
+    }
+
     pub fn title(f: Filter) []const u8 {
         return switch (f) {
             .all => "All",
@@ -155,7 +159,7 @@ const RetainedBoard = struct {
 
 pub const Panel = struct {
     catalog: *search.Catalog,
-    store: ?*const clipboard.Store = null,
+    store: ?*clipboard.Store = null,
     hooks: Hooks,
     clock: Clock = .wall_clock,
     retention_seconds: f64 = default_retention_seconds,
@@ -189,8 +193,24 @@ pub const Panel = struct {
     height: f32 = metrics.search_height,
     width: f32 = metrics.width,
 
-    pub fn init(gpa: std.mem.Allocator, catalog: *search.Catalog, store: ?*const clipboard.Store, hooks: Hooks) Panel {
-        return .{ .catalog = catalog, .store = store, .hooks = hooks, .clock = hooks.clock, .list = .init(gpa), .board = .init(gpa, store, hooks.clock), .frequent_arena = .init(gpa), .action_arena = .init(gpa) };
+    pub fn init(gpa: std.mem.Allocator, catalog: *search.Catalog, store: ?*clipboard.Store, hooks: Hooks) Panel {
+        var p: Panel = undefined;
+        p.initInPlace(gpa, catalog, store, hooks);
+        return p;
+    }
+
+    pub fn initInPlace(p: *Panel, gpa: std.mem.Allocator, catalog: *search.Catalog, store: ?*clipboard.Store, hooks: Hooks) void {
+        p.* = .{
+            .catalog = catalog,
+            .store = store,
+            .hooks = hooks,
+            .clock = hooks.clock,
+            .board = undefined,
+            .list = .init(gpa),
+            .frequent_arena = .init(gpa),
+            .action_arena = .init(gpa),
+        };
+        p.board.initInPlace(gpa, store, hooks.clock);
     }
 
     pub fn deinit(p: *Panel) void {
@@ -288,9 +308,11 @@ pub const Panel = struct {
         if (p.retention_seconds <= 0 or p.field.text().len == 0) return p.forgetSearch();
         const gpa = p.list.arena.child_allocator;
         p.retained_search.query.clearRetainingCapacity();
-        p.retained_search.query.appendSlice(gpa, p.field.text()) catch {};
+        p.retained_search.query.appendSlice(gpa, p.field.text()) catch return p.forgetSearch();
         p.retained_search.path.clearRetainingCapacity();
-        if (p.list.selection()) |row| p.retained_search.path.appendSlice(gpa, row.path) catch {};
+        if (p.list.selection()) |row| p.retained_search.path.appendSlice(gpa, row.path) catch {
+            p.retained_search.path.clearRetainingCapacity();
+        };
         p.retained_search.filter = p.list.filter;
         p.retained_search.hidden_at = now;
     }
@@ -300,7 +322,7 @@ pub const Panel = struct {
         if (p.retention_seconds <= 0 or (p.field.text().len == 0 and l.filter == .all and l.selected == 0)) return p.forgetBoard();
         const gpa = p.list.arena.child_allocator;
         p.retained_board.query.clearRetainingCapacity();
-        p.retained_board.query.appendSlice(gpa, p.field.text()) catch {};
+        p.retained_board.query.appendSlice(gpa, p.field.text()) catch return p.forgetBoard();
         p.retained_board.filter = l.filter;
         p.retained_board.selected_id = if (l.selection()) |e| e.id else null;
         p.retained_board.hidden_at = now;
@@ -505,32 +527,37 @@ pub const Panel = struct {
 
     fn frameKey(p: *const Panel) u64 {
         var h: std.hash.Wyhash = .init(0);
-        hashValue(&h, p.mode);
-        hashValue(&h, p.catalog.indexing());
-        hashValue(&h, p.catalog.hasFileIndex());
-        hashValue(&h, p.panelWidth());
-        hashValue(&h, p.panelHeight());
+        hashEnum(&h, p.mode);
+        hashBool(&h, p.catalog.indexing());
+        hashBool(&h, p.catalog.hasFileIndex());
+        hashFloat32(&h, p.panelWidth());
+        hashFloat32(&h, p.panelHeight());
         hashBytes(&h, p.field.text());
         switch (p.mode) {
             .search => {
-                hashValue(&h, p.list.filter);
-                hashValue(&h, p.list.selected);
-                for (p.list.visible) |r| {
-                    hashValue(&h, r.kind);
+                hashEnum(&h, p.list.filter);
+                hashInt(&h, @as(u64, p.list.selected));
+                for (p.list.visible) |*r| {
+                    hashEnum(&h, r.kind);
                     hashBytes(&h, r.path);
                 }
             },
             .clipboard => {
                 const l = &p.board.list;
-                hashValue(&h, l.filter);
-                hashValue(&h, l.selected);
-                hashValue(&h, p.board.totalCounts());
+                hashEnum(&h, l.filter);
+                hashInt(&h, @as(u64, l.selected));
+                if (p.board.totalCounts()) |tc| {
+                    hashBool(&h, true);
+                    for (tc) |n| hashInt(&h, @as(u64, n));
+                } else {
+                    hashBool(&h, false);
+                }
                 const now = p.clock.now();
                 const minute_f = if (std.math.isFinite(now)) std.math.clamp(@floor(now / 60), -1e15, 1e15) else 0;
-                hashValue(&h, @as(i64, @intFromFloat(minute_f)));
-                for (l.visible) |e| {
-                    hashValue(&h, e.id);
-                    hashValue(&h, e.pinned_at orelse std.math.inf(f64));
+                hashInt(&h, @as(i64, @intFromFloat(minute_f)));
+                for (l.visible) |*e| {
+                    hashInt(&h, e.id);
+                    hashFloat64(&h, e.pinned_at orelse std.math.inf(f64));
                 }
             },
         }
@@ -729,25 +756,32 @@ pub const Panel = struct {
         const a = p.list.allocator();
         const out = a.alloc(search.Row, p.base_rows.len + p.web.items.len + engine_count) catch return p.base_rows;
         @memcpy(out[0..p.base_rows.len], p.base_rows);
-        for (p.web.items, p.base_rows.len..) |s, i| out[i] = .{
-            .kind = .web,
-            .title = s,
-            .subtitle = "google.com",
-            .path = search.webSearchUrl(a, s) catch "",
-            .score = 0,
-            .suggestion = true,
-        };
-        if (engines) for (search.web_engines, p.base_rows.len + p.web.items.len..) |e, i| {
-            out[i] = .{
+        var n: usize = p.base_rows.len;
+        for (p.web.items) |s| {
+            const url = search.webSearchUrl(a, s) catch continue;
+            out[n] = .{
+                .kind = .web,
+                .title = s,
+                .subtitle = "google.com",
+                .path = url,
+                .score = 0,
+                .suggestion = true,
+            };
+            n += 1;
+        }
+        if (engines) for (search.web_engines) |e| {
+            const url = search.engineUrl(a, e, query) catch continue;
+            out[n] = .{
                 .kind = .web,
                 .title = e.title,
                 .subtitle = e.host,
-                .path = search.engineUrl(a, e, query) catch "",
+                .path = url,
                 .score = 0,
                 .engine = true,
             };
+            n += 1;
         };
-        return out;
+        return out[0..n];
     }
 
     pub fn filterOptions(p: *const Panel, buf: *[Filter.primary.len + Filter.dynamic.len]Filter) []const Filter {
@@ -787,16 +821,19 @@ pub const Panel = struct {
     }
 
     pub fn syncFieldState(p: *Panel, c: *ui.Context, caret: usize) void {
-        p.completer.syncFieldState(p.list.arena.child_allocator, c, &p.field, caret, p.completionInputs());
+        const inputs = p.completionInputs();
+        p.completer.syncFieldState(p.list.arena.child_allocator, c, &p.field, caret, &inputs);
     }
 
     /// Query history first, then the top hit's title, then the first web suggestion.
     pub fn computeCompletion(p: *Panel) ?Completion {
-        return p.completer.compute(p.list.arena.child_allocator, p.completionInputs());
+        const inputs = p.completionInputs();
+        return p.completer.compute(p.list.arena.child_allocator, &inputs);
     }
 
     fn refreshCompletion(p: *Panel) void {
-        p.completer.refresh(p.list.arena.child_allocator, p.completionInputs());
+        const inputs = p.completionInputs();
+        p.completer.refresh(p.list.arena.child_allocator, &inputs);
     }
 
     fn completionInputs(p: *const Panel) panel_completion.Inputs {
@@ -980,12 +1017,34 @@ fn hasPlainBackspace(c: *const ui.Context) bool {
     return false;
 }
 
-fn hashValue(h: *std.hash.Wyhash, v: anytype) void {
+fn hashInt(h: *std.hash.Wyhash, v: anytype) void {
+    comptime {
+        std.debug.assert(@typeInfo(@TypeOf(v)) == .int);
+        std.debug.assert(std.meta.hasUniqueRepresentation(@TypeOf(v)));
+    }
     h.update(std.mem.asBytes(&v));
 }
 
+fn hashBool(h: *std.hash.Wyhash, v: bool) void {
+    hashInt(h, @as(u8, @intFromBool(v)));
+}
+
+fn hashEnum(h: *std.hash.Wyhash, v: anytype) void {
+    hashInt(h, @as(u8, @intCast(@backingInt(v))));
+}
+
+fn hashFloat32(h: *std.hash.Wyhash, v: f32) void {
+    const bits: u32 = if (v == 0) 0 else if (std.math.isNan(v)) 0x7fc0_0000 else @bitCast(v);
+    hashInt(h, bits);
+}
+
+fn hashFloat64(h: *std.hash.Wyhash, v: f64) void {
+    const bits: u64 = if (v == 0) 0 else if (std.math.isNan(v)) 0x7ff8_0000_0000_0000 else @bitCast(v);
+    hashInt(h, bits);
+}
+
 fn hashBytes(h: *std.hash.Wyhash, s: []const u8) void {
-    hashValue(h, s.len);
+    hashInt(h, @as(u64, s.len));
     h.update(s);
 }
 

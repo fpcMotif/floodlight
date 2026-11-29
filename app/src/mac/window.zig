@@ -12,10 +12,13 @@ pub const GlassStyle = enum(objc.NSInteger) { regular = 0, clear = 1 };
 
 /// Moves a window so its bottom left is at `r`'s, in Cocoa screen points.
 pub fn setFrameOrigin(window: *nanoui.Window, r: permission.Rect) void {
+    std.debug.assert(std.math.isFinite(r.x) and std.math.isFinite(r.y));
     objc.msg(void, window.nswindow, "setFrameOrigin:", .{objc.CGPoint{ .x = r.x, .y = r.y }});
 }
 
 pub fn setFrame(window: *nanoui.Window, r: permission.Rect) void {
+    std.debug.assert(std.math.isFinite(r.x) and std.math.isFinite(r.y));
+    std.debug.assert(std.math.isFinite(r.w) and std.math.isFinite(r.h) and r.w >= 0 and r.h >= 0);
     objc.msg(void, window.nswindow, "setFrame:display:animate:", .{
         objc.CGRect{ .origin = .{ .x = r.x, .y = r.y }, .size = .{ .width = r.w, .height = r.h } },
         objc.YES,
@@ -107,6 +110,7 @@ pub fn keepLinkAtDisplayRate(c: *nanoui.ui.Context) void {
 }
 
 pub fn setAlpha(window: *nanoui.Window, alpha: f64) void {
+    std.debug.assert(std.math.isFinite(alpha) and alpha >= 0.0 and alpha <= 1.0);
     objc.msg(void, window.nswindow, "setAlphaValue:", .{alpha});
 }
 
@@ -190,7 +194,7 @@ pub fn mainScreenVisibleFrame() permission.Rect {
 pub fn pointerScreenVisibleFrame() permission.Rect {
     const mouse = objc.msg(objc.CGPoint, objc.class("NSEvent"), "mouseLocation", .{});
     const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
-    const n = objc.msg(objc.NSUInteger, screens, "count", .{});
+    const n = @min(objc.msg(objc.NSUInteger, screens, "count", .{}), 32);
     var i: objc.NSUInteger = 0;
     while (i < n) : (i += 1) {
         const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{i});
@@ -199,6 +203,22 @@ pub fn pointerScreenVisibleFrame() permission.Rect {
         if (inside) return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
     }
     return mainScreenVisibleFrame();
+}
+
+/// The visible frame of `NSScreen.screens[index]`, or null when that display
+/// is not connected.
+pub fn screenVisibleFrame(index: usize) ?permission.Rect {
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    if (index >= objc.msg(objc.NSUInteger, screens, "count", .{})) return null;
+    const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{@as(objc.NSUInteger, index)});
+    return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
+}
+
+/// Orders the window in without making it key, so the user's active window
+/// keeps the keyboard. nanoui's `show` makes the window key.
+pub fn showWithoutFocus(window: *nanoui.Window) void {
+    objc.msg(void, window.nswindow, "orderFrontRegardless", .{});
+    if (window.surface) |s| s.occlusionChanged();
 }
 
 fn primaryScreenHeight() f64 {
@@ -223,7 +243,8 @@ pub fn systemSettingsWindow() ?permission.Rect {
     // On screen only, without desktop elements.
     const list = CGWindowListCopyWindowInfo((1 << 0) | (1 << 4), 0) orelse return null;
     defer objc.release(list);
-    const n = objc.msg(objc.NSUInteger, list, "count", .{});
+
+    const n = @min(objc.msg(objc.NSUInteger, list, "count", .{}), 512);
     for (0..n) |i| {
         const info = objc.msg(objc.Object, list, "objectAtIndex:", .{i});
         if (number(info, "kCGWindowLayer") != 0 or number(info, "kCGWindowAlpha") <= 0.5) continue;
@@ -244,14 +265,26 @@ pub fn releaseFreedMemory() void {
     _ = malloc_zone_pressure_relief(null, 0);
 }
 
-pub fn hideWindow(window: *nanoui.Window) void {
+/// Takes the panel off screen without `orderOut:`, which waits on
+/// WindowServer for 14-16 ms at p99 on the glass panel (#195). Call
+/// `finishFade` on a later run-loop turn to finish the hide.
+/// Mouse events stay on: `setIgnoresMouseEvents:` waits on WindowServer for
+/// 2.8-5.8 ms (#175), and the faded panel is ordered out within one turn.
+pub fn fadeOutWindow(window: *nanoui.Window) void {
     if (window.surface) |s| {
         s.setPaced(false);
         s.ctx.focus = 0;
         s.last_focus = 0;
         s.is_visible = false;
     }
-    window.hide();
+    setAlpha(window, 0);
+}
+
+/// Restores the alpha `fadeOutWindow` changed. With `ordered_out`, first
+/// finishes the hide.
+pub fn finishFade(window: *nanoui.Window, ordered_out: bool) void {
+    if (ordered_out) window.hide();
+    setAlpha(window, 1);
 }
 
 pub fn releaseSurface(window: *nanoui.Window) void {

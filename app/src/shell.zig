@@ -138,6 +138,64 @@ fn stubDateF64(_: ?*anyopaque, _: f64, _: std.mem.Allocator) []const u8 {
     return "Today at 9:41 AM";
 }
 
+fn macHostOpen(_: ?*anyopaque, target: []const u8) void {
+    mac.open(target);
+}
+fn macHostReveal(_: ?*anyopaque, path: []const u8) void {
+    mac.reveal(path);
+}
+fn macHostCopy(_: ?*anyopaque, target: []const u8) void {
+    mac.copy(target);
+}
+fn macHostWriteClipboard(_: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) void {
+    mac.writeClipboard(kind, text, png);
+}
+fn macHostFrontmostApp(_: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
+    return mac.frontmostApp(arena);
+}
+fn macHostOwnPid(_: ?*anyopaque) i32 {
+    return mac.ownPid();
+}
+fn macHostCanDeliverPaste(_: ?*anyopaque) bool {
+    return mac.canDeliverPaste();
+}
+fn macHostPasteboardChangeCount(_: ?*anyopaque) isize {
+    return mac.pasteboardChangeCount();
+}
+fn macHostReadPasteboard(_: ?*anyopaque, turn_ctx: ?*anyopaque, run: *const fn (?*anyopaque, clipboard.Pasteboard) anyerror!bool) anyerror!bool {
+    var reader = mac.PasteboardReader.begin();
+    defer reader.end();
+    return run(turn_ctx, reader.pasteboard());
+}
+fn macHostPreviewPath(_: ?*anyopaque, path: []const u8) void {
+    mac.togglePreview(path);
+}
+fn macHostPreviewImage(_: ?*anyopaque, gpa: std.mem.Allocator, id: i64, stored: []const u8, fallback_png: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    const png = mac.pngBytes(arena.allocator(), stored) orelse fallback_png;
+    const path = mac.previewFile(gpa, id, png) orelse return;
+    defer gpa.free(path);
+
+    mac.togglePreview(path);
+}
+fn macHostIconPixels(_: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8, px: f64) ?mac.Icon {
+    return mac.iconPixels(gpa, path, px);
+}
+fn macHostDecodePixels(_: ?*anyopaque, gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h: u32) ?mac.Icon {
+    return mac.decodePixels(gpa, bytes, max_w, max_h);
+}
+fn macHostRelativeDate(_: ?*anyopaque, secs: i64, arena: std.mem.Allocator) []const u8 {
+    return mac.relativeDate(secs, arena);
+}
+fn macHostDetailedDate(_: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []const u8 {
+    return mac.detailedDate(secs, arena);
+}
+fn macHostRetentionSeconds(_: ?*anyopaque, default_seconds: f64) f64 {
+    return mac.retentionSeconds(default_seconds);
+}
+
 /// Production macOS host adapter delegating to `mac.*`.
 pub fn macHost(
     ctx: ?*anyopaque,
@@ -149,99 +207,28 @@ pub fn macHost(
         .clock = .wall_clock,
         .on_request = on_request,
         .on_suggest = on_suggest,
-        .open = struct {
-            fn f(_: ?*anyopaque, target: []const u8) void {
-                mac.open(target);
-            }
-        }.f,
-        .reveal = struct {
-            fn f(_: ?*anyopaque, path: []const u8) void {
-                mac.reveal(path);
-            }
-        }.f,
-        .copy = struct {
-            fn f(_: ?*anyopaque, target: []const u8) void {
-                mac.copy(target);
-            }
-        }.f,
-        .write_clipboard = struct {
-            fn f(_: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) void {
-                mac.writeClipboard(kind, text, png);
-            }
-        }.f,
-        .frontmost_app = struct {
-            fn f(_: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
-                return mac.frontmostApp(arena);
-            }
-        }.f,
-        .own_pid = struct {
-            fn f(_: ?*anyopaque) i32 {
-                return mac.ownPid();
-            }
-        }.f,
-        .can_deliver_paste = struct {
-            fn f(_: ?*anyopaque) bool {
-                return mac.canDeliverPaste();
-            }
-        }.f,
-        .pasteboard_change_count = struct {
-            fn f(_: ?*anyopaque) isize {
-                return mac.pasteboardChangeCount();
-            }
-        }.f,
-        .read_pasteboard = struct {
-            fn f(_: ?*anyopaque, turn_ctx: ?*anyopaque, run: *const fn (?*anyopaque, clipboard.Pasteboard) anyerror!bool) anyerror!bool {
-                var reader = mac.PasteboardReader.begin();
-                defer reader.end();
-                return run(turn_ctx, reader.pasteboard());
-            }
-        }.f,
-        .preview_path = struct {
-            fn f(_: ?*anyopaque, path: []const u8) void {
-                mac.togglePreview(path);
-            }
-        }.f,
-        .preview_image = struct {
-            fn f(_: ?*anyopaque, gpa: std.mem.Allocator, id: i64, stored: []const u8, fallback_png: []const u8) void {
-                var arena: std.heap.ArenaAllocator = .init(gpa);
-                defer arena.deinit();
-                const png = mac.pngBytes(arena.allocator(), stored) orelse fallback_png;
-                const path = mac.previewFile(gpa, id, png) orelse return;
-                defer gpa.free(path);
-                mac.togglePreview(path);
-            }
-        }.f,
-        .icon_pixels = struct {
-            fn f(_: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8, px: f64) ?mac.Icon {
-                return mac.iconPixels(gpa, path, px);
-            }
-        }.f,
-        .decode_pixels = struct {
-            fn f(_: ?*anyopaque, gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h: u32) ?mac.Icon {
-                return mac.decodePixels(gpa, bytes, max_w, max_h);
-            }
-        }.f,
-        .relative_date = struct {
-            fn f(_: ?*anyopaque, secs: i64, arena: std.mem.Allocator) []const u8 {
-                return mac.relativeDate(secs, arena);
-            }
-        }.f,
-        .detailed_date = struct {
-            fn f(_: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []const u8 {
-                return mac.detailedDate(secs, arena);
-            }
-        }.f,
-        .retention_seconds = struct {
-            fn f(_: ?*anyopaque, default_seconds: f64) f64 {
-                return mac.retentionSeconds(default_seconds);
-            }
-        }.f,
+        .open = macHostOpen,
+        .reveal = macHostReveal,
+        .copy = macHostCopy,
+        .write_clipboard = macHostWriteClipboard,
+        .frontmost_app = macHostFrontmostApp,
+        .own_pid = macHostOwnPid,
+        .can_deliver_paste = macHostCanDeliverPaste,
+        .pasteboard_change_count = macHostPasteboardChangeCount,
+        .read_pasteboard = macHostReadPasteboard,
+        .preview_path = macHostPreviewPath,
+        .preview_image = macHostPreviewImage,
+        .icon_pixels = macHostIconPixels,
+        .decode_pixels = macHostDecodePixels,
+        .relative_date = macHostRelativeDate,
+        .detailed_date = macHostDetailedDate,
+        .retention_seconds = macHostRetentionSeconds,
     };
 }
 
 pub const Shell = struct {
     gpa: std.mem.Allocator,
-    store: ?*const clipboard.Store,
+    store: ?*clipboard.Store,
     host: Host,
     panel: panel_mod.Panel,
     presence: presence.Presence,
@@ -252,6 +239,7 @@ pub const Shell = struct {
     change_count: isize = 0,
     submitting: bool = false,
     menu_arena: std.heap.ArenaAllocator,
+    scratch_arena: std.heap.ArenaAllocator,
     active_out: ?*Outcome = null,
 
     /// Initializes `s` in place; `s` holds self-referential pointers and must not move.
@@ -259,24 +247,14 @@ pub const Shell = struct {
         s: *Shell,
         gpa: std.mem.Allocator,
         catalog: *search.Catalog,
-        store: ?*const clipboard.Store,
+        store: ?*clipboard.Store,
         host: Host,
     ) void {
         s.* = .{
             .gpa = gpa,
             .store = store,
             .host = host,
-            .panel = .init(gpa, catalog, store, .{
-                .ctx = s,
-                .clock = host.clock,
-                .request = panelRequest,
-                .app_icon = appIcon,
-                .lookup_image = lookupImage,
-                .decode_image = decodeImage,
-                .describe_date = describeDate,
-                .detailed_date = detailedDate,
-                .suggest = suggestHook,
-            }),
+            .panel = undefined,
             .presence = .{
                 .effects = .{
                     .ctx = s,
@@ -284,15 +262,31 @@ pub const Shell = struct {
                     .last_frame_valid = lastFrameValid,
                 },
             },
-            .icons = .init(gpa, metrics.top_hit_icon_size * default_display_scale),
+            .icons = undefined,
             .menu_arena = .init(gpa),
+            .scratch_arena = .init(gpa),
         };
+        s.panel.initInPlace(gpa, catalog, store, .{
+            .ctx = s,
+            .clock = host.clock,
+            .request = panelRequest,
+            .app_icon = appIcon,
+            .lookup_image = lookupImage,
+            .decode_image = decodeImage,
+            .describe_date = describeDate,
+            .detailed_date = detailedDate,
+            .suggest = suggestHook,
+        });
+        s.icons.initInPlace(gpa, metrics.top_hit_icon_size * default_display_scale);
+        std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
     }
 
     pub fn deinit(s: *Shell) void {
         s.endSubmit();
         s.icons.deinit();
         s.freePasteTarget();
+        s.scratch_arena.deinit();
         s.menu_arena.deinit();
         s.panel.deinit();
         s.* = undefined;
@@ -422,7 +416,7 @@ pub const Shell = struct {
         return .{
             .{ .title = s.panel.board.pasteLabel(arena), .key = "\r", .modifiers = 0 },
             .{ .title = "Copy", .key = "c", .modifiers = cmd },
-            .{ .title = "Quick Look", .key = " ", .modifiers = 0, .enabled = s.panel.board.previewable(e), .separator_before = true },
+            .{ .title = "Quick Look", .key = " ", .modifiers = 0, .enabled = s.panel.board.previewable(&e), .separator_before = true },
             .{ .title = "Show in Finder", .key = "r", .modifiers = cmd, .enabled = e.filePath() != null },
             .{ .title = if (e.pinned_at != null) "Unpin" else "Pin", .key = ".", .modifiers = cmd, .separator_before = true },
             .{ .title = "Delete", .key = "d", .modifiers = cmd },
@@ -493,30 +487,35 @@ pub const Shell = struct {
         for (s.panel.frequentApps()) |row| s.icons.prefetch(row.path, .app);
     }
 
+    /// Runs the host's one-time cold calls (the accessibility check and the
+    /// date formatters). Call at launch: on the first hide it cost 25 ms
+    /// before `orderOut:` (#195).
+    pub fn warmHost(s: *Shell) void {
+        if (s.host_warmed) return;
+        var date_buf: [128]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&date_buf);
+        _ = s.host.can_deliver_paste(s.host.ctx);
+        _ = s.host.detailed_date(s.host.ctx, s.host.clock.now(), fba.allocator());
+        fba.reset();
+        _ = s.host.detailed_date(s.host.ctx, 0, fba.allocator());
+        s.host_warmed = true;
+    }
+
     pub fn warmBoard(s: *Shell) void {
-        if (!s.host_warmed) {
-            var date_buf: [128]u8 = undefined;
-            var fba: std.heap.FixedBufferAllocator = .init(&date_buf);
-            _ = s.host.can_deliver_paste(s.host.ctx);
-            _ = s.host.detailed_date(s.host.ctx, s.host.clock.now(), fba.allocator());
-            fba.reset();
-            _ = s.host.detailed_date(s.host.ctx, 0, fba.allocator());
-            s.host_warmed = true;
-        }
+        s.warmHost();
         const store = s.store orelse return;
         const rows = s.panel.board.warmFirstPage();
         s.retainRowsThumbnails(rows);
         if (!s.icons.worker_started) return;
         const px: u32 = @intFromFloat(@max(1, @ceil(metrics.icon_size * s.display_scale)));
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        for (rows) |e| {
+        defer _ = s.scratch_arena.reset(.retain_capacity);
+        for (rows) |*e| {
             if (e.kind != .image) continue;
             var key_buf: [32]u8 = undefined;
             const key = board_mod.thumbKey(&key_buf, e.id) orelse continue;
             if (s.icons.lookupImage(key) != null) continue;
-            _ = arena.reset(.retain_capacity);
-            const thumb = store.thumbnail(arena.allocator(), e.id);
+            _ = s.scratch_arena.reset(.retain_capacity);
+            const thumb = store.thumbnail(s.scratch_arena.allocator(), e.id);
             if (thumb.len > 0) _ = s.icons.decodeOrEnqueue(key, thumb, px, px, true);
         }
     }
@@ -526,9 +525,9 @@ pub const Shell = struct {
     }
 
     pub fn receiveSuggestions(s: *Shell, seq: u64, query: []const u8, body: []const u8) Outcome {
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        const items = search.parseSuggestions(arena.allocator(), body);
+        _ = s.scratch_arena.reset(.retain_capacity);
+        defer _ = s.scratch_arena.reset(.retain_capacity);
+        const items = search.parseSuggestions(s.scratch_arena.allocator(), body);
         return .{ .redraw = s.panel.receiveSuggestionsFor(seq, query, items) and !s.isHidden() };
     }
 
@@ -538,18 +537,21 @@ pub const Shell = struct {
         const count = s.host.pasteboard_change_count(s.host.ctx);
         if (count == s.change_count) return out;
 
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        const front = s.host.frontmost_app(s.host.ctx, arena.allocator());
-        const turn: CaptureTurn = .{
-            .store = store.*,
-            .arena = arena.allocator(),
-            .app = .{ .bundle_id = front.bundle_id, .name = front.name },
-            .now = s.host.clock.now(),
-        };
-        const stored = s.host.read_pasteboard(s.host.ctx, @ptrCast(@constCast(&turn)), CaptureTurn.run) catch |err| {
-            if (!@import("builtin").is_test) std.log.err("clipboard capture: {s}", .{@errorName(err)});
-            return out;
+        const stored = blk: {
+            _ = s.scratch_arena.reset(.retain_capacity);
+            defer _ = s.scratch_arena.reset(.retain_capacity);
+            const a = s.scratch_arena.allocator();
+            const front = s.host.frontmost_app(s.host.ctx, a);
+            const turn: CaptureTurn = .{
+                .store = store,
+                .arena = a,
+                .app = .{ .bundle_id = front.bundle_id, .name = front.name },
+                .now = s.host.clock.now(),
+            };
+            break :blk s.host.read_pasteboard(s.host.ctx, @ptrCast(@constCast(&turn)), CaptureTurn.run) catch |err| {
+                if (!@import("builtin").is_test) std.log.err("clipboard capture: {s}", .{@errorName(err)});
+                return out;
+            };
         };
         s.change_count = count;
         if (!stored) return out;
@@ -588,7 +590,7 @@ pub const Shell = struct {
     }
 
     const CaptureTurn = struct {
-        store: clipboard.Store,
+        store: *clipboard.Store,
         arena: std.mem.Allocator,
         app: clipboard.App,
         now: f64,
@@ -613,9 +615,9 @@ pub const Shell = struct {
     }
 
     fn writeEntry(s: *Shell, e: clipboard.Entry) void {
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        const png = if (e.kind == .image) if (s.store) |st| st.image(arena.allocator(), e.id) else null else null;
+        _ = s.scratch_arena.reset(.retain_capacity);
+        defer _ = s.scratch_arena.reset(.retain_capacity);
+        const png = if (e.kind == .image) if (s.store) |st| st.image(s.scratch_arena.allocator(), e.id) else null else null;
         s.host.write_clipboard(s.host.ctx, e.kind, e.filePath() orelse e.text, png);
         // The marker keeps capture from storing it again; this keeps the count current.
         s.change_count = s.host.pasteboard_change_count(s.host.ctx);
@@ -624,9 +626,9 @@ pub const Shell = struct {
     fn previewEntry(s: *Shell, e: clipboard.Entry) void {
         if (e.filePath()) |path| return s.host.preview_path(s.host.ctx, path);
         const st = s.store orelse return;
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
+        _ = s.scratch_arena.reset(.retain_capacity);
+        defer _ = s.scratch_arena.reset(.retain_capacity);
+        const a = s.scratch_arena.allocator();
         const stored = st.image(a, e.id) orelse "";
         const thumb = if (stored.len == 0) st.thumbnail(a, e.id) else "";
         s.host.preview_image(s.host.ctx, s.gpa, e.id, stored, thumb);
@@ -634,6 +636,7 @@ pub const Shell = struct {
 
     fn runPresence(ctx: ?*anyopaque, e: presence.Effect) void {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
         const out = s.active_out;
         switch (e) {
             .note_paste_target => s.notePasteTarget(),
@@ -687,9 +690,9 @@ pub const Shell = struct {
     }
 
     fn notePasteTarget(s: *Shell) void {
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        const front = s.host.frontmost_app(s.host.ctx, arena.allocator());
+        _ = s.scratch_arena.reset(.retain_capacity);
+        defer _ = s.scratch_arena.reset(.retain_capacity);
+        const front = s.host.frontmost_app(s.host.ctx, s.scratch_arena.allocator());
         if (front.pid == 0 or front.pid == s.host.own_pid(s.host.ctx)) return;
         const bundle_id = if (front.bundle_id.len > 0) (s.gpa.dupe(u8, front.bundle_id) catch "") else "";
         const name = if (front.name.len > 0) (s.gpa.dupe(u8, front.name) catch {
@@ -704,6 +707,7 @@ pub const Shell = struct {
         if (s.paste_target.bundle_id.len > 0) s.gpa.free(s.paste_target.bundle_id);
         if (s.paste_target.name.len > 0) s.gpa.free(s.paste_target.name);
         s.paste_target = .{};
+        s.panel.board.paste_target = "";
     }
 
     fn endSession(s: *Shell, out: ?*Outcome) void {
@@ -728,11 +732,13 @@ pub const Shell = struct {
         s.panel.forgetPresented();
         s.clearIcons();
         s.panel.releaseIdle(release_ephemeral, release_caches);
+        _ = s.scratch_arena.reset(.free_all);
         if (release_ephemeral) s.freePasteTarget();
     }
 
     pub fn releaseIdleArenas(s: *Shell) void {
         s.panel.releaseAction();
+        _ = s.scratch_arena.reset(.free_all);
         s.freePasteTarget();
     }
 
@@ -752,11 +758,13 @@ pub const Shell = struct {
 
     fn lastFrameValid(ctx: ?*anyopaque) bool {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
         return s.panel.lastFrameValid();
     }
 
     fn panelRequest(ctx: ?*anyopaque) void {
         const s: *Shell = @ptrCast(@alignCast(ctx));
+        std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         if (s.panel.pending) |a| {
             if (a != .hide and a != .show_search and !s.submitting) {
                 s.submitting = true;

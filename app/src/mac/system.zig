@@ -25,6 +25,11 @@ const carbon = struct {
     const c_key: u32 = 8;
 };
 
+comptime {
+    std.debug.assert(@sizeOf(carbon.EventTypeSpec) == 8);
+    std.debug.assert(@sizeOf(carbon.HotKeyId) == 8);
+}
+
 pub const HotKey = enum(u32) {
     /// ⌥Space, so ⌘Space stays Spotlight's.
     search = 1,
@@ -36,8 +41,20 @@ var hotkey_fn: ?*const fn (?*anyopaque, HotKey) void = null;
 var hotkey_ctx: ?*anyopaque = null;
 
 fn onHotKey(_: ?*anyopaque, event: ?*anyopaque, _: ?*anyopaque) callconv(.c) i32 {
-    var id: carbon.HotKeyId = undefined;
-    if (carbon.GetEventParameter(event, carbon.direct_object, carbon.hot_key_id_type, null, @sizeOf(carbon.HotKeyId), null, &id) != 0) return 0;
+    if (event == null) return 0;
+    var id: carbon.HotKeyId = std.mem.zeroes(carbon.HotKeyId);
+    var actual_kind: u32 = 0;
+    var actual_size: usize = 0;
+    if (carbon.GetEventParameter(
+        event,
+        carbon.direct_object,
+        carbon.hot_key_id_type,
+        &actual_kind,
+        @sizeOf(carbon.HotKeyId),
+        &actual_size,
+        &id,
+    ) != 0) return 0;
+    if (actual_kind != carbon.hot_key_id_type or actual_size != @sizeOf(carbon.HotKeyId)) return 0;
     const which: HotKey = switch (id.id) {
         @backingInt(HotKey.search) => .search,
         @backingInt(HotKey.clipboard) => .clipboard,
@@ -223,34 +240,34 @@ pub fn promptAccessibility() void {
 /// Brings `pid` forward and posts ⌘V into it.
 /// False when the app is gone, never comes forward, or a password field
 /// has secure input on.
-pub fn deliverPaste(pid: i32) bool {
+pub fn activateProcess(pid: i32) bool {
+    std.debug.assert(pid > 0);
     const pool = objc.Pool.push();
     defer pool.pop();
     const app = objc.msg(?objc.Object, objc.class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", .{pid}) orelse return false;
     _ = objc.msg(objc.BOOL, app, "activateWithOptions:", .{@as(objc.NSUInteger, 0)});
-    var tries: usize = 0;
-    while (!objc.msg(objc.BOOL, app, "isActive", .{})) : (tries += 1) {
-        if (tries == 40) return false;
-        sleepMs(15);
-        // The activation lands on the run loop, which this wait holds.
-        const loop = objc.msg(objc.Object, objc.class("NSRunLoop"), "currentRunLoop", .{});
-        objc.msg(void, loop, "runUntilDate:", .{objc.msg(objc.Object, objc.class("NSDate"), "dateWithTimeIntervalSinceNow:", .{@as(f64, 0.001)})});
-    }
+    return true;
+}
+
+pub fn isProcessActive(pid: i32) ?bool {
+    std.debug.assert(pid > 0);
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = objc.msg(?objc.Object, objc.class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", .{pid}) orelse return null;
+    return objc.msg(objc.BOOL, app, "isActive", .{});
+}
+
+pub fn postPasteKeystroke() bool {
     if (IsSecureEventInputEnabled()) return false;
-    sleepMs(80);
     const v_key: u16 = 9;
     for ([_]bool{ true, false }) |down| {
         const e = CGEventCreateKeyboardEvent(null, v_key, down) orelse return false;
         defer pasteboard.CFRelease(e);
+
         CGEventSetFlags(e, command_modifier);
         CGEventPost(0, e);
     }
     return true;
-}
-
-fn sleepMs(ms: u64) void {
-    var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) };
-    _ = std.c.nanosleep(&ts, null);
 }
 
 pub const MenuItem = struct { title: []const u8, key: []const u8 = "", modifiers: objc.NSUInteger = 0, enabled: bool = true, separator_before: bool = false };
@@ -386,28 +403,34 @@ pub fn iconPixels(gpa: std.mem.Allocator, path: []const u8, px: f64) ?Icon {
     const pool = objc.Pool.push();
     defer pool.pop();
     const side: u32 = @intFromFloat(@max(1.0, @min(1024.0, @ceil(px))));
+    std.debug.assert(side >= 1 and side <= 1024);
     const cg = iconCgImage(path, px) orelse return null;
     const iw = pasteboard.CGImageGetWidth(cg);
     const ih = pasteboard.CGImageGetHeight(cg);
     if (iw == 0 or ih == 0) return null;
+
     const out = gpa.alloc(u8, @as(usize, side) * side * 4) catch return null;
     @memset(out, 0);
+
     const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
         gpa.free(out);
         return null;
     };
     defer pasteboard.CFRelease(space);
+
     const ctx = pasteboard.CGBitmapContextCreate(out.ptr, side, side, 8, @as(usize, side) * 4, space, bgra_premultiplied) orelse {
         gpa.free(out);
         return null;
     };
     defer pasteboard.CFRelease(ctx);
+
     CGContextSetInterpolationQuality(ctx, cg_interpolation_high);
     const s_f: f64 = @floatFromInt(side);
     const scale = s_f / @as(f64, @floatFromInt(@max(iw, ih)));
     const dw = @as(f64, @floatFromInt(iw)) * scale;
     const dh = @as(f64, @floatFromInt(ih)) * scale;
     pasteboard.CGContextDrawImage(ctx, .{ .origin = .{ .x = (s_f - dw) * 0.5, .y = (s_f - dh) * 0.5 }, .size = .{ .width = dw, .height = dh } }, cg);
+    std.debug.assert(out.len == @as(usize, side) * side * 4);
     return .{ .bgra = out, .width = side, .height = side };
 }
 
@@ -415,10 +438,13 @@ pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h
     if (bytes.len == 0 or max_w == 0 or max_h == 0) return null;
     const pool = objc.Pool.push();
     defer pool.pop();
+
     const src = pasteboard.CGImageSourceCreateWithData(pasteboard.nsData(bytes), null) orelse return null;
     defer pasteboard.CFRelease(src);
+
     const cg = pasteboard.CGImageSourceCreateImageAtIndex(src, 0, null) orelse return null;
     defer pasteboard.CFRelease(cg);
+
     const iw = pasteboard.CGImageGetWidth(cg);
     const ih = pasteboard.CGImageGetHeight(cg);
     if (iw == 0 or ih == 0) return null;
@@ -428,20 +454,25 @@ pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h
     ));
     const dw: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(iw)) * scale))));
     const dh: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(ih)) * scale))));
+
     const out = gpa.alloc(u8, @as(usize, dw) * dh * 4) catch return null;
     @memset(out, 0);
+
     const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
         gpa.free(out);
         return null;
     };
     defer pasteboard.CFRelease(space);
+
     const ctx = pasteboard.CGBitmapContextCreate(out.ptr, dw, dh, 8, @as(usize, dw) * 4, space, bgra_premultiplied) orelse {
         gpa.free(out);
         return null;
     };
     defer pasteboard.CFRelease(ctx);
+
     CGContextSetInterpolationQuality(ctx, cg_interpolation_high);
     pasteboard.CGContextDrawImage(ctx, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(dw), .height = @floatFromInt(dh) } }, cg);
+    std.debug.assert(out.len == @as(usize, dw) * dh * 4);
     return .{ .bgra = out, .width = dw, .height = dh };
 }
 

@@ -35,11 +35,11 @@ pub const Entry = struct {
     content: Content = .plain,
     sensitive: bool = false,
 
-    pub fn isSensitive(e: Entry) bool {
+    pub fn isSensitive(e: *const Entry) bool {
         return e.sensitive or isSensitiveSource(e.source, e.source_name);
     }
 
-    pub fn linkUrl(e: Entry) ?[]const u8 {
+    pub fn linkUrl(e: *const Entry) ?[]const u8 {
         return switch (e.content) {
             .link => std.mem.trim(u8, e.text, " \t\r\n"),
             else => null,
@@ -47,7 +47,7 @@ pub const Entry = struct {
     }
 
     /// A file, or text that names one.
-    pub fn filePath(e: Entry) ?[]const u8 {
+    pub fn filePath(e: *const Entry) ?[]const u8 {
         if (e.kind == .file) return e.text;
         return switch (e.content) {
             .path => |p| p,
@@ -55,7 +55,7 @@ pub const Entry = struct {
         };
     }
 
-    pub fn title(e: Entry, arena: std.mem.Allocator) []const u8 {
+    pub fn title(e: *const Entry, arena: std.mem.Allocator) []const u8 {
         if (e.filePath()) |p| {
             const name = std.fs.path.basename(p);
             return if (name.len > 0) name else e.text;
@@ -67,7 +67,7 @@ pub const Entry = struct {
     }
 
     /// "{App} · {age}", then the parent folder or the image's size.
-    pub fn subtitle(e: Entry, arena: std.mem.Allocator, now: f64) []const u8 {
+    pub fn subtitle(e: *const Entry, arena: std.mem.Allocator, now: f64) []const u8 {
         const when = age(arena, now - e.created_at);
         const source_is_title = std.mem.eql(u8, e.source_name, e.title(arena));
         const head = if (source_is_title) when else std.fmt.allocPrint(arena, "{s} \u{00B7} {s}", .{ e.source_name, when }) catch return "";
@@ -76,12 +76,12 @@ pub const Entry = struct {
         return std.fmt.allocPrint(arena, "{s} \u{00B7} {s}", .{ head, d }) catch head;
     }
 
-    pub fn matches(e: Entry, query: []const u8) bool {
+    pub fn matches(e: *const Entry, query: []const u8) bool {
         return matchesFields(e.text, e.kind == .image, e.width, e.height, query);
     }
 
-    pub fn dupe(e: Entry, arena: std.mem.Allocator) !Entry {
-        var out = e;
+    pub fn dupe(e: *const Entry, arena: std.mem.Allocator) !Entry {
+        var out = e.*;
         out.text = try arena.dupe(u8, e.text);
         out.source = try arena.dupe(u8, e.source);
         out.source_name = try arena.dupe(u8, e.source_name);
@@ -267,9 +267,9 @@ const code_markers = [_][]const u8{ "func ", "struct ", "import ", "class ", "co
 fn codeLanguage(text: []const u8) ?[]const u8 {
     const wrapped = text.len >= 2 and ((text[0] == '{' and text[text.len - 1] == '}') or (text[0] == '[' and text[text.len - 1] == ']'));
     if (wrapped) {
-        var buf: [512]u8 = undefined;
-        var fallback = std.heap.BufferFirstAllocator.init(&buf, std.heap.c_allocator);
-        if (std.json.validate(fallback.allocator(), text) catch false) return "JSON";
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        if (std.json.validate(fba.allocator(), text) catch false) return "JSON";
     }
     for (code_markers) |m| if (std.mem.indexOf(u8, text, m) != null) return "Code";
     if (std.mem.startsWith(u8, text, "<!DOCTYPE") or std.mem.startsWith(u8, text, "<html")) return "HTML";
@@ -319,6 +319,10 @@ pub const Filter = enum {
     images,
 
     pub const options = [_]Filter{ .all, .text, .files, .images };
+
+    comptime {
+        std.debug.assert(options.len == std.enums.values(Filter).len);
+    }
 
     pub fn title(f: Filter) []const u8 {
         return switch (f) {
@@ -458,12 +462,15 @@ pub fn captures(arena: std.mem.Allocator, board: Pasteboard, source: []const u8)
     for (skipped_types) |ty| if (board.has_type(board.ctx, ty)) return &.{};
     var out: std.ArrayList(Capture) = .empty;
     for (board.file_paths(board.ctx, arena)) |path| {
+        if (path.len == 0) continue;
         const seen = for (out.items) |cap| {
             if (std.mem.eql(u8, cap.file, path)) break true;
         } else false;
-        if (path.len > 0 and !seen) out.append(arena, .{ .file = path }) catch {};
+        if (!seen) {
+            if (out.items.len >= max_file_count) return &.{};
+            out.append(arena, .{ .file = path }) catch return &.{};
+        }
     }
-    if (out.items.len > max_file_count) return &.{};
     if (out.items.len > 0) return out.items;
     if (board.image_byte_count(board.ctx)) |n| if (n <= max_image_bytes) if (board.image(board.ctx, arena)) |img| {
         const screenshot = std.mem.eql(u8, source, "com.apple.screencapture") or std.mem.eql(u8, source, "com.apple.screencaptureui");
@@ -488,7 +495,7 @@ pub const Facts = struct {
 };
 
 /// One `stat` for a path; nothing for text or an image.
-pub fn facts(e: Entry) Facts {
+pub fn facts(e: *const Entry) Facts {
     if (e.kind == .image) return .{ .previewable = e.thumbnail.len > 0 or e.byte_count > 0 };
     const path = e.filePath() orelse return .{};
     const st = stat(path) orelse return .{};
@@ -523,9 +530,15 @@ pub fn readFile(a: std.mem.Allocator, path: [:0]const u8, len: usize) ?[]const u
     const fd = std.c.open(path, .{});
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
+
     const buf = a.alloc(u8, len) catch return null;
     var got: usize = 0;
-    while (got < len) {
+    var spins: u32 = 0;
+    while (got < len) : (spins += 1) {
+        if (spins > len + 64) {
+            a.free(buf);
+            return null;
+        }
         const n = std.c.read(fd, buf[got..].ptr, len - got);
         if (n < 0 and std.c.errno(n) == .INTR) continue;
         if (n <= 0) {
@@ -534,6 +547,7 @@ pub fn readFile(a: std.mem.Allocator, path: [:0]const u8, len: usize) ?[]const u
         }
         got += @intCast(n);
     }
+    std.debug.assert(got == len);
     return buf;
 }
 
@@ -548,8 +562,8 @@ pub const search_limit = 200;
 
 /// Seconds since 1970, as the store keeps them.
 pub fn wallClock() f64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
+    var ts: std.posix.timespec = std.mem.zeroes(std.posix.timespec);
+    if (std.posix.system.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s;
 }
 

@@ -97,7 +97,7 @@ pub const Completer = struct {
     }
 
     /// Query history first, then the top hit's title, then the first web suggestion.
-    pub fn compute(self: *Completer, gpa: std.mem.Allocator, in: Inputs) ?Completion {
+    pub fn compute(self: *Completer, gpa: std.mem.Allocator, in: *const Inputs) ?Completion {
         if (self.suppressed_by_backspace or !self.caret_at_end or self.composing) return null;
         if (in.query.len == 0) return null;
         if (in.is_clipboard) {
@@ -121,7 +121,7 @@ pub const Completer = struct {
         return null;
     }
 
-    pub fn refresh(self: *Completer, gpa: std.mem.Allocator, in: Inputs) void {
+    pub fn refresh(self: *Completer, gpa: std.mem.Allocator, in: *const Inputs) void {
         self.current = self.compute(gpa, in);
     }
 
@@ -144,7 +144,7 @@ pub const Completer = struct {
         c: *ui.Context,
         field: *const ui.TextBuffer,
         caret: usize,
-        in: Inputs,
+        in: *const Inputs,
     ) void {
         const len = field.text().len;
         const edit = c.edits.get(field.last_id);
