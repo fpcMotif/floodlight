@@ -153,6 +153,7 @@ pub const Builder = struct {
     pub fn add(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
         assert(b.path_mask.items.len == b.parent.items.len);
         if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
+        if (std.mem.indexOfScalar(u8, entry_name, '/') != null) return error.InvalidName;
         if (entry_name.len > std.math.maxInt(u32) - b.names.items.len) return error.IndexTooLarge;
         const id = b.count();
         if (id == no_parent) return error.IndexTooLarge;
@@ -382,11 +383,85 @@ pub fn synthesize(gpa: std.mem.Allocator, root: []const u8, want: u32) !Builder 
     return b;
 }
 
-pub fn writeSynthetic(gpa: std.mem.Allocator, path: []const u8, root: []const u8, want: u32) !u32 {
-    var b = try synthesize(gpa, root, want);
+pub const SyntheticOrder = enum { scan, scattered };
+
+pub fn writeSynthetic(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    root: []const u8,
+    want: u32,
+    order: SyntheticOrder,
+) !u32 {
+    var generated = try synthesize(gpa, root, want);
+    defer generated.deinit();
+    if (order == .scattered) {
+        try generated.writeFile(sys.cwd, path);
+        return generated.count();
+    }
+    var b = try inScanOrder(gpa, &generated.view());
     defer b.deinit();
     try b.writeFile(sys.cwd, path);
     return b.count();
+}
+
+pub fn inScanOrder(gpa: std.mem.Allocator, src: *const View) !Builder {
+    const n = src.count();
+    var dst = Builder.init(gpa);
+    errdefer dst.deinit();
+    try dst.setRoot(src.root);
+
+    const first = try gpa.alloc(u32, n);
+    defer gpa.free(first);
+    const next = try gpa.alloc(u32, n);
+    defer gpa.free(next);
+    const renamed = try gpa.alloc(u32, n);
+    defer gpa.free(renamed);
+
+    @memset(first, no_parent);
+    var roots: u32 = no_parent;
+    var id = n;
+    while (id > 0) {
+        id -= 1;
+        const head = if (src.parent[id] == no_parent) &roots else &first[src.parent[id]];
+        next[id] = head.*;
+        head.* = id;
+    }
+
+    var stack: std.ArrayList(u32) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, try addChildren(src, &dst, roots, no_parent, next, renamed));
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        var c = top.*;
+        while (c != no_parent and !src.flags[c].dir) c = next[c];
+        if (c == no_parent) {
+            _ = stack.pop();
+            continue;
+        }
+        top.* = next[c];
+        try stack.append(gpa, try addChildren(src, &dst, first[c], renamed[c], next, renamed));
+    }
+    assert(dst.count() == n);
+    assert(stack.items.len == 0);
+    return dst;
+}
+
+fn addChildren(
+    src: *const View,
+    dst: *Builder,
+    head: u32,
+    parent: u32,
+    next: []const u32,
+    renamed: []u32,
+) !u32 {
+    assert(next.len == src.count());
+    assert(renamed.len == src.count());
+    var c = head;
+    while (c != no_parent) : (c = next[c]) {
+        assert(c < src.count());
+        renamed[c] = try dst.add(parent, src.name(c), src.flags[c]);
+    }
+    return head;
 }
 
 const t = std.testing;
@@ -515,11 +590,57 @@ test "synthesize and writeSynthetic build a deterministic mappable index" {
     const path = try std.fs.path.join(t.allocator, &.{ root, "synth.flix" });
     defer t.allocator.free(path);
 
-    const written = try writeSynthetic(t.allocator, path, "/Users/synthetic", 200);
+    const written = try writeSynthetic(t.allocator, path, "/Users/synthetic", 200, .scan);
     try t.expectEqual(@as(u32, 200), written);
 
     var m = try Mapped.open(sys.cwd, path);
     defer m.close();
     try t.expectEqual(@as(u32, 200), m.view.count());
     try t.expectEqualStrings("/Users/synthetic", m.view.root);
+}
+
+test "inScanOrder keeps every path and writes each folder's children together" {
+    var b = try synthesize(t.allocator, "/Users/synthetic", 3000);
+    defer b.deinit();
+    var s = try inScanOrder(t.allocator, &b.view());
+    defer s.deinit();
+    const before = b.view();
+    const after = s.view();
+    try t.expectEqual(before.count(), after.count());
+    try t.expectEqualStrings(before.root, after.root);
+
+    var want: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (want.items) |p| t.allocator.free(p);
+        want.deinit(t.allocator);
+    }
+    var got: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (got.items) |p| t.allocator.free(p);
+        got.deinit(t.allocator);
+    }
+    var buf: [1024]u8 = undefined;
+    for (0..before.count()) |i| {
+        const id: u32 = @intCast(i);
+        try want.append(t.allocator, try t.allocator.dupe(u8, before.relativePath(id, &buf).?));
+        try got.append(t.allocator, try t.allocator.dupe(u8, after.relativePath(id, &buf).?));
+    }
+    const lt = struct {
+        fn lt(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lt;
+    std.sort.pdq([]const u8, want.items, {}, lt);
+    std.sort.pdq([]const u8, got.items, {}, lt);
+    for (want.items, got.items) |w, g| try t.expectEqualStrings(w, g);
+
+    var runs: u32 = 0;
+    var seen = std.AutoHashMap(u32, void).init(t.allocator);
+    defer seen.deinit();
+    for (0..after.count()) |i| {
+        if (i > 0 and after.parent[i] == after.parent[i - 1]) continue;
+        try t.expect(!(try seen.getOrPut(after.parent[i])).found_existing);
+        runs += 1;
+    }
+    try t.expect(runs < after.count());
 }

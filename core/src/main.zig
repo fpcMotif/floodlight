@@ -37,7 +37,11 @@ fn run(gpa: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]const u8) 
     }
     if (std.mem.eql(u8, cmd, "bench")) return cmdBench(gpa, out, args[2], args[3..]);
     if (std.mem.eql(u8, cmd, "synth") and args.len == 4) {
-        return cmdSynth(gpa, out, args[2], args[3]);
+        return cmdSynth(gpa, out, args[2], args[3], .scan);
+    }
+    const scatter_flag = args.len == 5 and std.mem.eql(u8, args[4], "--scatter");
+    if (std.mem.eql(u8, cmd, "synth") and scatter_flag) {
+        return cmdSynth(gpa, out, args[2], args[3], .scattered);
     }
     return usage(out);
 }
@@ -48,7 +52,7 @@ fn usage(out: *std.Io.Writer) !void {
         \\  nscore index <root> <out.flix>
         \\  nscore search <in.flix> <query...>
         \\  nscore bench <in.flix> [query ...]
-        \\  nscore synth <out.flix> <count>
+        \\  nscore synth <out.flix> <count> [--scatter]
         \\
     );
 }
@@ -181,9 +185,10 @@ fn cmdSynth(
     out: *std.Io.Writer,
     path: []const u8,
     count_text: []const u8,
+    order: index.SyntheticOrder,
 ) !void {
     const want = try std.fmt.parseInt(u32, count_text, 10);
-    const written = try index.writeSynthetic(gpa, path, "/Users/synthetic", want);
+    const written = try index.writeSynthetic(gpa, path, "/Users/synthetic", want, order);
     const size = try fileSize(path);
     try out.print("entries={d} file_bytes={d}\n", .{ written, size });
 }
