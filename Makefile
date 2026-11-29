@@ -1,4 +1,4 @@
-.PHONY: bench-nanoui-latency bench-nanoui-memory build bundle check clean docs format install install-zig run test test-core test-nanoui
+.PHONY: bench-nanoui-latency bench-nanoui-memory build bundle check clean docs format install install-zig run spec test test-core test-nanoui
 
 ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zig "$$NANOSPOT_ZIG_VERSION" version)
 
@@ -46,6 +46,22 @@ bench-nanoui-memory:
 
 docs:
 	bun --cwd=docs run build
+
+EVERYSTATE = bunx everystate@0.4.1
+
+spec:
+	@status=0; \
+	for model in CatalogRebuild FileIndexRebuild SearchAdopt; do \
+		$(EVERYSTATE) -workers auto specs/$$model.tla > /dev/null; code=$$?; \
+		if [ "$$code" -ne 0 ]; then echo "spec: $$model failed (exit $$code)"; status=1; fi; \
+	done; \
+	for mutant in CatalogRebuild:CatalogRebuildCapped FileIndexRebuild:FileIndexRebuildCapped SearchAdopt:SearchAdoptUnguarded; do \
+		model=$${mutant%%:*}; cfg=$${mutant#*:}; \
+		$(EVERYSTATE) -config specs/$$cfg.cfg specs/$$model.tla > /dev/null; code=$$?; \
+		if [ "$$code" -ne 12 ]; then echo "spec: mutant $$cfg not caught (exit $$code)"; status=1; fi; \
+	done; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	echo "spec: models pass and mutants fail"
 
 clean:
 	rm -rf .build core/.zig-cache core/zig-out app/.zig-cache app/zig-out

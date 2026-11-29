@@ -7,8 +7,6 @@ const scan_mod = @import("scan.zig");
 const sys = @import("sys.zig");
 const assert = std.debug.assert;
 
-const max_coalesced_rebuilds: u32 = 64;
-
 /// The walk a rebuild runs. Tests substitute one that records and interleaves.
 pub const Scanner = struct {
     ctx: ?*anyopaque = null,
@@ -121,8 +119,7 @@ pub const FileIndex = struct {
     pub fn rebuild(fi: *FileIndex, notify: Notify) void {
         assert(fi.path.len > 0);
         _ = fi.requested.fetchAdd(1, .seq_cst);
-        for (0..max_coalesced_rebuilds) |_| {
-            if (fi.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) break;
+        while (fi.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) == null) {
             _ = fi.requested.swap(0, .seq_cst);
             const outcome = fi.buildOnce();
             fi.running.store(false, .seq_cst);
@@ -179,6 +176,7 @@ const Probe = struct {
     fi: *FileIndex = undefined,
     scans: u32 = 0,
     requests_during_first_scan: u32 = 0,
+    request_during_scans: u32 = 0,
     fail_on_scan: ?u32 = null,
     busy_while_scanning: bool = true,
     outcomes: std.ArrayList(Outcome) = .empty,
@@ -200,6 +198,7 @@ const Probe = struct {
         if (p.scans == 1) {
             for (0..p.requests_during_first_scan) |_| p.fi.rebuild(p.notify());
         }
+        if (p.scans <= p.request_during_scans) p.fi.rebuild(p.notify());
         try b.setRoot(root);
         var name_buf: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "scan-{d}", .{p.scans});
@@ -259,6 +258,24 @@ test "a rebuild asked for during a scan runs one follow-up scan" {
     try t.expect(fi.adopt());
     try t.expectEqualStrings("scan-2", Fixture.firstName(&fi));
     try t.expect(!fi.adopt());
+}
+
+test "a request during every scan of a long burst still gets its scan" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var probe: Probe = .{ .request_during_scans = 100 };
+    defer probe.deinit();
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, probe.scanner());
+    defer fi.close();
+    probe.fi = &fi;
+
+    fi.rebuild(probe.notify());
+
+    try t.expectEqual(@as(u32, 101), probe.scans);
+    try t.expect(!fi.busy());
+    try t.expect(fi.adopt());
+    try t.expectEqualStrings("scan-101", Fixture.firstName(&fi));
 }
 
 test "rebuilds from many threads at once leave one valid index" {
