@@ -39,6 +39,63 @@ pub const PasteOp = union(enum) {
     deliver: i32,
 };
 
+pub const PasteDelivery = struct {
+    pub const max_tries: u8 = 40;
+
+    pub const Phase = enum { idle, activating, settling };
+
+    pub const Step = enum { none, fail, poll, settle, post };
+
+    phase: Phase = .idle,
+    pid: i32 = 0,
+    tries: u8 = 0,
+
+    pub fn begin(p: *PasteDelivery, pid: i32, active_after_activate: ?bool) Step {
+        std.debug.assert(pid > 0);
+        p.pid = pid;
+        p.tries = 0;
+        const active = active_after_activate orelse return p.stop(.fail);
+        p.phase = if (active) .settling else .activating;
+        std.debug.assert(p.pid > 0 and p.phase != .idle);
+        return if (active) .settle else .poll;
+    }
+
+    pub fn pendingPid(p: *const PasteDelivery) ?i32 {
+        if (p.phase == .idle) return null;
+        std.debug.assert(p.pid > 0);
+        return p.pid;
+    }
+
+    pub fn step(p: *PasteDelivery, target_active: ?bool) Step {
+        switch (p.phase) {
+            .idle => return .none,
+            .activating => {
+                const active = target_active orelse return p.stop(.fail);
+                if (active) {
+                    p.phase = .settling;
+                    return .settle;
+                }
+                p.tries += 1;
+                std.debug.assert(p.tries <= max_tries);
+                if (p.tries >= max_tries) return p.stop(.fail);
+                return .poll;
+            },
+            .settling => return p.stop(if (target_active orelse false) .post else .fail),
+        }
+    }
+
+    pub fn cancel(p: *PasteDelivery) void {
+        _ = p.stop(.none);
+    }
+
+    fn stop(p: *PasteDelivery, outcome: Step) Step {
+        p.phase = .idle;
+        p.pid = 0;
+        std.debug.assert(p.pendingPid() == null);
+        return outcome;
+    }
+};
+
 pub const ActionOp = union(enum) {
     none,
     open: []const u8,
@@ -234,6 +291,7 @@ pub const Shell = struct {
     presence: presence.Presence,
     icons: icons_mod.Cache,
     paste_target: mac.RunningApp = .{},
+    paste: PasteDelivery = .{},
     host_warmed: bool = false,
     display_scale: f32 = default_display_scale,
     change_count: isize = 0,
@@ -324,7 +382,10 @@ pub const Shell = struct {
             .search => s.presence.search(focused, s.panel.mode == .clipboard),
             .clipboard => s.presence.board(focused, s.panel.mode == .clipboard),
         }
-        if (!s.isHidden()) out.redraw = true;
+        if (!s.isHidden()) {
+            s.paste.cancel();
+            out.redraw = true;
+        }
         return out;
     }
 
