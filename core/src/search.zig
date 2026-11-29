@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const index = @import("index.zig");
 const mask = @import("mask.zig");
 const match = @import("match.zig");
+const slash = @import("slash.zig");
 const assert = std.debug.assert;
 
 const Qos = if (builtin.os.tag == .macos) struct {
@@ -67,6 +68,8 @@ pub const Query = struct {
     has_slash: [max_terms]bool = undefined,
     term_mask: [max_terms]u32 = undefined,
     n: u8 = 0,
+    summarized: u8 = max_terms,
+    rest_mask: [slash.max_len + 1]u32 = @splat(0),
     path_mask: u32 = 0,
     any_slash: bool = false,
     one_miss_ceiling: i32 = 0,
@@ -83,6 +86,10 @@ pub const Query = struct {
             const has_slash = std.mem.indexOfScalar(u8, word, '/') != null;
             q.has_slash[q.n] = has_slash;
             q.any_slash = q.any_slash or has_slash;
+            if (q.summarized == max_terms and has_slash and word.len <= slash.max_len) {
+                q.summarized = q.n;
+                for (0..word.len) |j| q.rest_mask[j] = mask.of(word[j..]);
+            }
             sum_ub += match.upperBoundAnywhere(word.len);
             q.term_mask[q.n] = mask.of(word);
             q.path_mask |= q.term_mask[q.n];
@@ -243,8 +250,10 @@ pub fn searchRange(v: *const index.View, q: *const Query, lo: u32, hi: u32, heap
     assert(lo <= hi);
     assert(hi <= v.count());
     var paths: PathCache = .{};
+    var dirs: slash.Memo = undefined;
+    dirs.reset();
     var floor_state: FloorState = .{ .local = heap.floor() };
-    searchRangeWithFloor(v, q, lo, hi, heap, &paths, &floor_state);
+    searchRangeWithFloor(v, q, lo, hi, heap, &paths, &dirs, &floor_state);
 }
 
 fn searchRangeWithFloor(
@@ -254,6 +263,7 @@ fn searchRangeWithFloor(
     hi: u32,
     heap: *TopK,
     paths: *PathCache,
+    dirs: *slash.Memo,
     floor_state: *FloorState,
 ) void {
     assert(lo <= hi);
@@ -280,7 +290,8 @@ fn searchRangeWithFloor(
         var m = bits;
         while (m != 0) : (m &= m - 1) {
             const lane: u32 = @ctz(m);
-            scoreOne(v, q, i + lane, heap, paths, floor_state);
+            if (settled(v, q, i + lane, dirs, floor_state)) continue;
+            scoreOne(v, q, i + lane, heap, paths, dirs, floor_state);
         }
     }
     if (i < hi) {
@@ -291,7 +302,9 @@ fn searchRangeWithFloor(
             };
         }
         while (i < hi) : (i += 1) {
-            if (masks[i] & q.path_mask == q.path_mask) scoreOne(v, q, i, heap, paths, floor_state);
+            if (masks[i] & q.path_mask != q.path_mask) continue;
+            if (settled(v, q, i, dirs, floor_state)) continue;
+            scoreOne(v, q, i, heap, paths, dirs, floor_state);
         }
     }
 }
@@ -330,12 +343,30 @@ const PathCache = struct {
 /// top k holds name matches.
 pub const path_only_penalty: i32 = 1000;
 
+inline fn settled(
+    v: *const index.View,
+    q: *const Query,
+    id: u32,
+    dirs: *slash.Memo,
+    floor_state: *const FloorState,
+) bool {
+    assert(id < v.parent.len);
+    if (q.n != 1 or q.summarized != 0 or v.parent[id] == index.no_parent) return false;
+    const d = dirs.get(v, q.term(0), v.parent[id]) orelse return false;
+    assert(d.reach <= q.lens[0]);
+    const rest = q.rest_mask[d.reach];
+    if (v.name_mask[id] & rest != rest) return true;
+    const floor = floor_state.local orelse return false;
+    return d.best < floor;
+}
+
 fn scoreOne(
     v: *const index.View,
     q: *const Query,
     id: u32,
     heap: *TopK,
     paths: *PathCache,
+    dirs: *slash.Memo,
     floor_state: *FloorState,
 ) void {
     assert(id < v.name_mask.len);
@@ -347,11 +378,23 @@ fn scoreOne(
     }
 
     const name = v.name(id);
+    const dir: ?*const slash.State = if (q.summarized < max_terms and
+        v.parent[id] != index.no_parent and name.len <= slash.max_name)
+        dirs.get(v, q.term(q.summarized), v.parent[id])
+    else
+        null;
+    if (dir) |d| {
+        const rest = q.rest_mask[d.reach];
+        if (name_mask & rest != rest) return;
+    }
+
     if (active_floor) |floor| {
         var bound: i32 = 0;
         for (0..q.n) |ti| {
             const term = q.term(ti);
-            bound += if (q.has_slash[ti])
+            bound +|= if (ti == q.summarized and dir != null)
+                dir.?.best
+            else if (q.has_slash[ti])
                 match.upperBoundAnywhere(term.len)
             else if (name_mask & q.term_mask[ti] == q.term_mask[ti])
                 match.upperBound(name, term)
@@ -365,6 +408,10 @@ fn scoreOne(
     var total: i32 = 0;
     for (0..q.n) |ti| {
         const term = q.term(ti);
+        if (ti == q.summarized and dir != null) {
+            total += slash.scoreFile(term, dir.?, name) orelse return;
+            continue;
+        }
         if (!q.has_slash[ti] and name_mask & q.term_mask[ti] == q.term_mask[ti]) {
             if (match.score(name, term, 0)) |s| {
                 total += s;
@@ -404,13 +451,15 @@ fn searchWorker(ctx: WorkerCtx) void {
     assert(ctx.n <= ctx.v.count());
     if (ctx.qos != null) Qos.apply(ctx.qos);
     var paths: PathCache = .{};
+    var dirs: slash.Memo = undefined;
+    dirs.reset();
     var floor_state: FloorState = .{ .shared = ctx.shared_floor };
     const max_chunks: u32 = @divFloor(ctx.n, chunk_size) + 2;
     for (0..max_chunks) |_| {
         const lo = ctx.next.fetchAdd(chunk_size, .monotonic);
         if (lo >= ctx.n) break;
         const hi = @min(ctx.n, lo + chunk_size);
-        searchRangeWithFloor(ctx.v, ctx.q, lo, hi, ctx.heap, &paths, &floor_state);
+        searchRangeWithFloor(ctx.v, ctx.q, lo, hi, ctx.heap, &paths, &dirs, &floor_state);
     }
 }
 
@@ -612,6 +661,70 @@ fn bruteScore(v: index.View, q: *const Query, id: u32) ?i32 {
         }
     }
     return total;
+}
+
+fn expectBruteForce(v: index.View, qtext: []const u8, k: usize) !void {
+    const q = Query.parse(qtext);
+    var got_heap = TopK.init(k);
+    searchRange(&v, &q, 0, v.count(), &got_heap);
+    var got: [max_k]Hit = undefined;
+    const ng = got_heap.sorted(&got);
+
+    var want_heap = TopK.init(k);
+    var id: u32 = 0;
+    while (id < v.count()) : (id += 1) {
+        if (bruteScore(v, &q, id)) |s| {
+            const nm = v.name(id);
+            const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(nm.len, 0xffff)) << 32 | id;
+            want_heap.offer(.{ .id = id, .score = s }, tie);
+        }
+    }
+    var want: [max_k]Hit = undefined;
+    const nw = want_heap.sorted(&want);
+    try t.expectEqualSlices(Hit, want[0..nw], got[0..ng]);
+}
+
+fn randomName(r: std.Random, buf: []u8) []const u8 {
+    const alphabet = "abcilx-_.B";
+    const len = 1 + r.uintLessThan(usize, buf.len);
+    for (buf[0..len]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+    return buf[0..len];
+}
+
+fn scatteredTree(b: *index.Builder, r: std.Random, count: usize) !void {
+    var dirs: std.ArrayList(u32) = .empty;
+    defer dirs.deinit(t.allocator);
+    var name: [10]u8 = undefined;
+    for (0..count) |_| {
+        const parent = if (dirs.items.len == 0 or r.uintLessThan(u32, 8) == 0)
+            index.no_parent
+        else
+            dirs.items[r.uintLessThan(usize, dirs.items.len)];
+        const id = try b.add(parent, randomName(r, &name), .{ .dir = r.uintLessThan(u32, 4) == 0 });
+        if (b.isDir(id)) try dirs.append(t.allocator, id);
+    }
+}
+
+test "slash queries rank as brute-force full-path scoring on generated trees" {
+    var prng = std.Random.DefaultPrng.init(7);
+    var scattered = index.Builder.init(t.allocator);
+    defer scattered.deinit();
+    try scatteredTree(&scattered, prng.random(), 20_000);
+    var scanned = try index.inScanOrder(t.allocator, &scattered.view());
+    defer scanned.deinit();
+    var words = try index.synthesize(t.allocator, "/Users/synthetic", 20_000);
+    defer words.deinit();
+
+    const queries = [_][]const u8{
+        "lib/x",        "a/b",               "b/",  "/a",     "ab/c",   "l/i/b",
+        "b/x.a",        "c/c/c/c",           "/",   "lib//x", "a/b xl", "x a/b/c",
+        "lib/beta",     "tax/2024",          "q3/", "x",      "abc",    "a/b/",
+        "project/main", "a/a/a/a/a/a/a/a/a",
+    };
+    const ks = [_]usize{ 1, 7, 60 };
+    for ([_]*index.Builder{ &scanned, &scattered, &words }) |b| {
+        for (queries) |qtext| for (ks) |k| try expectBruteForce(b.view(), qtext, k);
+    }
 }
 
 test "SIMD tightening and PathCache pruning match brute-force results identically" {

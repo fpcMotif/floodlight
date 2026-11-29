@@ -319,8 +319,9 @@ const Fixture = struct {
 
         const index_path = try std.fs.path.join(gpa, &.{ f.root, "names.flix" });
         defer gpa.free(index_path);
-        _ = try core.index.writeSynthetic(gpa, index_path, "/Users/synthetic", @intCast(entry_count));
-        try f.cat.openIndex(index_path, "/Users/synthetic");
+        const synthetic = "/Users/synthetic";
+        _ = try core.index.writeSynthetic(gpa, index_path, synthetic, @intCast(entry_count), .scan);
+        try f.cat.openIndex(index_path, synthetic);
         f.cat.startWorker(io, .{});
 
         f.store = try .open(":memory:", f.root);
