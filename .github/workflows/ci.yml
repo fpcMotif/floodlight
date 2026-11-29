@@ -53,6 +53,9 @@ jobs:
           echo "sha=$base" >> "$GITHUB_OUTPUT"
 
       - name: Compare benches against the base commit
+        shell: bash
         env:
           BENCH_BASE: ${{ steps.base.outputs.sha }}
+          NANOSPOT_PERF_ROUNDS: "5"
+          NANOSPOT_PERF_TOLERANCE_PCT: "35"
         run: make bench-regression BENCH_BASE="$BENCH_BASE" | tee -a "$GITHUB_STEP_SUMMARY"
