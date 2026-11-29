@@ -177,7 +177,7 @@ pub const Panel = struct {
     frequent_rows: []const search.Row = &.{},
     frequent_arena: std.heap.ArenaAllocator,
     frequent_dirty: bool = true,
-    frequent_catalog_len: usize = 0,
+    frequent_generation: u64 = 0,
     web: panel_suggestions.State = .{},
     completer: panel_completion.Completer = .{},
     pending_select_key: ?u64 = null,
@@ -409,6 +409,7 @@ pub const Panel = struct {
     /// Opens search, restoring the retained query (fully selected), filter,
     /// and selected row by path when within the retention window.
     pub fn showSearch(p: *Panel) void {
+        p.catalog.requestAppRefresh(.check);
         const now = p.clock.now();
         if (!p.hidden) p.saveActive(now);
         p.expireAt(now);
@@ -855,30 +856,29 @@ pub const Panel = struct {
     /// Up to `search.max_suggested_apps` most-opened apps still in the catalog.
     pub fn frequentApps(p: *Panel) []const search.Row {
         const store = p.store orelse return &.{};
-        if (!p.frequent_dirty and p.frequent_catalog_len == p.catalog.apps.items.len) return p.frequent_rows;
+        if (!p.frequent_dirty and p.frequent_generation == p.catalog.apps_generation) return p.frequent_rows;
         _ = p.frequent_arena.reset(.retain_capacity);
         p.frequent_rows = &.{};
         p.frequent_dirty = false;
-        p.frequent_catalog_len = p.catalog.apps.items.len;
+        p.frequent_generation = p.catalog.apps_generation;
         const a = p.frequent_arena.allocator();
-        const paths = store.topApps(a, search.max_suggested_apps * 2, p.clock.now()) catch |err| {
+        const opens = store.topApps(a, search.max_suggested_apps * 2, p.clock.now()) catch |err| {
             std.log.err("frequent apps: {s}", .{@errorName(err)});
             p.frequent_dirty = true;
             return &.{};
         };
         var rows: std.ArrayList(search.Row) = .empty;
-        for (paths) |path| {
-            for (p.catalog.apps.items) |app| {
-                if (!std.mem.eql(u8, app.path, path)) continue;
-                rows.append(a, .{
-                    .kind = .app,
-                    .title = app.name,
-                    .subtitle = std.fs.path.dirname(path) orelse "/",
-                    .path = path,
-                    .score = 0,
-                }) catch return &.{};
-                break;
-            }
+        opens: for (opens) |o| {
+            const app = p.catalog.appFor(o.path, o.bundle_id) orelse continue;
+            for (rows.items) |r| if (std.mem.eql(u8, r.path, app.path)) continue :opens;
+            const path = a.dupe(u8, app.path) catch return &.{};
+            rows.append(a, .{
+                .kind = .app,
+                .title = a.dupe(u8, app.title()) catch return &.{},
+                .subtitle = std.fs.path.dirname(path) orelse "/",
+                .path = path,
+                .score = 0,
+            }) catch return &.{};
             if (rows.items.len == search.max_suggested_apps) break;
         }
         p.frequent_rows = rows.items;
@@ -895,7 +895,8 @@ pub const Panel = struct {
     fn recordAppOpen(p: *Panel, path: []const u8) void {
         if (!std.mem.endsWith(u8, path, ".app")) return;
         const store = p.store orelse return;
-        store.recordAppOpen(path, p.clock.now()) catch |err| return std.log.err("frequent apps: {s}", .{@errorName(err)});
+        const bundle_id = if (p.catalog.appFor(path, "")) |app| app.bundle_id else "";
+        store.recordAppOpen(path, bundle_id, p.clock.now()) catch |err| return std.log.err("frequent apps: {s}", .{@errorName(err)});
         p.frequent_dirty = true;
     }
 

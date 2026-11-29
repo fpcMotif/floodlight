@@ -674,6 +674,7 @@ pub fn main(init: std.process.Init) !void {
 fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
     if (!headless) {
         shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
+        shell.catalog.watchAppFolders() catch |err| std.log.err("apps: no folder watch: {s}", .{@errorName(err)});
         shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
         shell.shell.prefetchFrequentIcons();
         // The first ⌥⇧C after launch read the board cold: 14-19 ms in round 0

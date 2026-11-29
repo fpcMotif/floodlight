@@ -127,7 +127,7 @@ pub fn build(b: *std.Build) void {
 
 /// What the app and its tests both link from macOS.
 fn linkSystem(m: *std.Build.Module) void {
-    for ([_][]const u8{ "Carbon", "ImageIO", "Quartz" }) |framework| {
+    for ([_][]const u8{ "Carbon", "CoreFoundation", "CoreServices", "ImageIO", "Quartz" }) |framework| {
         m.linkFramework(framework, .{});
     }
     m.linkSystemLibrary("sqlite3", .{});

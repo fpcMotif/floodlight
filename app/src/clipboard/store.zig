@@ -103,7 +103,8 @@ const schema =
     \\CREATE TABLE IF NOT EXISTS app_opens(
     \\  path TEXT PRIMARY KEY,
     \\  opens INTEGER NOT NULL DEFAULT 1,
-    \\  last_used REAL NOT NULL);
+    \\  last_used REAL NOT NULL,
+    \\  bundle_id TEXT NOT NULL DEFAULT '');
     \\CREATE TEMP TABLE IF NOT EXISTS released(hash BLOB);
 ;
 
@@ -114,6 +115,7 @@ const columns_added_since_first_schema = [_][:0]const u8{
     "ALTER TABLE entries ADD COLUMN content_kind TEXT",
     "ALTER TABLE entries ADD COLUMN content_detail TEXT",
     "ALTER TABLE entries ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE app_opens ADD COLUMN bundle_id TEXT NOT NULL DEFAULT ''",
 };
 
 const stored_bytes_sql =
@@ -123,6 +125,11 @@ const stored_bytes_sql =
 const columns = "id, kind, text, created_at, source, source_name, pinned_at, width, height, byte_count, content_kind, content_detail, sensitive";
 const active_where = " FROM entries WHERE pinned_at IS NOT NULL OR id IN (SELECT id FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{window}) ++ ")";
 const board_order = " ORDER BY pinned_at IS NULL, pinned_at, created_at DESC";
+
+pub const AppOpen = struct {
+    path: []const u8,
+    bundle_id: []const u8,
+};
 
 pub const Compaction = struct {
     hash: [32]u8,
@@ -630,12 +637,20 @@ pub const Store = struct {
         try s.run("DELETE FROM queries", .{});
     }
 
-    pub fn recordAppOpen(s: *Store, path: []const u8, now: f64) !void {
+    pub fn recordAppOpen(s: *Store, path: []const u8, bundle_id: []const u8, now: f64) !void {
         if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
+        std.debug.assert(bundle_id.len < std.fs.max_path_bytes);
+        std.debug.assert(path.len > 0);
+        if (bundle_id.len > 0) try s.run(
+            "UPDATE app_opens SET path = ? WHERE NOT EXISTS (SELECT 1 FROM app_opens WHERE path = ?) AND rowid = " ++
+                "(SELECT rowid FROM app_opens WHERE bundle_id = ? ORDER BY " ++ app_open_rank ++ " DESC, last_used DESC LIMIT 1)",
+            .{ path, path, bundle_id, now },
+        );
         try s.run(
-            "INSERT INTO app_opens(path, opens, last_used) VALUES(?, 1, ?) " ++
-                "ON CONFLICT(path) DO UPDATE SET opens = app_opens.opens + 1, last_used = excluded.last_used",
-            .{ path, now },
+            "INSERT INTO app_opens(path, opens, last_used, bundle_id) VALUES(?, 1, ?, ?) " ++
+                "ON CONFLICT(path) DO UPDATE SET opens = app_opens.opens + 1, last_used = excluded.last_used, " ++
+                "bundle_id = CASE WHEN excluded.bundle_id != '' THEN excluded.bundle_id ELSE app_opens.bundle_id END",
+            .{ path, now, bundle_id },
         );
         try s.run(
             "DELETE FROM app_opens WHERE path NOT IN (SELECT path FROM app_opens ORDER BY " ++ app_open_rank ++ " DESC, last_used DESC LIMIT ?)",
@@ -643,13 +658,16 @@ pub const Store = struct {
         );
     }
 
-    /// Paths of the most-opened apps, best first, copied into `arena`.
-    pub fn topApps(s: *const Store, arena: std.mem.Allocator, limit: usize, now: f64) ![]const []const u8 {
-        const stmt = try s.prepare("SELECT path FROM app_opens ORDER BY " ++ app_open_rank ++ " DESC, last_used DESC LIMIT ?");
+    /// The most-opened apps, best first, copied into `arena`.
+    pub fn topApps(s: *const Store, arena: std.mem.Allocator, limit: usize, now: f64) ![]const AppOpen {
+        const stmt = try s.prepare("SELECT path, bundle_id FROM app_opens ORDER BY " ++ app_open_rank ++ " DESC, last_used DESC LIMIT ?");
         defer _ = lite.sqlite3_finalize(stmt);
         bindAll(stmt, .{ now, @as(i64, @intCast(limit)) });
-        var out: std.ArrayList([]const u8) = .empty;
-        while (lite.sqlite3_step(stmt) == lite.row) try out.append(arena, try arena.dupe(u8, columnText(stmt, 0)));
+        var out: std.ArrayList(AppOpen) = .empty;
+        while (lite.sqlite3_step(stmt) == lite.row) try out.append(arena, .{
+            .path = try arena.dupe(u8, columnText(stmt, 0)),
+            .bundle_id = try arena.dupe(u8, columnText(stmt, 1)),
+        });
         return out.items;
     }
 

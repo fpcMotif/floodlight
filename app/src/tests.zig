@@ -6,6 +6,7 @@ comptime {
     _ = @import("search.zig");
     _ = @import("tests/permission_test.zig");
     _ = @import("tests/panel_test.zig");
+    _ = @import("tests/apps_test.zig");
     _ = @import("tests/list_test.zig");
     _ = @import("tests/clipboard_test.zig");
     _ = @import("tests/board_test.zig");
