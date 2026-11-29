@@ -268,6 +268,8 @@ pub fn releaseFreedMemory() void {
 /// Takes the panel off screen without `orderOut:`, which waits on
 /// WindowServer for 14-16 ms at p99 on the glass panel (#195). Call
 /// `finishFade` on a later run-loop turn to finish the hide.
+/// Mouse events stay on: `setIgnoresMouseEvents:` waits on WindowServer for
+/// 2.8-5.8 ms (#175), and the faded panel is ordered out within one turn.
 pub fn fadeOutWindow(window: *nanoui.Window) void {
     if (window.surface) |s| {
         s.setPaced(false);
@@ -275,15 +277,13 @@ pub fn fadeOutWindow(window: *nanoui.Window) void {
         s.last_focus = 0;
         s.is_visible = false;
     }
-    objc.msg(void, window.nswindow, "setIgnoresMouseEvents:", .{objc.YES});
     setAlpha(window, 0);
 }
 
-/// Restores the alpha and mouse state `fadeOutWindow` changed. With
-/// `ordered_out`, first finishes the hide.
+/// Restores the alpha `fadeOutWindow` changed. With `ordered_out`, first
+/// finishes the hide.
 pub fn finishFade(window: *nanoui.Window, ordered_out: bool) void {
     if (ordered_out) window.hide();
-    objc.msg(void, window.nswindow, "setIgnoresMouseEvents:", .{objc.NO});
     setAlpha(window, 1);
 }
 
