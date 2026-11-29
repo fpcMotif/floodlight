@@ -339,11 +339,8 @@ pub const Catalog = struct {
 
     fn runRebuild(cat: *Catalog) void {
         const fi = &(cat.files orelse unreachable);
-        const max_cycles: u32 = 1024;
-        var cycles: u32 = 0;
-        while (cycles < max_cycles) : (cycles += 1) {
-            var inner: u32 = 0;
-            while (inner < max_cycles and cat.scan_pending.swap(false, .seq_cst)) : (inner += 1) {
+        while (true) {
+            while (cat.scan_pending.swap(false, .seq_cst)) {
                 fi.rebuild(.{ .ctx = cat, .ready = onScanOutcome });
             }
             cat.scan_thread_alive.store(false, .seq_cst);
