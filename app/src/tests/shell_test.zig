@@ -753,7 +753,7 @@ test "frequent apps prefetch at launch and at hide without redrawing while hidde
     defer cat.deinit();
     try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calendar.app"));
     try cat.addApp(try t.allocator.dupe(u8, "/Applications/Notes.app"));
-    try store.recordAppOpen("/Applications/Calendar.app", 900);
+    try store.recordAppOpen("/Applications/Calendar.app", "", 900);
 
     var spy: HostSpy = .{};
     defer spy.deinit();
@@ -1085,7 +1085,7 @@ test "search writes leave warm rows valid, pinned overflow still selects a hidde
 
     const tok_before = store.changeToken();
     try store.recordQuery(.search, "cal", 300);
-    try store.recordAppOpen("/Applications/Safari.app", 300);
+    try store.recordAppOpen("/Applications/Safari.app", "", 300);
     try t.expectEqual(tok_before, store.changeToken());
     try t.expectEqual(tok_before, sh.panel.board.warm_changes.?);
 

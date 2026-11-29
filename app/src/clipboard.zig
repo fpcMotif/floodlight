@@ -38,3 +38,4 @@ pub const Clock = model.Clock;
 pub const Compaction = store.Compaction;
 pub const recompress = store.recompress;
 pub const Store = store.Store;
+pub const AppOpen = store.AppOpen;

@@ -914,3 +914,47 @@ test "changeToken is per Store and ignores failed compaction" {
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
 }
+
+fn expectTopApps(store: *const clipboard.Store, now: f64, want: []const clipboard.AppOpen) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const got = try store.topApps(arena.allocator(), 10, now);
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try t.expectEqualStrings(w.path, g.path);
+        try t.expectEqualStrings(w.bundle_id, g.bundle_id);
+    }
+}
+
+test "an app opened before a rename keeps its open count after the rename" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    for (0..3) |_| try store.recordAppOpen("/Applications/Other.app", "test.other", 100);
+    for (0..3) |_| try store.recordAppOpen("/Applications/Antigravity.app", "com.google.antigravity", 100);
+    try expectTopApps(&store, 100, &.{
+        .{ .path = "/Applications/Other.app", .bundle_id = "test.other" },
+        .{ .path = "/Applications/Antigravity.app", .bundle_id = "com.google.antigravity" },
+    });
+
+    try store.recordAppOpen("/Applications/agy.app", "com.google.antigravity", 100);
+
+    try expectTopApps(&store, 100, &.{
+        .{ .path = "/Applications/agy.app", .bundle_id = "com.google.antigravity" },
+        .{ .path = "/Applications/Other.app", .bundle_id = "test.other" },
+    });
+}
+
+test "app opens recorded before bundle identifiers keep matching by path" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    try raw_sqlite.run(ts.db, "CREATE TABLE app_opens(path TEXT PRIMARY KEY, opens INTEGER NOT NULL DEFAULT 1, last_used REAL NOT NULL);" ++
+        "INSERT INTO app_opens VALUES('/Applications/Old.app', 5, 100);");
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    try expectTopApps(&store, 100, &.{.{ .path = "/Applications/Old.app", .bundle_id = "" }});
+
+    try store.recordAppOpen("/Applications/Old.app", "test.old", 100);
+    try expectTopApps(&store, 100, &.{.{ .path = "/Applications/Old.app", .bundle_id = "test.old" }});
+}

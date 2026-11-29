@@ -3,6 +3,8 @@
 const std = @import("std");
 const core = @import("nanospot_core");
 const clipboard = @import("clipboard.zig");
+const bundle_info = @import("mac/bundle_info.zig");
+const folder_watch = @import("mac/folder_watch.zig");
 const assert = std.debug.assert;
 
 pub const Kind = enum {
@@ -73,9 +75,51 @@ pub const web_engines = [_]WebEngine{
 pub const App = struct {
     /// The bundle's name without `.app`.
     name: []const u8,
+    display_name: []const u8 = "",
+    bundle_name: []const u8 = "",
+    bundle_id: []const u8 = "",
     subtitle: []const u8,
     path: []const u8,
     name_mask: u32,
+    names_buf: []u8 = &.{},
+
+    pub fn title(a: *const App) []const u8 {
+        return if (a.display_name.len > 0) a.display_name else a.name;
+    }
+
+    fn names(a: *const App) [3][]const u8 {
+        return .{ a.name, a.display_name, a.bundle_name };
+    }
+
+    fn deinit(a: *const App, gpa: std.mem.Allocator) void {
+        gpa.free(a.path);
+        if (a.names_buf.len > 0) gpa.free(a.names_buf);
+    }
+};
+
+pub const AppRefresh = enum { check, rescan };
+
+const max_app_folders = folder_watch.max_folders;
+
+const AppFolder = struct {
+    path: []u8,
+    mtime: ?i96 = null,
+};
+
+fn freeApps(gpa: std.mem.Allocator, apps: *std.ArrayList(App)) void {
+    for (apps.items) |*a| a.deinit(gpa);
+    apps.deinit(gpa);
+}
+
+const AppScanner = struct {
+    io: std.Io = undefined,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    thread: ?std.Thread = null,
+    running: std.atomic.Value(bool) = .init(false),
+    stopped: bool = false,
+    request: ?AppRefresh = null,
+    pending: ?std.ArrayList(App) = null,
 };
 
 /// Apps outrank files that score the same: a launcher's first job.
@@ -129,27 +173,192 @@ pub const Catalog = struct {
     next_seq: u64 = 0,
     pending_seq: u64 = 0,
     pending_query: std.ArrayList(u8) = .empty,
+    apps_generation: u64 = 0,
+    app_folders: [max_app_folders]AppFolder = undefined,
+    app_folder_count: usize = 0,
+    app_scanner: AppScanner = .{},
+    app_watch: folder_watch.FolderWatch = .{},
 
     pub fn deinit(cat: *Catalog) void {
+        cat.app_watch.stop();
+        cat.stopAppScanner();
         if (cat.worker_started) cat.searcher.stop();
         if (cat.rebuild_thread) |th| th.join();
         if (cat.files) |*fi| fi.close();
         cat.pending_query.deinit(cat.gpa);
-        for (cat.apps.items) |a| cat.gpa.free(a.path);
-        cat.apps.deinit(cat.gpa);
+        freeApps(cat.gpa, &cat.apps);
+        if (cat.app_scanner.pending) |*list| freeApps(cat.gpa, list);
+        for (cat.app_folders[0..cat.app_folder_count]) |f| cat.gpa.free(f.path);
         cat.* = undefined;
     }
 
     /// Takes ownership of `path`; the name is a slice of it.
     pub fn addApp(cat: *Catalog, path: []u8) !void {
-        const base = std.fs.path.basename(path);
-        const name = if (std.mem.endsWith(u8, base, ".app") and base.len > ".app".len) base[0 .. base.len - ".app".len] else base;
-        try cat.apps.append(cat.gpa, .{
-            .name = name,
-            .subtitle = std.fs.path.dirname(path) orelse "/",
-            .path = path,
-            .name_mask = core.mask.of(name),
-        });
+        try appendApp(cat.gpa, &cat.apps, path, .{});
+        cat.apps_generation += 1;
+    }
+
+    pub fn appFor(cat: *const Catalog, path: []const u8, bundle_id: []const u8) ?*const App {
+        for (cat.apps.items) |*a| if (std.mem.eql(u8, a.path, path)) return a;
+        if (bundle_id.len == 0) return null;
+        for (cat.apps.items) |*a| if (std.mem.eql(u8, a.bundle_id, bundle_id)) return a;
+        return null;
+    }
+
+    /// Rescans every folder `scanApps` has seen and swaps the app list on the caller's thread.
+    pub fn refreshApps(cat: *Catalog, io: std.Io) !void {
+        var paths: [max_app_folders][]const u8 = undefined;
+        var mtimes: [max_app_folders]?i96 = undefined;
+        const n = cat.snapshotAppFolders(&paths);
+        var list = try scanAppFolders(cat.gpa, io, paths[0..n], mtimes[0..n]);
+        errdefer freeApps(cat.gpa, &list);
+        cat.recordAppFolderTimes(mtimes[0..n]);
+        _ = cat.adoptPendingApps();
+        cat.adoptApps(list);
+    }
+
+    pub fn requestAppRefresh(cat: *Catalog, kind: AppRefresh) void {
+        const sc = &cat.app_scanner;
+        if (!sc.running.load(.acquire)) return;
+        sc.mutex.lockUncancelable(sc.io);
+        defer sc.mutex.unlock(sc.io);
+        sc.request = if (sc.request == .rescan) .rescan else kind;
+        assert(sc.request != null);
+        assert(kind != .rescan or sc.request == .rescan);
+        sc.cond.signal(sc.io);
+    }
+
+    pub fn watchAppFolders(cat: *Catalog) !void {
+        if (cat.app_folder_count == 0) return;
+        var paths: [max_app_folders][]const u8 = undefined;
+        const n = cat.snapshotAppFolders(&paths);
+        try cat.app_watch.start(paths[0..n], 0.5, cat, onAppFolderEvent);
+    }
+
+    fn onAppFolderEvent(ctx: ?*anyopaque, path: []const u8, flags: u32) void {
+        const cat: *Catalog = @ptrCast(@alignCast(ctx));
+        const dir = std.mem.trimEnd(u8, path, "/");
+        const whole = flags & folder_watch.flag_must_scan_sub_dirs != 0;
+        const bundle_top = std.mem.endsWith(u8, dir, ".app") or std.mem.endsWith(u8, dir, ".app/Contents");
+        var watched = false;
+        for (cat.app_folders[0..cat.app_folder_count]) |f| watched = watched or std.mem.eql(u8, std.mem.trimEnd(u8, f.path, "/"), dir);
+        if (whole or bundle_top or watched) cat.requestAppRefresh(.rescan);
+    }
+
+    fn snapshotAppFolders(cat: *Catalog, out: *[max_app_folders][]const u8) usize {
+        const sc = &cat.app_scanner;
+        if (sc.thread != null) sc.mutex.lockUncancelable(sc.io);
+        defer if (sc.thread != null) sc.mutex.unlock(sc.io);
+        for (cat.app_folders[0..cat.app_folder_count], 0..) |f, i| out[i] = f.path;
+        return cat.app_folder_count;
+    }
+
+    fn recordAppFolderTimes(cat: *Catalog, mtimes: []const ?i96) void {
+        const sc = &cat.app_scanner;
+        if (sc.thread != null) sc.mutex.lockUncancelable(sc.io);
+        defer if (sc.thread != null) sc.mutex.unlock(sc.io);
+        assert(mtimes.len <= cat.app_folder_count);
+        for (cat.app_folders[0..mtimes.len], mtimes) |*f, m| f.mtime = m;
+    }
+
+    fn rememberAppFolder(cat: *Catalog, folder: []const u8, mtime: ?i96) !void {
+        for (cat.app_folders[0..cat.app_folder_count]) |*f| if (std.mem.eql(u8, f.path, folder)) {
+            f.mtime = mtime;
+            return;
+        };
+        if (cat.app_folder_count == max_app_folders) return error.TooManyAppFolders;
+        assert(cat.app_scanner.thread == null);
+        cat.app_folders[cat.app_folder_count] = .{ .path = try cat.gpa.dupe(u8, folder), .mtime = mtime };
+        cat.app_folder_count += 1;
+    }
+
+    fn adoptApps(cat: *Catalog, list: std.ArrayList(App)) void {
+        assert(list.items.ptr != cat.apps.items.ptr or list.items.len == 0);
+        const generation = cat.apps_generation;
+        freeApps(cat.gpa, &cat.apps);
+        cat.apps = list;
+        cat.apps_generation += 1;
+        assert(cat.apps_generation == generation + 1);
+    }
+
+    fn adoptPendingApps(cat: *Catalog) bool {
+        const sc = &cat.app_scanner;
+        if (sc.thread == null) return false;
+        const list = taken: {
+            sc.mutex.lockUncancelable(sc.io);
+            defer sc.mutex.unlock(sc.io);
+            const list = sc.pending orelse return false;
+            sc.pending = null;
+            break :taken list;
+        };
+        cat.adoptApps(list);
+        return true;
+    }
+
+    fn startAppScanner(cat: *Catalog, io: std.Io) void {
+        const sc = &cat.app_scanner;
+        if (sc.thread != null) return;
+        sc.io = io;
+        sc.stopped = false;
+        sc.thread = std.Thread.spawn(.{}, runAppScanner, .{cat}) catch |err| {
+            std.log.err("apps: no scan thread: {s}", .{@errorName(err)});
+            return;
+        };
+        sc.running.store(true, .release);
+    }
+
+    fn stopAppScanner(cat: *Catalog) void {
+        const sc = &cat.app_scanner;
+        const th = sc.thread orelse return;
+        assert(cat.app_watch.stream == null);
+        sc.running.store(false, .release);
+        sc.mutex.lockUncancelable(sc.io);
+        sc.stopped = true;
+        sc.cond.signal(sc.io);
+        sc.mutex.unlock(sc.io);
+        th.join();
+        sc.thread = null;
+    }
+
+    fn runAppScanner(cat: *Catalog) void {
+        const sc = &cat.app_scanner;
+        var paths: [max_app_folders][]const u8 = undefined;
+        var scanned: [max_app_folders]?i96 = undefined;
+        var mtimes: [max_app_folders]?i96 = undefined;
+        while (true) {
+            var n: usize = 0;
+            var kind: AppRefresh = .check;
+            {
+                sc.mutex.lockUncancelable(sc.io);
+                defer sc.mutex.unlock(sc.io);
+                while (!sc.stopped and sc.request == null) sc.cond.waitUncancelable(sc.io, &sc.mutex);
+                if (sc.stopped) return;
+                kind = sc.request.?;
+                sc.request = null;
+                n = cat.app_folder_count;
+                for (cat.app_folders[0..n], 0..) |f, i| {
+                    paths[i] = f.path;
+                    scanned[i] = f.mtime;
+                }
+            }
+            if (kind == .check) {
+                var changed = false;
+                for (paths[0..n], scanned[0..n]) |p, m| changed = changed or folderMtime(sc.io, p) != m;
+                if (!changed) continue;
+            }
+            const list = scanAppFolders(cat.gpa, sc.io, paths[0..n], mtimes[0..n]) catch |err| {
+                std.log.err("apps: {s}", .{@errorName(err)});
+                continue;
+            };
+            {
+                sc.mutex.lockUncancelable(sc.io);
+                defer sc.mutex.unlock(sc.io);
+                if (sc.pending) |*old| freeApps(cat.gpa, old);
+                sc.pending = list;
+                for (cat.app_folders[0..n], mtimes[0..n]) |*f, m| f.mtime = m;
+            }
+            cat.wake.wake(cat.wake.ctx);
+        }
     }
 
     /// Maps the last good File Index at `path` if present, or starts empty.
@@ -175,6 +384,7 @@ pub const Catalog = struct {
 
     pub fn startWorker(cat: *Catalog, io: std.Io, wake: Wake) void {
         cat.wake = wake;
+        cat.startAppScanner(io);
         if (cat.worker_started) return;
         cat.searcher.io = io;
         cat.searcher.ready_ctx = cat;
@@ -283,16 +493,17 @@ pub const Catalog = struct {
                 if (fi.adopt()) adopted = true;
             }
         }
+        const apps_adopted = cat.adoptPendingApps();
 
         const now_indexing = cat.indexing();
         const indexing_changed = now_indexing != cat.was_indexing;
         cat.was_indexing = now_indexing;
 
-        if (adopted) {
+        if (adopted or apps_adopted) {
             cat.cancel();
             return switch (session) {
                 .live, .retained => .stale,
-                .idle => if (indexing_changed) .redraw else .none,
+                .idle => if (apps_adopted) .stale else if (indexing_changed) .redraw else .none,
             };
         }
 
@@ -351,13 +562,29 @@ pub const Catalog = struct {
     }
 
     fn scoreApps(cat: *const Catalog, arena: std.mem.Allocator, trimmed: []const u8, terms: *const core.search.Query, rows: *std.ArrayList(Row)) !void {
-        apps: for (cat.apps.items) |a| {
+        for (cat.apps.items) |*a| {
             if (a.name_mask & terms.path_mask != terms.path_mask) continue;
-            var s: i32 = 0;
-            for (0..terms.n) |i| s += core.match.score(a.name, terms.term(i), 0) orelse continue :apps;
-            if (std.ascii.startsWithIgnoreCase(a.name, trimmed)) s += app_prefix_bonus;
-            try rows.append(arena, .{ .kind = .app, .title = a.name, .subtitle = a.subtitle, .path = a.path, .score = s + app_bonus });
+            var best: ?i32 = null;
+            var prefix = false;
+            names: for (a.names()) |name| {
+                if (name.len == 0) continue;
+                var s: i32 = 0;
+                for (0..terms.n) |i| s += core.match.score(name, terms.term(i), 0) orelse continue :names;
+                best = if (best) |b| @max(b, s) else s;
+                prefix = prefix or std.ascii.startsWithIgnoreCase(name, trimmed);
+            }
+            const s = (best orelse continue) + if (prefix) app_prefix_bonus else 0;
+            try rows.append(arena, .{ .kind = .app, .title = a.title(), .subtitle = a.subtitle, .path = a.path, .score = s + app_bonus });
         }
+    }
+
+    fn ownAppRows(arena: std.mem.Allocator, rows: []Row) !void {
+        for (rows) |*r| if (r.kind == .app) {
+            const path = try arena.dupe(u8, r.path);
+            r.title = try arena.dupe(u8, r.title);
+            r.subtitle = std.fs.path.dirname(path) orelse "/";
+            r.path = path;
+        };
     }
 
     fn collectFileRows(arena: std.mem.Allocator, v: *const core.index.View, hits: []const core.search.Hit, rows: *std.ArrayList(Row)) !void {
@@ -426,6 +653,7 @@ pub const Catalog = struct {
             .path = try webSearchUrl(arena, trimmed),
             .score = 0,
         };
+        try ownAppRows(arena, out);
         return out;
     }
 };
@@ -635,6 +863,30 @@ pub const app_folders = [_][]const u8{
 
 /// Adds every `*.app` directly inside `folder`. A missing folder adds none.
 pub fn scanApps(cat: *Catalog, io: std.Io, folder: []const u8) !void {
+    try cat.rememberAppFolder(folder, folderMtime(io, folder));
+    try scanAppFolder(cat.gpa, io, folder, &cat.apps);
+    cat.apps_generation += 1;
+}
+
+fn folderMtime(io: std.Io, folder: []const u8) ?i96 {
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{}) catch return null;
+    defer dir.close(io);
+    const st = dir.stat(io) catch return null;
+    return st.mtime.nanoseconds;
+}
+
+fn scanAppFolders(gpa: std.mem.Allocator, io: std.Io, folders: []const []const u8, mtimes: []?i96) !std.ArrayList(App) {
+    assert(folders.len == mtimes.len);
+    var list: std.ArrayList(App) = .empty;
+    errdefer freeApps(gpa, &list);
+    for (folders, mtimes) |f, *m| {
+        m.* = folderMtime(io, f);
+        try scanAppFolder(gpa, io, f, &list);
+    }
+    return list;
+}
+
+fn scanAppFolder(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, list: *std.ArrayList(App)) !void {
     var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
@@ -647,8 +899,50 @@ pub fn scanApps(cat: *Catalog, io: std.Io, folder: []const u8) !void {
             else => false,
         };
         if (!bundle) continue;
-        try cat.addApp(try std.fs.path.join(cat.gpa, &.{ folder, entry.name }));
+        const info = readBundleInfo(gpa, io, dir, entry.name);
+        try appendApp(gpa, list, try std.fs.path.join(gpa, &.{ folder, entry.name }), info);
     }
+}
+
+fn readBundleInfo(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, bundle: []const u8) bundle_info.Info {
+    for ([_][]const u8{ "Contents/Info.plist", "WrappedBundle/Info.plist" }) |rel| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sub = std.fmt.bufPrint(&buf, "{s}/{s}", .{ bundle, rel }) catch continue;
+        const bytes = dir.readFileAlloc(io, sub, gpa, .limited(bundle_info.max_plist_bytes)) catch continue;
+        defer gpa.free(bytes);
+        return bundle_info.parse(bytes);
+    }
+    return .{};
+}
+
+/// Takes ownership of `path`.
+fn appendApp(gpa: std.mem.Allocator, list: *std.ArrayList(App), path: []u8, info: bundle_info.Info) !void {
+    errdefer gpa.free(path);
+    const base = std.fs.path.basename(path);
+    const name = if (std.mem.endsWith(u8, base, ".app") and base.len > ".app".len) base[0 .. base.len - ".app".len] else base;
+    const display = info.display_name.slice();
+    const display_name = if (std.ascii.eqlIgnoreCase(display, name)) "" else display;
+    const bundle = info.bundle_name.slice();
+    const bundle_name = if (std.ascii.eqlIgnoreCase(bundle, name) or std.ascii.eqlIgnoreCase(bundle, display_name)) "" else bundle;
+    const bundle_id = info.bundle_id.slice();
+    const owned = try gpa.alloc(u8, display_name.len + bundle_name.len + bundle_id.len);
+    errdefer gpa.free(owned);
+    @memcpy(owned[0..display_name.len], display_name);
+    @memcpy(owned[display_name.len..][0..bundle_name.len], bundle_name);
+    @memcpy(owned[display_name.len + bundle_name.len ..], bundle_id);
+    try list.append(gpa, .{
+        .name = name,
+        .display_name = owned[0..display_name.len],
+        .bundle_name = owned[display_name.len..][0..bundle_name.len],
+        .bundle_id = owned[display_name.len + bundle_name.len ..],
+        .subtitle = std.fs.path.dirname(path) orelse "/",
+        .path = path,
+        .name_mask = core.mask.of(name) | core.mask.of(display_name) | core.mask.of(bundle_name),
+        .names_buf = owned,
+    });
+    const added = &list.items[list.items.len - 1];
+    assert(added.display_name.len + added.bundle_name.len + added.bundle_id.len == owned.len);
+    assert(added.name.len > 0 or base.len == 0);
 }
 
 fn searchFiles(view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {

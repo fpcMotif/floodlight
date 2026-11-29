@@ -186,7 +186,7 @@ pub fn main(init: std.process.Init) !void {
     for (frequent_apps, 0..) |app, i| {
         const path = try std.fmt.allocPrint(gpa, "/System/Applications/{s}.app", .{app});
         defer gpa.free(path);
-        for (0..frequent_apps.len - i) |_| try stage.store.recordAppOpen(path, clipboard.wallClock());
+        for (0..frequent_apps.len - i) |_| try stage.store.recordAppOpen(path, "", clipboard.wallClock());
     }
 
     for ([_]bool{ false, true }) |dark| {
