@@ -718,7 +718,9 @@ fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
         shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
         shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
         shell.shell.prefetchFrequentIcons();
-        shell.shell.warmHost();
+        // The first ⌥⇧C after launch read the board cold: 14-19 ms in round 0
+        // of the latency session, 11 us after (#173). warmBoard also warms the host.
+        shell.shell.warmBoard();
     }
     if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
         defer gpa.free(v);
