@@ -26,13 +26,10 @@ const compact_idle_ms = 60 * 60 * 1000;
 const prune_ms = 60 * 60 * 1000;
 const paste_poll_ms = 15;
 const paste_settle_ms = 80;
-const max_paste_tries: u8 = 40;
 const max_suggest_slots = 16;
 const max_suggest_query_bytes = 256;
 
 const AppShell = struct {
-    const PastePhase = enum { idle, activating, settling };
-
     const CompactJob = struct {
         app: *AppShell = undefined,
         images: []const u8 = "",
@@ -66,9 +63,6 @@ const AppShell = struct {
     suggest_slots: [max_suggest_slots]SuggestSlot = @splat(.{}),
     suggest_next: usize = 0,
     pending_menu: ?clipboard.Entry = null,
-    paste_phase: PastePhase = .idle,
-    paste_pid: i32 = 0,
-    paste_tries: u8 = 0,
     paste_timer_armed: bool = false,
     search_wake_pending: std.atomic.Value(bool) = .init(false),
     icons_wake_pending: std.atomic.Value(bool) = .init(false),
@@ -170,71 +164,35 @@ const AppShell = struct {
     fn beginPaste(s: *AppShell, pid: i32) void {
         if (pid <= 0 or !mac.activateProcess(pid)) {
             std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
-            s.paste_phase = .idle;
-            s.paste_pid = 0;
+            s.shell.paste.cancel();
             return;
         }
-        s.paste_pid = pid;
-        s.paste_tries = 0;
-        const active = mac.isProcessActive(pid) orelse {
-            std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
-            s.paste_phase = .idle;
-            s.paste_pid = 0;
-            return;
-        };
-        if (active) {
-            s.paste_phase = .settling;
-            if (!s.paste_timer_armed) {
-                s.paste_timer_armed = true;
-                nanoui.App.after(paste_settle_ms, s, pasteStep);
-            }
-            return;
-        }
-        s.paste_phase = .activating;
-        if (!s.paste_timer_armed) {
-            s.paste_timer_armed = true;
-            nanoui.App.after(paste_poll_ms, s, pasteStep);
-        }
+        s.runPasteStep(pid, s.shell.paste.begin(pid, mac.isProcessActive(pid)));
     }
 
     fn pasteStep(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
         s.paste_timer_armed = false;
-        const pid = s.paste_pid;
-        switch (s.paste_phase) {
-            .idle => return,
-            .activating => {
-                std.debug.assert(pid > 0);
-                const active = mac.isProcessActive(pid) orelse {
-                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
-                    s.paste_phase = .idle;
-                    s.paste_pid = 0;
-                    return;
-                };
-                if (active) {
-                    s.paste_phase = .settling;
-                    s.paste_timer_armed = true;
-                    nanoui.App.after(paste_settle_ms, s, pasteStep);
-                    return;
-                }
-                s.paste_tries += 1;
-                if (s.paste_tries >= max_paste_tries) {
-                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
-                    s.paste_phase = .idle;
-                    s.paste_pid = 0;
-                    return;
-                }
-                s.paste_timer_armed = true;
-                nanoui.App.after(paste_poll_ms, s, pasteStep);
-            },
-            .settling => {
-                s.paste_phase = .idle;
-                s.paste_pid = 0;
-                if (!mac.postPasteKeystroke()) {
-                    std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
-                }
+        const pid = s.shell.paste.pendingPid() orelse return;
+        s.runPasteStep(pid, s.shell.paste.step(mac.isProcessActive(pid)));
+    }
+
+    fn runPasteStep(s: *AppShell, pid: i32, next: shell_mod.PasteDelivery.Step) void {
+        switch (next) {
+            .none => {},
+            .fail => std.log.err("paste: ⌘V not delivered to pid {d}", .{pid}),
+            .poll => s.armPasteTimer(paste_poll_ms),
+            .settle => s.armPasteTimer(paste_settle_ms),
+            .post => if (!mac.postPasteKeystroke()) {
+                std.log.err("paste: ⌘V not delivered to pid {d}", .{pid});
             },
         }
+    }
+
+    fn armPasteTimer(s: *AppShell, ms: u32) void {
+        if (s.paste_timer_armed) return;
+        s.paste_timer_armed = true;
+        nanoui.App.after(ms, s, pasteStep);
     }
 
     fn hotKey(ctx: ?*anyopaque, which: mac.HotKey) void {

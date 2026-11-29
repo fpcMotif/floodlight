@@ -529,6 +529,52 @@ test "board paste writes the clipboard before hiding and delivering" {
     try t.expectEqual(shell_mod.PasteOp{ .deliver = 77 }, menu_paste.paste);
 }
 
+test "a summon while ⌘V waits for the target cancels the paste" {
+    const Step = shell_mod.PasteDelivery.Step;
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, null, spy.host());
+    defer sh.deinit();
+
+    try t.expectEqual(Step.poll, sh.paste.begin(77, false));
+    _ = sh.hotKey(.search, false);
+    try t.expect(!sh.isHidden());
+    try t.expectEqual(@as(?i32, null), sh.paste.pendingPid());
+    try t.expectEqual(Step.none, sh.paste.step(true));
+    try t.expectEqual(Step.none, sh.paste.step(true));
+
+    _ = sh.hotKey(.search, true);
+    try t.expect(sh.isHidden());
+    try t.expectEqual(Step.settle, sh.paste.begin(77, true));
+    _ = sh.hotKey(.clipboard, false);
+    try t.expect(!sh.isHidden());
+    try t.expectEqual(Step.none, sh.paste.step(true));
+}
+
+test "⌘V posts only when the target is still frontmost after settling" {
+    const Step = shell_mod.PasteDelivery.Step;
+    var paste: shell_mod.PasteDelivery = .{};
+
+    try t.expectEqual(Step.poll, paste.begin(77, false));
+    try t.expectEqual(Step.settle, paste.step(true));
+    try t.expectEqual(Step.fail, paste.step(false));
+    try t.expectEqual(@as(?i32, null), paste.pendingPid());
+
+    try t.expectEqual(Step.settle, paste.begin(77, true));
+    try t.expectEqual(Step.fail, paste.step(null));
+
+    try t.expectEqual(Step.settle, paste.begin(77, true));
+    try t.expectEqual(Step.post, paste.step(true));
+    try t.expectEqual(Step.none, paste.step(true));
+
+    try t.expectEqual(Step.poll, paste.begin(77, false));
+    for (1..shell_mod.PasteDelivery.max_tries) |_| try t.expectEqual(Step.poll, paste.step(false));
+    try t.expectEqual(Step.fail, paste.step(false));
+}
+
 test "layout never fetches icons on the main thread" {
     var ts = try h.TmpStore.init();
     defer ts.deinit();
