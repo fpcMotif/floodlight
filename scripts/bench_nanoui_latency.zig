@@ -166,7 +166,9 @@ fn runRetentionSession(gpa: std.mem.Allocator, cfg: *const SessionConfig) !bool 
     });
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(cfg.io, &out_buf);
+    // Streaming: each session opens its own writer, and a positional one
+    // starts at offset 0, so a redirected file kept only the last session.
+    var stdout_writer = std.Io.File.stdout().writerStreaming(cfg.io, &out_buf);
     const out = &stdout_writer.interface;
     try out.print("NANOSPOT_LATENCY retention_seconds={s}\n", .{cfg.retention});
     try out.flush();

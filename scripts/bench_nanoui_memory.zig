@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     );
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(init.io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
     const out = &stdout_writer.interface;
 
     var max_peak_mb: f64 = 0;
