@@ -49,7 +49,7 @@ fn zpath(path: []const u8, buf: *[posix.PATH_MAX:0]u8) Error![*:0]const u8 {
     return buf;
 }
 
-pub const OpenMode = enum { read, dir, create };
+pub const OpenMode = enum { read, dir, create, probe };
 
 pub fn openat(dir: fd_t, path: []const u8, mode: OpenMode) Error!fd_t {
     const flags: posix.O = switch (mode) {
@@ -58,8 +58,31 @@ pub fn openat(dir: fd_t, path: []const u8, mode: OpenMode) Error!fd_t {
         // a link loop would otherwise recurse until max_depth.
         .dir => .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
         .create => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        // NONBLOCK so a FIFO answers at once instead of waiting for a writer.
+        .probe => .{ .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
     };
     return posix.openat(dir, path, flags, 0o644) catch |e| mapOpenError(e);
+}
+
+pub const Kind = enum { missing, file, dir };
+
+/// What is at `path` now, judged the way the scan judges it: a symlink is a
+/// plain entry and an unreadable entry still exists.
+pub fn probe(path: []const u8) Kind {
+    assert(path.len > 0);
+    if (openat(cwd, path, .dir)) |fd| {
+        close(fd);
+        return .dir;
+    } else |e| if (e == error.FileNotFound) return .missing;
+
+    if (openat(cwd, path, .probe)) |fd| {
+        close(fd);
+        return .file;
+    } else |e| return switch (e) {
+        // NotDir here means a parent is not a folder, so the path is gone.
+        error.FileNotFound, error.NotDir => .missing,
+        else => .file,
+    };
 }
 
 /// Opens the root of a scan, which unlike its children may be a symlink
@@ -172,6 +195,30 @@ pub fn monotonicNs() u64 {
     const sec: u64 = @intCast(@max(0, ts.sec));
     const nsec: u64 = @intCast(@max(0, ts.nsec));
     return sec *| std.time.ns_per_s +| nsec;
+}
+
+test "probe tells folders, files, symlinks, and missing paths apart" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "d");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f", .data = "x" });
+    try tmp.dir.symLink(t.io, "d", "link", .{});
+    var root_buf: [posix.PATH_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(t.io, &root_buf)];
+    var buf: [posix.PATH_MAX]u8 = undefined;
+
+    const cases = [_]struct { name: []const u8, kind: Kind }{
+        .{ .name = "d", .kind = .dir },
+        .{ .name = "f", .kind = .file },
+        .{ .name = "link", .kind = .file },
+        .{ .name = "gone", .kind = .missing },
+        .{ .name = "f/under-a-file", .kind = .missing },
+    };
+    for (cases) |c| {
+        const p = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, c.name });
+        try t.expectEqual(c.kind, probe(p));
+    }
 }
 
 test "a mapping larger than the address space reports OutOfMemory" {

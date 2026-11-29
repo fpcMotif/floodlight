@@ -110,7 +110,8 @@ fn walk(
     assert(top == 0);
 }
 
-fn keep(name: []const u8, is_dir: bool, opts: Options) bool {
+/// Whether a scan with `opts` would index an entry with this name.
+pub fn keep(name: []const u8, is_dir: bool, opts: Options) bool {
     if (name.len == 0) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     if (opts.skip_hidden and name[0] == '.') return false;

@@ -53,8 +53,12 @@ The home folder tree that the File Index scans and maps for file search.
 _Avoid_: Search root, index path
 
 **File Index**:
-The memory-mapped record of file and folder names under the Search Scope. Each fresh scan atomically replaces the whole record.
+The memory-mapped record of file and folder names under the Search Scope, plus the Index Delta over it. A full scan or a compaction atomically replaces the mapped record.
 _Avoid_: Flix, names file, index file
+
+**Index Delta**:
+The heap changes FSEvents brings to the File Index between rewrites: an overlay of new entries and tombstones for deleted ones. Search merges it with the mapped record, and compaction folds it into the next one.
+_Avoid_: Journal, diff, live index
 
 ### Clipboard
 

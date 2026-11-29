@@ -133,6 +133,14 @@ pub const TopK = struct {
         return if (h.len == h.k and h.k > 0) h.items[0].score else null;
     }
 
+    /// True when `offer` would keep this candidate.
+    fn admits(h: *const TopK, score: i32, tie: u64) bool {
+        assert(h.len <= h.k);
+        if (h.k == 0) return false;
+        if (h.len < h.k) return true;
+        return score > h.items[0].score or (score == h.items[0].score and tie < h.tie[0]);
+    }
+
     pub fn offer(h: *TopK, hit: Hit, tie: u64) void {
         assert(h.k <= max_k);
         assert(h.len <= h.k);
@@ -238,17 +246,70 @@ const FloorState = struct {
     }
 };
 
+/// The entries a table leaves out of results, and the tag its hit ids carry.
+/// Each list is sorted ascending.
+pub const Scope = struct {
+    /// Hides each entry and everything under it.
+    dead: []const u32 = &.{},
+    /// Hides only the entry itself: a folder that exists to carry a path.
+    ghost: []const u32 = &.{},
+    /// OR-ed into every hit id, so a caller can tell tables apart.
+    tag: u32 = 0,
+
+    fn empty(s: *const Scope) bool {
+        return s.dead.len == 0 and s.ghost.len == 0;
+    }
+
+    pub fn hides(s: *const Scope, v: *const index.View, id: u32) bool {
+        assert(id < v.parent.len);
+        if (sortedContains(s.ghost, id)) return true;
+        if (s.dead.len == 0) return false;
+        var cur = id;
+        for (0..index.max_path_depth) |_| {
+            if (cur == index.no_parent) return false;
+            if (sortedContains(s.dead, cur)) return true;
+            const p = v.parent[cur];
+            if (p != index.no_parent and p >= cur) return true;
+            cur = p;
+        }
+        return true;
+    }
+};
+
+pub fn sortedContains(ids: []const u32, id: u32) bool {
+    var lo: usize = 0;
+    var hi: usize = ids.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (ids[mid] == id) return true;
+        if (ids[mid] < id) lo = mid + 1 else hi = mid;
+    }
+    assert(lo == hi);
+    return false;
+}
+
+/// One table of a search, with what to leave out of it.
+pub const Layer = struct {
+    view: *const index.View,
+    scope: Scope = .{},
+};
+
 /// Requires `lo <= hi <= v.count()`.
 pub fn searchRange(v: *const index.View, q: *const Query, lo: u32, hi: u32, heap: *TopK) void {
+    searchRangeScoped(v, &.{}, q, lo, hi, heap);
+}
+
+fn searchRangeScoped(v: *const index.View, scope: *const Scope, q: *const Query, lo: u32, hi: u32, heap: *TopK) void {
     assert(lo <= hi);
     assert(hi <= v.count());
     var paths: PathCache = .{};
     var floor_state: FloorState = .{ .local = heap.floor() };
-    searchRangeWithFloor(v, q, lo, hi, heap, &paths, &floor_state);
+    searchRangeWithFloor(v, scope, q, lo, hi, heap, &paths, &floor_state);
 }
 
 fn searchRangeWithFloor(
     v: *const index.View,
+    scope: *const Scope,
     q: *const Query,
     lo: u32,
     hi: u32,
@@ -280,7 +341,7 @@ fn searchRangeWithFloor(
         var m = bits;
         while (m != 0) : (m &= m - 1) {
             const lane: u32 = @ctz(m);
-            scoreOne(v, q, i + lane, heap, paths, floor_state);
+            scoreOne(v, scope, q, i + lane, heap, paths, floor_state);
         }
     }
     if (i < hi) {
@@ -291,7 +352,7 @@ fn searchRangeWithFloor(
             };
         }
         while (i < hi) : (i += 1) {
-            if (masks[i] & q.path_mask == q.path_mask) scoreOne(v, q, i, heap, paths, floor_state);
+            if (masks[i] & q.path_mask == q.path_mask) scoreOne(v, scope, q, i, heap, paths, floor_state);
         }
     }
 }
@@ -332,6 +393,7 @@ pub const path_only_penalty: i32 = 1000;
 
 fn scoreOne(
     v: *const index.View,
+    scope: *const Scope,
     q: *const Query,
     id: u32,
     heap: *TopK,
@@ -385,13 +447,18 @@ fn scoreOne(
     // Fewer path components and a shorter name break ties, so `Documents`
     // beats `Documents/old/Documents` for the query "documents". The id comes
     // last so equal hits order the same however the table was split.
-    const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(name.len, 0xffff)) << 32 | id;
-    heap.offer(.{ .id = id, .score = total }, tie);
+    const tagged = id | scope.tag;
+    const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(name.len, 0xffff)) << 32 | tagged;
+    // Checked only for a candidate that would place, so hidden entries cost
+    // nothing on the way in and an empty scope costs one branch.
+    if (!scope.empty() and heap.admits(total, tie) and scope.hides(v, id)) return;
+    heap.offer(.{ .id = tagged, .score = total }, tie);
     if (heap.floor()) |f| floor_state.raise(f);
 }
 
 const WorkerCtx = struct {
     v: *const index.View,
+    scope: *const Scope,
     q: *const Query,
     n: u32,
     next: *std.atomic.Value(u32),
@@ -410,17 +477,32 @@ fn searchWorker(ctx: WorkerCtx) void {
         const lo = ctx.next.fetchAdd(chunk_size, .monotonic);
         if (lo >= ctx.n) break;
         const hi = @min(ctx.n, lo + chunk_size);
-        searchRangeWithFloor(ctx.v, ctx.q, lo, hi, ctx.heap, &paths, &floor_state);
+        searchRangeWithFloor(ctx.v, ctx.scope, ctx.q, lo, hi, ctx.heap, &paths, &floor_state);
     }
 }
 
 /// Splits the table across threads when it is large enough to pay for them.
 pub fn search(v: *const index.View, text: []const u8, out: []Hit) usize {
+    return searchLayers(&.{.{ .view = v }}, text, out);
+}
+
+/// One top-k across several tables, each read through its own scope.
+pub fn searchLayers(layers: []const Layer, text: []const u8, out: []Hit) usize {
     const q = Query.parse(text);
     if (q.n == 0) return 0;
+    var merged: TopK = undefined;
+    merged.initInPlace(out.len);
+    for (layers) |*layer| searchInto(layer, &q, &merged);
+    const count = merged.sorted(out);
+    assert(count <= out.len);
+    return count;
+}
+
+fn searchInto(layer: *const Layer, q: *const Query, merged: *TopK) void {
+    const v = layer.view;
     const n = v.count();
     const threads = threadCount(n);
-    if (threads <= 1) return runSingleThread(v, &q, n, out);
+    if (threads <= 1) return searchRangeScoped(v, &layer.scope, q, 0, n, merged);
 
     var heaps: [max_threads]TopK = undefined;
     var handles: [max_threads]?std.Thread = @splat(null);
@@ -428,10 +510,11 @@ pub fn search(v: *const index.View, text: []const u8, out: []Hit) usize {
     var shared_floor: SharedFloor = .{};
     const qos = Qos.current();
     for (0..threads) |ti| {
-        heaps[ti].initInPlace(out.len);
+        heaps[ti].initInPlace(merged.k);
         const ctx: WorkerCtx = .{
             .v = v,
-            .q = &q,
+            .scope = &layer.scope,
+            .q = q,
             .n = n,
             .next = &next,
             .shared_floor = &shared_floor,
@@ -447,24 +530,21 @@ pub fn search(v: *const index.View, text: []const u8, out: []Hit) usize {
     }
     searchWorker(.{
         .v = v,
-        .q = &q,
+        .scope = &layer.scope,
+        .q = q,
         .n = n,
         .next = &next,
         .shared_floor = &shared_floor,
         .heap = &heaps[0],
     });
 
-    var merged: TopK = undefined;
-    merged.initInPlace(out.len);
     for (0..threads) |ti| {
         if (handles[ti]) |h| h.join();
         for (heaps[ti].items[0..heaps[ti].len], heaps[ti].tie[0..heaps[ti].len]) |hit, tie| {
             merged.offer(hit, tie);
         }
     }
-    const count = merged.sorted(out);
-    assert(count <= out.len);
-    return count;
+    assert(merged.len <= merged.k);
 }
 
 pub fn searchSingleThread(v: *const index.View, text: []const u8, out: []Hit) usize {
@@ -477,7 +557,7 @@ fn runSingleThread(v: *const index.View, q: *const Query, n: u32, out: []Hit) us
     assert(n <= v.count());
     var heap: TopK = undefined;
     heap.initInPlace(out.len);
-    searchRange(v, q, 0, n, &heap);
+    searchRangeScoped(v, &.{}, q, 0, n, &heap);
     const count = heap.sorted(out);
     assert(count <= out.len);
     return count;

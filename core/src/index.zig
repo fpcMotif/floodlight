@@ -200,6 +200,14 @@ pub const Builder = struct {
     /// Writes to `path` through a temporary sibling and a rename, so a reader
     /// mapping the old index never sees a half-written one.
     pub fn writeFile(b: *const Builder, dir: sys.fd_t, path: []const u8) !void {
+        const fd = try b.writeFileOpen(dir, path);
+        sys.close(fd);
+    }
+
+    /// `writeFile`, returning a read descriptor of the file this call wrote.
+    /// It is opened before the rename, so a later writer renaming over `path`
+    /// cannot hand the caller someone else's file. The caller closes it.
+    pub fn writeFileOpen(b: *const Builder, dir: sys.fd_t, path: []const u8) !sys.fd_t {
         var tmp_buf: [std.posix.PATH_MAX]u8 = undefined;
         const tmp = try tempPath(&tmp_buf, path);
 
@@ -210,7 +218,12 @@ pub const Builder = struct {
 
             try b.writeTo(fd);
         }
+        const read_fd = try sys.openat(dir, tmp, .read);
+        errdefer sys.close(read_fd);
+
         try sys.renameat(dir, tmp, path);
+        assert(read_fd != -1);
+        return read_fd;
     }
 
     /// Sizes the file first, then writes each section at its offset. The
@@ -275,6 +288,13 @@ pub const Mapped = struct {
         const fd = try sys.openat(dir, path, .read);
         defer sys.close(fd);
 
+        return openFd(fd);
+    }
+
+    /// Maps the file behind `fd`, which stays the caller's. Two mappings of
+    /// one descriptor share their clean pages.
+    pub fn openFd(fd: sys.fd_t) !Mapped {
+        assert(fd != -1);
         const raw_len = try sys.size(fd);
         if (raw_len < @sizeOf(Header)) return error.CorruptIndex;
         const len = std.math.cast(usize, raw_len) orelse return error.CorruptIndex;

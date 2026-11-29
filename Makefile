@@ -62,11 +62,11 @@ EVERYSTATE = bunx everystate@0.4.1
 
 spec:
 	@status=0; \
-	for model in CatalogRebuild FileIndexRebuild SearchAdopt; do \
+	for model in CatalogRebuild FileIndexRebuild FileIndexGenerations SearchAdopt; do \
 		$(EVERYSTATE) -workers auto specs/$$model.tla > /dev/null; code=$$?; \
 		if [ "$$code" -ne 0 ]; then echo "spec: $$model failed (exit $$code)"; status=1; fi; \
 	done; \
-	for mutant in CatalogRebuild:CatalogRebuildCapped FileIndexRebuild:FileIndexRebuildCapped SearchAdopt:SearchAdoptUnguarded; do \
+	for mutant in CatalogRebuild:CatalogRebuildCapped FileIndexRebuild:FileIndexRebuildCapped FileIndexGenerations:FileIndexGenerationsUnguarded SearchAdopt:SearchAdoptUnguarded; do \
 		model=$${mutant%%:*}; cfg=$${mutant#*:}; \
 		$(EVERYSTATE) -config specs/$$cfg.cfg specs/$$model.tla > /dev/null; code=$$?; \
 		if [ "$$code" -ne 12 ]; then echo "spec: mutant $$cfg not caught (exit $$code)"; status=1; fi; \

@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("nanospot_core");
 const clipboard = @import("clipboard.zig");
+const fsevents = @import("mac/fsevents.zig");
 const assert = std.debug.assert;
 
 pub const Kind = enum {
@@ -129,10 +130,19 @@ pub const Catalog = struct {
     next_seq: u64 = 0,
     pending_seq: u64 = 0,
     pending_query: std.ArrayList(u8) = .empty,
+    /// Runs `FileIndex.update` on its own serial queue.
+    watch: fsevents.Stream = .{},
+    rescan_wanted: std.atomic.Value(bool) = .init(false),
+
+    /// FSEvents coalesces a burst into one batch over this window. It stays
+    /// well inside the 2 s from create to search that #208 asks for.
+    const watch_latency_s: f64 = 0.2;
 
     pub fn deinit(cat: *Catalog) void {
         if (cat.worker_started) cat.searcher.stop();
         if (cat.rebuild_thread) |th| th.join();
+        // After the join, so no scan outcome queues a job behind the stop.
+        cat.watch.stop();
         if (cat.files) |*fi| fi.close();
         cat.pending_query.deinit(cat.gpa);
         for (cat.apps.items) |a| cat.gpa.free(a.path);
@@ -158,6 +168,7 @@ pub const Catalog = struct {
     }
 
     fn openIndexWithScanner(cat: *Catalog, path: []const u8, scope_root: []const u8, scanner: core.file_index.Scanner) !void {
+        assert(!cat.watch.active.load(.acquire));
         const next = try core.file_index.FileIndex.open(cat.gpa, path, scope_root, scanner);
         if (cat.files) |*fi| fi.close();
         cat.files = next;
@@ -210,6 +221,34 @@ pub const Catalog = struct {
         };
     }
 
+    /// Keeps the File Index current from FSEvents under its root. Call on
+    /// the main thread once the index is open; `deinit` stops it.
+    pub fn watchFiles(cat: *Catalog) void {
+        const fi = &(cat.files orelse return);
+        if (cat.watch.active.load(.acquire)) return;
+        cat.watch.start(cat.gpa, fi.root, watch_latency_s, .{ .ctx = cat, .changed = onFileEvents }) catch |err| {
+            std.log.err("file index: no FSEvents stream: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// On the watch queue.
+    fn onFileEvents(ctx: ?*anyopaque, paths: []const []const u8, rescan: bool) void {
+        const cat: *Catalog = @ptrCast(@alignCast(ctx));
+        const fi = &(cat.files orelse return);
+        if (rescan) cat.rescan_wanted.store(true, .release);
+        const updated = fi.update(paths) catch |err| failed: {
+            logIndexError(err);
+            cat.rescan_wanted.store(true, .release);
+            break :failed .unchanged;
+        };
+        if (updated == .published or cat.rescan_wanted.load(.acquire)) cat.wake.wake(cat.wake.ctx);
+    }
+
+    /// On the watch queue, after a full scan handed its base over.
+    fn refreshAfterScan(ctx: ?*anyopaque) callconv(.c) void {
+        onFileEvents(ctx, &.{}, false);
+    }
+
     pub fn indexing(cat: *const Catalog) bool {
         const fi = &(cat.files orelse return false);
         return cat.scan_pending.load(.seq_cst) or cat.scan_thread_alive.load(.seq_cst) or fi.busy();
@@ -221,8 +260,8 @@ pub const Catalog = struct {
 
     pub fn fileEntryCount(cat: *const Catalog) u32 {
         const fi = &(cat.files orelse return 0);
-        const v = fi.view() orelse return 0;
-        return v.count();
+        const l = fi.layers() orelse return 0;
+        return l.count();
     }
 
     pub fn prefetchIndex(cat: *Catalog) void {
@@ -250,7 +289,7 @@ pub const Catalog = struct {
             return &.{};
         }
         cat.inline_adopted = false;
-        const v = (if (cat.files) |*fi| fi.view() else null) orelse {
+        const v = (if (cat.files) |*fi| fi.layers() else null) orelse {
             cat.cancel();
             return cat.rank(arena, text, null, &.{});
         };
@@ -270,6 +309,7 @@ pub const Catalog = struct {
     }
 
     pub fn poll(cat: *Catalog, session: Session) Poll {
+        if (cat.rescan_wanted.swap(false, .acq_rel)) cat.rebuildIndex();
         var res: FileSearcher.Result = undefined;
         const taken: FileSearcher.Taken = if (cat.worker_started)
             cat.searcher.takeResult(&res)
@@ -331,6 +371,7 @@ pub const Catalog = struct {
     fn onScanOutcome(ctx: ?*anyopaque, outcome: core.file_index.Outcome) void {
         const cat: *Catalog = @ptrCast(@alignCast(ctx));
         if (outcome == .failed) logIndexError(outcome.failed);
+        if (outcome == .built) cat.watch.run(cat, refreshAfterScan);
         const fi = &(cat.files orelse return);
         if (fi.busy() or cat.scan_pending.load(.seq_cst)) {
             cat.wake.wake(cat.wake.ctx);
@@ -360,8 +401,8 @@ pub const Catalog = struct {
         }
     }
 
-    fn collectFileRows(arena: std.mem.Allocator, v: *const core.index.View, hits: []const core.search.Hit, rows: *std.ArrayList(Row)) !void {
-        const root = v.root;
+    fn collectFileRows(arena: std.mem.Allocator, v: *const core.live.Layers, hits: []const core.search.Hit, rows: *std.ArrayList(Row)) !void {
+        const root = v.root();
         var file_rows: usize = 0;
         for (hits) |h| {
             var buf: [4096]u8 = undefined;
@@ -374,7 +415,7 @@ pub const Catalog = struct {
             else
                 try arena.dupe(u8, rel);
             try rows.append(arena, .{
-                .kind = if (v.flags[h.id].dir) .folder else .file,
+                .kind = if (v.isDir(h.id)) .folder else .file,
                 .title = std.fs.path.basename(path),
                 .subtitle = subtitle,
                 .path = path,
@@ -385,7 +426,7 @@ pub const Catalog = struct {
         }
     }
 
-    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.index.View, hits: []const core.search.Hit) ![]Row {
+    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.live.Layers, hits: []const core.search.Hit) ![]Row {
         var rows: std.ArrayList(Row) = .empty;
         const trimmed = std.mem.trim(u8, text, " ");
         if (trimmed.len == 0) return rows.items;
@@ -651,10 +692,10 @@ pub fn scanApps(cat: *Catalog, io: std.Io, folder: []const u8) !void {
     }
 }
 
-fn searchFiles(view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
+fn searchFiles(view: *const core.live.Layers, text: []const u8, out: []core.search.Hit) usize {
     const trimmed = std.mem.trim(u8, text, " ");
     if (trimmed.len == 0) return 0;
-    return core.search.search(view, trimmed, out);
+    return view.search(trimmed, out);
 }
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
@@ -662,7 +703,7 @@ const qos_class_user_interactive: c_uint = 0x21;
 
 const FileSearcher = struct {
     const max_query_bytes = 256;
-    const SearchFn = *const fn (?*anyopaque, *const core.index.View, []const u8, []core.search.Hit) usize;
+    const SearchFn = *const fn (?*anyopaque, *const core.live.Layers, []const u8, []core.search.Hit) usize;
     const ReadyFn = *const fn (?*anyopaque) void;
     const AdviseFn = *const fn (?*anyopaque, core.index.Mapped, usize, usize) void;
     const hint_chunk_bytes: usize = 1 << 20;
@@ -675,7 +716,7 @@ const FileSearcher = struct {
 
     const Result = struct {
         seq: u64 = 0,
-        view: core.index.View = undefined,
+        view: core.live.Layers = undefined,
         hits: [max_file_hits]core.search.Hit = undefined,
         len: usize = 0,
 
@@ -697,7 +738,7 @@ const FileSearcher = struct {
     busy: bool = false,
     req_seq: u64 = 0,
     served_seq: u64 = 0,
-    req_view: core.index.View = undefined,
+    req_view: core.live.Layers = undefined,
     req_buf: [max_query_bytes]u8 = undefined,
     req_len: usize = 0,
     has_result: bool = false,
@@ -715,7 +756,7 @@ const FileSearcher = struct {
         mapped.adviseWillNeed(offset, len);
     }
 
-    fn defaultSearch(_: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
+    fn defaultSearch(_: ?*anyopaque, view: *const core.live.Layers, text: []const u8, out: []core.search.Hit) usize {
         return searchFiles(view, text, out);
     }
 
@@ -744,7 +785,7 @@ const FileSearcher = struct {
         fs.thread = null;
     }
 
-    fn submit(fs: *FileSearcher, seq: u64, view: *const core.index.View, text: []const u8) void {
+    fn submit(fs: *FileSearcher, seq: u64, view: *const core.live.Layers, text: []const u8) void {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
         fs.req_seq = seq;
@@ -813,7 +854,7 @@ const FileSearcher = struct {
         var hits_buf: [max_file_hits]core.search.Hit = undefined;
         while (!fs.stopped) {
             var seq: u64 = 0;
-            var view: core.index.View = undefined;
+            var view: core.live.Layers = undefined;
             var query_len: usize = 0;
             var hint_chunk: ?HintChunk = null;
             take: {
@@ -871,7 +912,7 @@ test "the worker searches only the newest waiting query" {
         seen_lens: [8]usize = @splat(0),
         seen_count: usize = 0,
 
-        fn searchFn(raw: ?*anyopaque, _: *const core.index.View, text: []const u8, _: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, _: *const core.live.Layers, text: []const u8, _: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             c.mutex.lockUncancelable(c.io);
             const idx = c.seen_count;
@@ -940,7 +981,7 @@ test "index adoption waits while the worker searches and supersedes unpolled hit
         abort: std.atomic.Value(bool) = .init(false),
         block_first: bool = true,
 
-        fn searchFn(raw: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
+        fn searchFn(raw: ?*anyopaque, view: *const core.live.Layers, text: []const u8, out: []core.search.Hit) usize {
             const c: *@This() = @ptrCast(@alignCast(raw));
             if (c.block_first) {
                 c.block_first = false;
@@ -1052,4 +1093,49 @@ test "a failed background scan settles indexing and asks for a redraw while keep
     try t.expect(!cat.indexing());
     try t.expectEqual(Poll.redraw, cat.poll(.idle));
     try t.expectEqual(@as(u32, 1), cat.files.?.view().?.count());
+}
+
+/// Polls and queries until a row's path ends in `suffix` shows (or, with
+/// `present` false, until none does), for at most `budget_ms`. Returns the
+/// milliseconds it took, or null past the budget.
+fn waitForRow(cat: *Catalog, text: []const u8, suffix: []const u8, present: bool, budget_ms: u64) !?u64 {
+    const start = core.sys.monotonicNs();
+    while (true) {
+        const elapsed_ms = (core.sys.monotonicNs() - start) / std.time.ns_per_ms;
+        _ = cat.poll(.idle);
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const rows = try cat.query(arena.allocator(), text);
+        var shown = false;
+        for (rows) |r| shown = shown or std.mem.endsWith(u8, r.path, suffix);
+        if (shown == present) return elapsed_ms;
+        if (elapsed_ms > budget_ms) return null;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "a file created under the root after launch is found within 2 s, and gone within 2 s of deletion" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "Documents");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/seed.txt", .data = "" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const idx_path = try std.fs.path.join(t.allocator, &.{ root, ".names.flix" });
+    defer t.allocator.free(idx_path);
+
+    var cat: Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.buildIndex(idx_path, root);
+    cat.watchFiles();
+    try t.expect(cat.watch.active.load(.acquire));
+    try t.expect((try waitForRow(&cat, "quarterly", "quarterly-report.pdf", false, 0)) != null);
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/quarterly-report.pdf", .data = "" });
+    const shown_ms = try waitForRow(&cat, "quarterly", "Documents/quarterly-report.pdf", true, 2000);
+    try t.expect(shown_ms != null);
+
+    try tmp.dir.deleteFile(t.io, "Documents/quarterly-report.pdf");
+    const gone_ms = try waitForRow(&cat, "quarterly", "Documents/quarterly-report.pdf", false, 2000);
+    try t.expect(gone_ms != null);
 }
