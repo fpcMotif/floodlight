@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Check out Nanospot
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
 
       - name: Restore pinned Zig
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -37,3 +39,20 @@ jobs:
 
       - name: Test, bundle, and snapshot the nanoui panel
         run: make test-nanoui
+
+      - name: Pick the base commit
+        id: base
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base="$(git rev-parse HEAD^)"
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Compare benches against the base commit
+        env:
+          BENCH_BASE: ${{ steps.base.outputs.sha }}
+        run: make bench-regression BENCH_BASE="$BENCH_BASE" | tee -a "$GITHUB_STEP_SUMMARY"

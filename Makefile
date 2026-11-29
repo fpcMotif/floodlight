@@ -1,4 +1,4 @@
-.PHONY: bench-nanoui-latency bench-nanoui-memory build bundle check clean docs format install install-zig run spec test test-core test-nanoui
+.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig run spec test test-core test-nanoui
 
 ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zig "$$NANOSPOT_ZIG_VERSION" version)
 
@@ -43,6 +43,17 @@ bench-nanoui-latency:
 
 bench-nanoui-memory:
 	"$(ZIG)" run -lc scripts/bench_nanoui_memory.zig -- "$(ZIG)"
+
+BENCH_BASE ?= origin/main
+BENCH_BASE_DIR = .build/bench-base
+
+bench-regression:
+	@rm -rf "$(BENCH_BASE_DIR)"; git worktree prune
+	git worktree add --detach "$(BENCH_BASE_DIR)" "$(BENCH_BASE)"
+	@status=0; \
+	"$(ZIG)" run scripts/bench_regression.zig -- "$(ZIG)" "$(BENCH_BASE_DIR)" || status=$$?; \
+	git worktree remove --force "$(BENCH_BASE_DIR)"; \
+	exit "$$status"
 
 docs:
 	bun --cwd=docs run build
