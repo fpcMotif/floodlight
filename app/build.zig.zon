@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .nanoui = .{
-            .url = "https://github.com/fpcMotif/nanoui/archive/f12290cf4a1f71d08bcb08c4c34e931c4615bc6c.tar.gz",
-            .hash = "nanoui-0.9.2-we0KMd2CIQBL6fXovJJXJzDhS99bME9LiMVCuJbw6s3-",
+            .url = "https://github.com/fpcMotif/nanoui/archive/c0920f56db79fdfc4289d359fe4499515591508e.tar.gz",
+            .hash = "nanoui-0.9.2-we0KMZSYIQCvaA5o70XBXV1DfQRsB2E9bFKNG4JDvhEa",
         },
     },
     .paths = .{
