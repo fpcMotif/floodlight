@@ -645,6 +645,7 @@ pub const Shell = struct {
                 const was_board = s.panel.mode == .clipboard;
                 s.syncRetention();
                 s.panel.showSearch();
+                s.panel.catalog.prefetchIndex();
                 if (was_board) s.warmBoard();
             },
             .open_board => {

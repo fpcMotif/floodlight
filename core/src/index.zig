@@ -288,6 +288,15 @@ pub const Mapped = struct {
         return .{ .bytes = bytes, .view = parsed };
     }
 
+    pub fn adviseWillNeed(m: Mapped, page_aligned_start: usize, len: usize) void {
+        assert(std.mem.isAligned(page_aligned_start, std.heap.pageSize()));
+        assert(page_aligned_start < m.bytes.len);
+        const end = @min(m.bytes.len, page_aligned_start + len);
+        assert(end > page_aligned_start);
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(@constCast(m.bytes.ptr + page_aligned_start)));
+        std.posix.madvise(ptr, end - page_aligned_start, std.posix.MADV.WILLNEED) catch {};
+    }
+
     pub fn close(m: *Mapped) void {
         sys.munmap(m.bytes);
         m.* = undefined;

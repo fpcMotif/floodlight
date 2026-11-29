@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("nanospot_core");
 const clipboard = @import("clipboard.zig");
+const assert = std.debug.assert;
 
 pub const Kind = enum {
     app,
@@ -222,6 +223,13 @@ pub const Catalog = struct {
         const fi = &(cat.files orelse return 0);
         const v = fi.view() orelse return 0;
         return v.count();
+    }
+
+    pub fn prefetchIndex(cat: *Catalog) void {
+        if (!cat.worker_started) return;
+        const fi = &(cat.files orelse return);
+        const mapped = fi.current orelse return;
+        cat.searcher.requestHint(mapped);
     }
 
     pub fn hasPending(cat: *const Catalog) bool {
@@ -659,6 +667,14 @@ const FileSearcher = struct {
     const max_query_bytes = 256;
     const SearchFn = *const fn (?*anyopaque, *const core.index.View, []const u8, []core.search.Hit) usize;
     const ReadyFn = *const fn (?*anyopaque) void;
+    const AdviseFn = *const fn (?*anyopaque, core.index.Mapped, usize, usize) void;
+    const hint_chunk_bytes: usize = 1 << 20;
+
+    const HintChunk = struct {
+        mapped: core.index.Mapped,
+        offset: usize,
+        len: usize,
+    };
 
     const Result = struct {
         seq: u64 = 0,
@@ -693,6 +709,14 @@ const FileSearcher = struct {
     search_fn: SearchFn = defaultSearch,
     ready_ctx: ?*anyopaque = null,
     ready_fn: ReadyFn = noReady,
+    hint: ?core.index.Mapped = null,
+    hint_offset: usize = 0,
+    advise_ctx: ?*anyopaque = null,
+    advise_fn: AdviseFn = defaultAdvise,
+
+    fn defaultAdvise(_: ?*anyopaque, mapped: core.index.Mapped, offset: usize, len: usize) void {
+        mapped.adviseWillNeed(offset, len);
+    }
 
     fn defaultSearch(_: ?*anyopaque, view: *const core.index.View, text: []const u8, out: []core.search.Hit) usize {
         return searchFiles(view, text, out);
@@ -745,7 +769,45 @@ const FileSearcher = struct {
             @memcpy(out.hits[0..out.len], fs.result.hits[0..out.len]);
             fs.has_result = false;
         }
-        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq };
+        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq or fs.hint != null };
+    }
+
+    fn requestHint(fs: *FileSearcher, mapped: core.index.Mapped) void {
+        assert(mapped.bytes.len > 0);
+        fs.mutex.lockUncancelable(fs.io);
+        defer fs.mutex.unlock(fs.io);
+        fs.hint = mapped;
+        fs.hint_offset = 0;
+        assert(fs.hint != null);
+        fs.cond.signal(fs.io);
+    }
+
+    fn nextHintChunk(fs: *FileSearcher) HintChunk {
+        const mapped = fs.hint.?;
+        assert(fs.hint_offset < mapped.bytes.len);
+        const offset = fs.hint_offset;
+        const len = @min(hint_chunk_bytes, mapped.bytes.len - offset);
+        fs.hint_offset = offset + len;
+        assert(fs.hint_offset <= mapped.bytes.len);
+        return .{ .mapped = mapped, .offset = offset, .len = len };
+    }
+
+    fn adviseChunk(fs: *FileSearcher, chunk: HintChunk) void {
+        fs.advise_fn(fs.advise_ctx, chunk.mapped, chunk.offset, chunk.len);
+        var ready_fn: ?ReadyFn = null;
+        var ready_ctx: ?*anyopaque = undefined;
+        {
+            fs.mutex.lockUncancelable(fs.io);
+            defer fs.mutex.unlock(fs.io);
+            fs.busy = false;
+            const hint_done = if (fs.hint) |m| fs.hint_offset >= m.bytes.len else false;
+            if (hint_done) {
+                fs.hint = null;
+                ready_fn = fs.ready_fn;
+                ready_ctx = fs.ready_ctx;
+            }
+        }
+        if (ready_fn) |f| f(ready_ctx);
     }
 
     fn run(fs: *FileSearcher) void {
@@ -756,19 +818,28 @@ const FileSearcher = struct {
             var seq: u64 = 0;
             var view: core.index.View = undefined;
             var query_len: usize = 0;
-            {
+            var hint_chunk: ?HintChunk = null;
+            take: {
                 fs.mutex.lockUncancelable(fs.io);
                 defer fs.mutex.unlock(fs.io);
-                while (!fs.stopped and fs.req_seq <= fs.served_seq) {
+                while (!fs.stopped and fs.req_seq <= fs.served_seq and fs.hint == null) {
                     fs.cond.waitUncancelable(fs.io, &fs.mutex);
                 }
                 if (fs.stopped) return;
+                fs.busy = true;
+                if (fs.req_seq <= fs.served_seq) {
+                    hint_chunk = fs.nextHintChunk();
+                    break :take;
+                }
                 seq = fs.req_seq;
                 fs.served_seq = seq;
                 view = fs.req_view;
                 query_len = fs.req_len;
                 @memcpy(query_buf[0..query_len], fs.req_buf[0..query_len]);
-                fs.busy = true;
+            }
+            if (hint_chunk) |chunk| {
+                fs.adviseChunk(chunk);
+                continue;
             }
             const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, &view, query_buf[0..query_len], &hits_buf));
             var ready_fn: ReadyFn = undefined;

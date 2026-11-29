@@ -1110,3 +1110,61 @@ test "decodeOrEnqueue skips a key already queued in the other bucket and retainF
     try t.expectEqual(@as(usize, 1), cache.keptCount());
     try t.expectEqual(cache.lookupImage("entry.1").?.pixels.bgra.len, cache.keptBytes());
 }
+
+test "summoning search pages the File Index in on the search worker and a query sends no hint" {
+    const core = @import("nanospot_core");
+    const AdviseSpy = struct {
+        main_thread: std.Thread.Id,
+        calls: std.atomic.Value(usize) = .init(0),
+        bytes: std.atomic.Value(usize) = .init(0),
+        main_thread_calls: std.atomic.Value(usize) = .init(0),
+
+        fn advise(ctx: ?*anyopaque, _: core.index.Mapped, _: usize, len: usize) void {
+            const spy: *@This() = @ptrCast(@alignCast(ctx));
+            _ = spy.calls.fetchAdd(1, .seq_cst);
+            _ = spy.bytes.fetchAdd(len, .seq_cst);
+            if (std.Thread.getCurrentId() == spy.main_thread) _ = spy.main_thread_calls.fetchAdd(1, .seq_cst);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "alpha.txt", .data = "" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+    defer t.allocator.free(idx);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.buildIndex(idx, root);
+    var advise_spy: AdviseSpy = .{ .main_thread = std.Thread.getCurrentId() };
+    cat.searcher.advise_ctx = &advise_spy;
+    cat.searcher.advise_fn = AdviseSpy.advise;
+    var wake: h.WakeSignal = .{};
+    cat.startWorker(t.io, wake.binding());
+
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.search, false);
+    try t.expect(cat.searcher.hint != null or advise_spy.calls.load(.seq_cst) > 0);
+    wake.wait();
+    try t.expectEqual(cat.files.?.current.?.bytes.len, advise_spy.bytes.load(.seq_cst));
+    try t.expectEqual(@as(usize, 0), advise_spy.main_thread_calls.load(.seq_cst));
+    const calls_after_summon = advise_spy.calls.load(.seq_cst);
+    try t.expect(calls_after_summon > 0);
+
+    sh.panel.field.set("alpha");
+    sh.panel.refresh();
+    wake.wait();
+    _ = sh.pollSearch();
+    try t.expectEqual(calls_after_summon, advise_spy.calls.load(.seq_cst));
+}
