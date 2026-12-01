@@ -3,6 +3,7 @@ const std = @import("std");
 const nanoui = @import("nanoui");
 const objc = nanoui.objc;
 const pasteboard = @import("pasteboard.zig");
+const settings = @import("../settings.zig");
 
 // Carbon is the only public API that registers a system-wide hotkey without
 // the accessibility permission a CGEventTap needs. Deprecated, still what
@@ -107,6 +108,10 @@ pub fn handleReopen(ctx: ?*anyopaque, f: *const fn (?*anyopaque) void) void {
 /// A menu-bar agent: no Dock icon, and the panel never steals the menu bar.
 pub fn becomeAccessory(nsapp: objc.Object) void {
     _ = objc.msg(objc.BOOL, nsapp, "setActivationPolicy:", .{@as(objc.NSInteger, 1)});
+}
+
+pub fn yieldFocus(nsapp: objc.Object) void {
+    objc.msg(void, nsapp, "deactivate", .{});
 }
 
 fn workspace() objc.Object {
@@ -365,6 +370,41 @@ pub fn openFullDiskAccessSettings() void {
         const url = objc.msg(?objc.Object, objc.class("NSURL"), "URLWithString:", .{objc.nsString(u)}) orelse continue;
         if (objc.msg(objc.BOOL, workspace(), "openURL:", .{url})) return;
     }
+}
+
+fn mainAppService() ?objc.Object {
+    if (!std.mem.endsWith(u8, bundlePath(), ".app")) return null;
+    const cls = pasteboard.objc_getClass("SMAppService") orelse return null;
+    return objc.msg(?objc.Object, cls, "mainAppService", .{});
+}
+
+pub fn loginItem() settings.LoginItem {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const service = mainAppService() orelse return .unavailable;
+    return settings.LoginItem.fromServiceStatus(objc.msg(objc.NSInteger, service, "status", .{}));
+}
+
+pub fn setOpenAtLogin(on: bool) settings.LoginItem {
+    {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const service = mainAppService() orelse return .unavailable;
+        var err: ?objc.Object = null;
+        const sel = if (on) "registerAndReturnError:" else "unregisterAndReturnError:";
+        if (!objc.msg(objc.BOOL, service, sel, .{&err})) {
+            const reason = if (err) |e| objc.fromNSString(objc.msg(?objc.Object, e, "localizedDescription", .{})) else "";
+            std.log.err("open at login: {s} failed: {s}", .{ sel, reason });
+        }
+    }
+    return loginItem();
+}
+
+pub fn openLoginItemsSettings() void {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const cls = pasteboard.objc_getClass("SMAppService") orelse return;
+    objc.msg(void, cls, "openSystemSettingsLoginItems", .{});
 }
 
 /// The bundle this binary runs from, or the binary itself outside one.

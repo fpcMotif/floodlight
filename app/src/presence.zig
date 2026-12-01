@@ -102,7 +102,7 @@ pub const Presence = struct {
     pub fn settle(p: *Presence, a: panel.Action) void {
         if (p.phase == .hidden) return;
         switch (a) {
-            .open, .reveal, .copy, .hide => p.hide(),
+            .open, .reveal, .copy, .hide, .settings => p.hide(),
             .show_search => p.search(true, true),
             .clipboard => |b| switch (b) {
                 .paste => {
