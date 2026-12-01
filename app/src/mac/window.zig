@@ -407,11 +407,8 @@ fn forgetFrameStorage(s: *nanoui.Surface) void {
 }
 
 fn forgetImageAtlas(s: *nanoui.Surface) void {
-    if (s.renderer.images_texture) |texture| {
-        objc.release(texture);
-        s.renderer.images_texture = null;
-        s.renderer.images_generation = std.math.maxInt(u64);
-    }
+    s.renderer.releaseImages();
+    std.debug.assert(s.renderer.images_texture == null and s.renderer.images_side == 0);
     const im = &s.text.images;
     if (im.pixels.len > 0) {
         im.gpa.free(im.pixels);

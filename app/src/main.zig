@@ -10,6 +10,7 @@ const mac = @import("mac.zig");
 const clipboard = @import("clipboard.zig");
 const chrome = @import("chrome.zig");
 const presence = @import("presence.zig");
+const settings_mod = @import("settings.zig");
 const memory_probe = @import("memory_probe.zig");
 const latency_probe = @import("latency_probe.zig");
 
@@ -58,6 +59,9 @@ const AppShell = struct {
     guide_window: ?*nanoui.Window = null,
     guide_icon: ?[]u8 = null,
     drag: ?*mac.FileDragSource = null,
+    settings: settings_mod.Settings = .{},
+    settings_window: ?*nanoui.Window = null,
+    settings_flush_pending: std.atomic.Value(bool) = .init(false),
     compacting: bool = false,
     compact_job: CompactJob = .{},
     suggest_slots: [max_suggest_slots]SuggestSlot = @splat(.{}),
@@ -152,6 +156,105 @@ const AppShell = struct {
             nanoui.App.after(0, s, openActionsMenu);
         }
         if (out.redraw) s.panel_window.redraw();
+        if (out.open_settings) s.showSettings();
+    }
+
+    fn showSettings(s: *AppShell) void {
+        s.settings.login = mac.loginItem();
+        const w = s.ensureSettingsWindow() orelse return;
+        if (!w.isVisible()) {
+            const f = mac.frameOf(w);
+            mac.setFrameOrigin(w, settings_mod.centredFrame(mac.pointerScreenVisibleFrame(), f.w, f.h));
+        }
+        w.focus();
+        w.redraw();
+    }
+
+    fn ensureSettingsWindow(s: *AppShell) ?*nanoui.Window {
+        if (s.settings_window) |w| return w;
+        s.settings.ctx = s;
+        s.settings.on_request = onSettingsRequest;
+        const w = s.app.newWindow(.{
+            .title = "Nanospot Settings",
+            .width = settings_mod.metrics.window_w,
+            .height = settings_mod.metrics.window_h,
+            .min_width = settings_mod.metrics.window_w,
+            .min_height = settings_mod.metrics.window_h,
+            .resizable = false,
+            .visible = false,
+            .should_close = .{ .ctx = s, .func = settingsShouldClose },
+            .on_key = .{ .ctx = s, .func = settingsKeyChanged },
+            .content = .{ .view = s.settings.view() },
+        }) catch |err| {
+            std.log.err("settings window: {s}", .{@errorName(err)});
+            return null;
+        };
+        s.settings_window = w;
+        return w;
+    }
+
+    fn settingsShouldClose(ctx: *anyopaque, _: *nanoui.Window) bool {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.hideSettings();
+        return false;
+    }
+
+    fn settingsKeyChanged(ctx: *anyopaque, w: *nanoui.Window) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!w.isFocused()) return;
+        const login = mac.loginItem();
+        if (login == s.settings.login) return;
+        s.settings.login = login;
+        w.redraw();
+    }
+
+    fn hideSettings(s: *AppShell) void {
+        const w = s.settings_window orelse return;
+        w.hide();
+        const guiding = if (s.guide_window) |gw| gw.isVisible() else false;
+        if (!guiding and s.shell.isHidden()) mac.yieldFocus(s.app.nsapp);
+    }
+
+    fn onSettingsRequest(ctx: ?*anyopaque) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.settings_flush_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, flushSettings);
+    }
+
+    fn flushSettings(ctx: ?*anyopaque) callconv(.c) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.settings_flush_pending.store(false, .release);
+        const request = s.settings.takePending() orelse return;
+        std.debug.assert(s.settings_window != null);
+        std.debug.assert(s.settings.pending == null);
+        switch (request) {
+            .toggle_open_at_login => {
+                const was = s.settings.login;
+                s.settings.login = mac.setOpenAtLogin(!was.isWanted());
+                if (s.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, s.settings.login.isWanted());
+            },
+            .toggle_web_suggestions => {
+                const was = s.settings.web_suggestions;
+                s.settings.web_suggestions = !was;
+                s.shell.panel.setWebSuggestionsEnabled(s.settings.web_suggestions);
+                std.debug.assert(s.settings.web_suggestions != was);
+                storeFlag(settings_mod.web_suggestions_key, s.settings.web_suggestions);
+            },
+            .open_login_items => mac.openLoginItemsSettings(),
+            .close => s.hideSettings(),
+        }
+        if (s.settings_window) |w| w.redraw();
+    }
+
+    fn traySearch(s: *AppShell, _: *nanoui.menu.Item) void {
+        s.apply(s.shell.hotKey(.search, false));
+    }
+
+    fn trayClipboard(s: *AppShell, _: *nanoui.menu.Item) void {
+        s.apply(s.shell.hotKey(.clipboard, false));
+    }
+
+    fn traySettings(s: *AppShell, _: *nanoui.menu.Item) void {
+        s.showSettings();
     }
 
     fn orderOutFaded(ctx: ?*anyopaque) callconv(.c) void {
@@ -680,12 +783,43 @@ fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
         // of the latency session, 11 us after (#173). warmBoard also warms the host.
         shell.shell.warmBoard();
     }
-    if (nanoui.kv.standard().get(gpa, "web_suggestions") catch null) |v| {
-        defer gpa.free(v);
-        if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")) {
-            shell.shell.panel.setWebSuggestionsEnabled(false);
-        }
+    if (readFlag(settings_mod.web_suggestions_key) == false) {
+        shell.settings.web_suggestions = false;
+        shell.shell.panel.setWebSuggestionsEnabled(false);
     }
+}
+
+fn readFlag(key: []const u8) ?bool {
+    const v = nanoui.kv.standard().get(gpa, key) catch return null;
+    defer if (v) |b| gpa.free(b);
+    return settings_mod.storedFlag(v);
+}
+
+fn storeFlag(key: []const u8, on: bool) void {
+    nanoui.kv.standard().set(key, settings_mod.flagValue(on)) catch |err| std.log.err("settings: {s} not saved: {s}", .{ key, @errorName(err) });
+}
+
+fn applyOpenAtLoginDefault(shell: *AppShell) void {
+    const stored = readFlag(settings_mod.open_at_login_key);
+    shell.settings.login = mac.loginItem();
+    const installed = settings_mod.isInstalledBundle(mac.bundlePath());
+    if (!installed) return;
+    if (settings_mod.registersAtLaunch(stored, shell.settings.login, installed)) shell.settings.login = mac.setOpenAtLogin(true);
+    if (stored == null and shell.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, shell.settings.login.isWanted());
+}
+
+fn addTray(shell: *AppShell) void {
+    const Click = nanoui.menu.Click;
+    _ = shell.app.newTray(.{
+        .symbol = "magnifyingglass",
+        .tooltip = "Nanospot",
+        .menu = &.{
+            .{ .label = "Search Files and Apps", .click = Click.of(shell, AppShell.traySearch) },
+            .{ .label = "Clipboard History", .click = Click.of(shell, AppShell.trayClipboard) },
+            nanoui.MenuItem.separator,
+            .{ .label = "Settings\u{2026}", .click = Click.of(shell, AppShell.traySettings) },
+        },
+    }) catch |err| std.log.err("menu bar item: {s}", .{@errorName(err)});
 }
 
 fn recordLaunchTimings(
@@ -723,6 +857,8 @@ fn startInteractiveSession(shell: *AppShell, headless: bool, memory_session: boo
     } else if (latency_session) {
         nanoui.App.after(0, shell, latency_probe.Runner(AppShell).launched);
     } else {
+        applyOpenAtLoginDefault(shell);
+        addTray(shell);
         shell.applyGrant(shell.grant.begin(mac.fullDiskAccessGranted()));
         nanoui.App.after(0, shell, AppShell.launched);
     }

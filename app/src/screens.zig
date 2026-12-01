@@ -9,6 +9,7 @@ const search = @import("search.zig");
 const clipboard = @import("clipboard.zig");
 const panel_mod = @import("panel.zig");
 const permission = @import("permission.zig");
+const settings = @import("settings.zig");
 const mac = @import("mac.zig");
 const chrome = @import("chrome.zig");
 const icons_mod = @import("icons.zig");
@@ -131,6 +132,14 @@ const Stage = struct {
         defer t.deinit();
         try s.write(&t, name, dark);
     }
+
+    fn settingsWindow(s: *Stage, dark: bool, login: settings.LoginItem, name: []const u8) !void {
+        var st: settings.Settings = .{ .login = login };
+        var t: ui.Tester = undefined;
+        try t.init(gpa, st.view(), .{ .width = settings.metrics.window_w, .height = settings.metrics.window_h, .dark = dark });
+        defer t.deinit();
+        try s.write(&t, name, dark);
+    }
 };
 
 fn seedClipboard(store: *clipboard.Store) !void {
@@ -196,5 +205,7 @@ pub fn main(init: std.process.Init) !void {
         try stage.panel(dark, true, "board", "");
         try stage.grant(dark, .guiding, "permission");
         try stage.grant(dark, .granted, "permission-granted");
+        try stage.settingsWindow(dark, .on, "settings");
+        try stage.settingsWindow(dark, .needs_approval, "settings-approval");
     }
 }
