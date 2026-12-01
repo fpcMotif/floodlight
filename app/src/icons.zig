@@ -91,9 +91,15 @@ pub const Cache = struct {
         icon: ?mac.Icon,
     };
 
+    const Slot = struct {
+        icon: mac.Icon,
+        drawn: u64,
+    };
+
     gpa: std.mem.Allocator,
     icon_px: f64,
-    entries: std.StringHashMapUnmanaged(mac.Icon) = .empty,
+    entries: std.StringHashMapUnmanaged(Slot) = .empty,
+    draw_tick: u64 = 0,
     seen: std.StringHashMapUnmanaged(SeenState) = .empty,
     kept_images: std.StringHashMapUnmanaged(mac.Icon) = .empty,
     kept_seen: std.StringHashMapUnmanaged(SeenState) = .empty,
@@ -137,7 +143,7 @@ pub const Cache = struct {
         c.freeAllQueued();
         c.pending_jobs.deinit(c.gpa);
         c.ready.deinit(c.gpa);
-        c.freeMap(&c.entries);
+        c.freeSlots();
         c.entries.deinit(c.gpa);
         c.freeSeenMap(&c.seen);
         c.seen.deinit(c.gpa);
@@ -205,7 +211,11 @@ pub const Cache = struct {
     pub fn lookupOrEnqueue(c: *Cache, path: []const u8, kind: Kind) ?Image {
         var key_buf: [4096]u8 = undefined;
         const key = keyFor(&key_buf, path, kind) orelse return null;
-        if (c.entries.getEntry(key)) |e| return .{ .key = e.key_ptr.*, .pixels = e.value_ptr.pixels() };
+        if (c.entries.getEntry(key)) |e| {
+            e.value_ptr.drawn = c.draw_tick;
+            c.draw_tick += 1;
+            return .{ .key = e.key_ptr.*, .pixels = e.value_ptr.icon.pixels() };
+        }
         c.enqueueKey(key, path);
         return null;
     }
@@ -292,7 +302,7 @@ pub const Cache = struct {
 
     fn enqueueKey(c: *Cache, key: []const u8, path: []const u8) void {
         if (!c.worker_started) return;
-        if (c.entries.count() + c.in_flight >= max_icons) return;
+        if (c.in_flight >= max_icons) return;
         const job_path = c.gpa.dupe(u8, path) catch return;
         if (!c.enqueuePayload(.icon, &c.seen, &c.in_flight, c.session_seq, key, .{ .path = job_path })) {
             c.gpa.free(job_path);
@@ -372,8 +382,10 @@ pub const Cache = struct {
         std.debug.assert(c.in_flight > 0);
         c.in_flight -= 1;
         if (res.icon) |ic| {
-            if (c.entries.count() < max_icons and !c.entries.contains(res.key)) {
-                if (c.entries.put(c.gpa, res.key, ic)) |_| {
+            if (!c.entries.contains(res.key)) {
+                if (c.entries.count() >= max_icons) c.evictLeastDrawn();
+                std.debug.assert(c.entries.count() < max_icons);
+                if (c.entries.put(c.gpa, res.key, .{ .icon = ic, .drawn = c.draw_tick })) |_| {
                     if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
                     return true;
                 } else |_| {}
@@ -467,7 +479,7 @@ pub const Cache = struct {
             }
             c.mutex.unlock(c.io);
         }
-        c.freeMap(&c.entries);
+        c.freeSlots();
         c.entries.clearRetainingCapacity();
         c.freeSeenMap(&c.seen);
         c.seen.clearRetainingCapacity();
@@ -518,6 +530,29 @@ pub const Cache = struct {
         }
         c.ready.items.len = write_res;
         if (write_res == 0) c.wake_scheduled = false;
+    }
+
+    fn evictLeastDrawn(c: *Cache) void {
+        std.debug.assert(c.entries.count() > 0);
+        var oldest: ?[]const u8 = null;
+        var oldest_drawn: u64 = std.math.maxInt(u64);
+        var it = c.entries.iterator();
+        while (it.next()) |e| if (e.value_ptr.drawn < oldest_drawn) {
+            oldest = e.key_ptr.*;
+            oldest_drawn = e.value_ptr.drawn;
+        };
+        const kv = c.entries.fetchRemove(oldest.?).?;
+        c.gpa.free(kv.key);
+        kv.value.icon.deinit(c.gpa);
+        std.debug.assert(c.entries.count() < max_icons);
+    }
+
+    fn freeSlots(c: *Cache) void {
+        var it = c.entries.iterator();
+        while (it.next()) |e| {
+            c.gpa.free(e.key_ptr.*);
+            e.value_ptr.icon.deinit(c.gpa);
+        }
     }
 
     fn freeMap(c: *Cache, map: *std.StringHashMapUnmanaged(mac.Icon)) void {

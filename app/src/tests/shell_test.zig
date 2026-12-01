@@ -693,7 +693,7 @@ test "two files with one extension cause one fetch, folders share one key, and a
     try t.expectEqual(@as(usize, 4), spy.icon_calls.load(.seq_cst));
 }
 
-test "many icons arriving together cause one redraw and cache caps at max_icons" {
+test "many icons arriving together cause one redraw and a full cache evicts to show new rows" {
     var ts = try h.TmpStore.init();
     defer ts.deinit();
     var store = try h.openMemory(&ts);
@@ -740,8 +740,14 @@ test "many icons arriving together cause one redraw and cache caps at max_icons"
         wake.sem.waitUncancelable(t.io);
         _ = sh.pollIcons();
     }
+    tester.frame();
+    while (sh.icons.hasPending()) {
+        wake.sem.waitUncancelable(t.io);
+        _ = sh.pollIcons();
+    }
     try t.expectEqual(shell_mod.max_icons, sh.icons.count());
-    try t.expectEqual(shell_mod.max_icons, spy.icon_calls.load(.seq_cst));
+    try t.expect(spy.icon_calls.load(.seq_cst) > shell_mod.max_icons);
+    try t.expect(sh.icons.entries.contains("app:/Applications/App 69.app"));
 }
 
 test "frequent apps prefetch at launch and at hide without redrawing while hidden" {
