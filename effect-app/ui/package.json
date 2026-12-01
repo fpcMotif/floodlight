@@ -1,0 +1,27 @@
+{
+  "name": "nanospot-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "bun test",
+    "bundle": "bun build src/main.ts --target=browser --format=iife --conditions=production --minify --outfile=dist/nanospot.js",
+    "devtools": "effect-ui-devtools"
+  },
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@82a1750",
+    "effect": "4.1.7",
+    "effect-swiftui": "file:../../../effect-swiftui",
+    "text-encoding-utf-8": "1.0.2"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.1.7",
+    "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@82a1750",
+    "@types/bun": "1.3.14",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@82a1750",
+    "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@82a1750"
+  }
+}
