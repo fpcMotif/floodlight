@@ -125,6 +125,7 @@ pub const Outcome = struct {
     expiry_ms: ?u32 = null,
     /// Owned by `Shell.menu_arena` until the next `⌘K` menu opens or `Shell.deinit`.
     actions_menu: ?clipboard.Entry = null,
+    open_settings: bool = false,
 };
 
 pub const FrameOutcome = struct {
@@ -461,6 +462,7 @@ pub const Shell = struct {
                 .reveal => |path| out.action = .{ .reveal = path },
                 .copy => |row| s.host.copy(s.host.ctx, row.path),
                 .hide, .show_search => {},
+                .settings => out.open_settings = true,
                 .clipboard => |b| s.applyBoardAction(b, &out),
             }
             s.presence.settle(a);
@@ -828,10 +830,11 @@ pub const Shell = struct {
         const s: *Shell = @ptrCast(@alignCast(ctx));
         std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         if (s.panel.pending) |a| {
-            if (a != .hide and a != .show_search and !s.submitting) {
+            const navigates = a == .hide or a == .show_search or a == .settings;
+            if (!navigates and !s.submitting) {
                 s.submitting = true;
                 mac.signpostBegin(.submit);
-            } else if (a == .hide or a == .show_search) {
+            } else if (navigates) {
                 s.endSubmit();
             }
         }
