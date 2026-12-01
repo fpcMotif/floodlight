@@ -86,6 +86,7 @@ pub const Action = union(enum) {
     copy: search.Row,
     hide,
     show_search,
+    settings,
     clipboard: board_mod.Action,
 };
 
@@ -942,7 +943,7 @@ pub const Panel = struct {
                 .paste, .copy, .open, .reveal => if (p.hasSensitiveBoardMatch(ba)) return else .clipboard,
                 .preview, .actions => return,
             },
-            .hide, .show_search => return,
+            .hide, .show_search, .settings => return,
         };
         store.recordQuery(scope, p.field.text(), p.clock.now()) catch |err| std.log.err("query history: {s}", .{@errorName(err)});
         p.completer.invalidateHistory();
@@ -962,6 +963,7 @@ pub const Panel = struct {
     fn keys(p: *Panel, c: *ui.Context) void {
         const S = ui.Shortcut;
         if (c.shortcut(.{ .key = S.escape })) return p.ask(.hide);
+        if (c.shortcut(.{ .key = ',', .cmd = true })) return p.ask(.settings);
         if (c.shortcut(.{ .key = chrome.backspace, .cmd = true, .shift = true })) return p.clearQueryHistory();
         if (c.shortcut(.{ .key = chrome.backspace, .cmd = true, .alt = true })) return p.clearAppOpens();
         if (p.completer.takeAcceptKey(c)) |part| {
@@ -1064,7 +1066,7 @@ fn ownedAction(arena: std.mem.Allocator, a: Action) !Action {
         .open => |path| .{ .open = try arena.dupe(u8, path) },
         .reveal => |path| .{ .reveal = try arena.dupe(u8, path) },
         .copy => |row| .{ .copy = try ownedRow(arena, row) },
-        .hide, .show_search => a,
+        .hide, .show_search, .settings => a,
         .clipboard => |b| .{ .clipboard = switch (b) {
             .paste => |e| .{ .paste = try e.dupe(arena) },
             .copy => |e| .{ .copy = try e.dupe(arena) },

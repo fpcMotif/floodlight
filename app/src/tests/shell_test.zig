@@ -1214,3 +1214,25 @@ test "summoning search pages the File Index in on the search worker and a query 
     _ = sh.pollSearch();
     try t.expectEqual(calls_after_summon, advise_spy.calls.load(.seq_cst));
 }
+
+test "⌘, in the panel hides it and asks the host to open Settings" {
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, null, spy.host());
+    defer sh.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, sh.view(), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    _ = sh.hotKey(.search, false);
+    tester.settle(0.1);
+    try t.expect(tester.shortcut(.{ .key = ',', .cmd = true }));
+    const out = sh.applyPending();
+    try t.expect(out.open_settings);
+    try t.expectEqual(shell_mod.WindowOp.hide, out.window);
+    try t.expect(out.action == .none);
+    try t.expect(!sh.submitting);
+}
