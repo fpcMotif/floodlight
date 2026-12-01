@@ -1,6 +1,6 @@
 # Nanospot on Effect UI
 
-This folder ports the Nanospot launcher (`app/`, Zig and nanoui) to a Swift host that renders an Effect UI component through SwiftUI. It uses the `effect-swiftui` fork at `../../effect-swiftui`, bookmark `nanospot`, which adds the controlled `field` element, native services and SwiftUI DevTools.
+This folder ports the Nanospot launcher (`app/`, Zig and nanoui) to a Swift host that renders an Effect UI component through SwiftUI. It uses `effect-swiftui` 0.3.0, vendored in `vendor/effect-swiftui/` (MIT, tanvesh01 and contributors), with local changes that add the controlled `field` element, native services and SwiftUI DevTools.
 
 - `ui/` holds the TypeScript component. It owns all panel state: mode, query, filter, selection, completion and session retention.
 - `Sources/Nanospot/` holds the Swift host: services for I/O and SwiftUI views registered by name.

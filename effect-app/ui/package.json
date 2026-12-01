@@ -11,7 +11,7 @@
   "dependencies": {
     "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@82a1750",
     "effect": "4.1.7",
-    "effect-swiftui": "file:../../../effect-swiftui",
+    "effect-swiftui": "file:../vendor/effect-swiftui",
     "text-encoding-utf-8": "1.0.2"
   },
   "devDependencies": {

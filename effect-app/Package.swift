@@ -5,7 +5,7 @@ let package = Package(
     name: "Nanospot",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "nanospot", targets: ["NanospotApp"])],
-    dependencies: [.package(path: "../../effect-swiftui")],
+    dependencies: [.package(path: "vendor/effect-swiftui")],
     targets: [
         .target(
             name: "NanospotCore",
