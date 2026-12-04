@@ -702,8 +702,7 @@ test "search and clipboard board sessions expire separately, and zero retention 
     try t.expectEqual(@as(usize, 0), p.list.rows.len);
 }
 
-// The state machines' invariants, docs/state-machines.md. Each test names the
-// invalid state it once reached.
+// The state machines' invariants. Each test names the invalid state it once reached.
 
 test "a board action keeps the entry it named when a copy lands before the shell runs it" {
     var f: BoardFixture = undefined;

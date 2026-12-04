@@ -69,8 +69,6 @@ app/src/main.zig (AppShell: windows, hotkeys, timers, worker dispatch, OS wiring
   └─ mac (app/src/mac/: Carbon hotkeys, Liquid Glass slab, NSPasteboard, Quick Look, TCC)
 ```
 
-[`GLOSSARY.md`](GLOSSARY.md) defines the domain terms, and [`docs/adr/`](docs/adr/) records the architectural decisions.
-
 ## Comments
 
 A comment says **why** because the code already says what.
