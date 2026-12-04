@@ -1,9 +1,10 @@
-.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig run spec test test-core test-nanoui
+.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig lint run spec test test-core test-nanoui
 
 ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zig "$$NANOSPOT_ZIG_VERSION" version)
 
 check:
 	@status=0; \
+	$(MAKE) --no-print-directory lint || status=1; \
 	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)" || status=1; \
 	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)" || status=1; \
 	"$(ZIG)" run -lc scripts/bench_nanoui_latency.zig -- "$(ZIG)" || status=1; \
@@ -31,6 +32,10 @@ run:
 
 install-zig:
 	./scripts/install-zig.sh
+
+lint:
+	"$(ZIG)" test scripts/lint_rules.zig
+	"$(ZIG)" run scripts/lint_rules.zig
 
 test-core:
 	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)"
