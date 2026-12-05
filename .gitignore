@@ -23,3 +23,7 @@ app/zig-pkg/
 .hallmark/
 .impeccable/
 codedb.snapshot
+
+# Local design notes and plans stay out of the repository.
+adr/
+plans/
