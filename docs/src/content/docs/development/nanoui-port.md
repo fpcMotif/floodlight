@@ -75,7 +75,7 @@ Release build, `nscore bench`, on a 4 vCPU Linux container:
 | `/usr`, 91k entries | 3.1 MB | 3.3 MB | 0.5–2 ms |
 | Synthetic, 1M entries | 37 MB | 36 MB | 2.5–4.5 ms |
 
-Queries that contain `/` do not prune yet and take about 70 ms at 1M entries. See [ADR 0010](https://github.com/fpcMotif/nanospot/blob/main/docs/adr/0010-zig-file-index-core.md).
+Queries that contain `/` score their slash terms from per-folder match summaries.
 
 ### Lifecycle in the app
 
@@ -111,7 +111,7 @@ The shell polls every 0.5 s.
 
 ### Classification
 
-Classification follows [ADR 0011](https://github.com/fpcMotif/nanospot/blob/main/docs/adr/0011-nano-clipboard-history.md). Each entry has a **kind**: text, file or image. Text also gets a **content** type: plain, link (with its domain), color (hex or rgb), code (JSON, HTML or other code), or path.
+Each entry has a **kind**: text, file or image. Text also gets a **content** type: plain, link (with its domain), color (hex or rgb), code (JSON, HTML or other code), or path.
 
 ### Store
 

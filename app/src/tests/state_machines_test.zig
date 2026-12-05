@@ -36,7 +36,7 @@ const PresenceSpy = struct {
         const s: *PresenceSpy = @ptrCast(@alignCast(ctx));
         return s.frame_valid;
     }
-    fn presence_(s: *PresenceSpy) presence.Presence {
+    fn toPresence(s: *PresenceSpy) presence.Presence {
         return .{ .effects = .{ .ctx = s, .run = record, .last_frame_valid = lastFrameValid } };
     }
     /// The effects since the last call, in order.
@@ -50,7 +50,7 @@ const showing = [_]presence.Effect{ .note_paste_target, .open_search, .place, .o
 const hiding = [_]presence.Effect{ .hide_window, .end_session };
 
 fn shownPresence(spy: *PresenceSpy) presence.Presence {
-    var p = spy.presence_();
+    var p = spy.toPresence();
     p.search(false, false);
     _ = p.framePresented(true);
     _ = spy.take();
@@ -59,7 +59,7 @@ fn shownPresence(spy: *PresenceSpy) presence.Presence {
 
 test "a reopened panel stays unseen until a frame of its own is presented, then shows once" {
     var spy: PresenceSpy = .{};
-    var p = spy.presence_();
+    var p = spy.toPresence();
     try t.expect(!p.framePresented(true));
     p.search(false, false);
     try t.expectEqualSlices(presence.Effect, &showing, spy.take());
@@ -74,7 +74,7 @@ test "a reopened panel stays unseen until a frame of its own is presented, then 
 
 test "an entrance asks for a presented frame until one reveals it" {
     var spy: PresenceSpy = .{};
-    var p = spy.presence_();
+    var p = spy.toPresence();
     try t.expect(!p.wantsPresentedFrame());
     p.search(false, false);
     try t.expect(p.wantsPresentedFrame());
@@ -109,7 +109,7 @@ test "leaving the board by ⌫ switches to search in place, exactly as ⌥Space 
 
 test "a retained panel whose last frame is still valid shows at once, with no entrance wait" {
     var spy: PresenceSpy = .{ .frame_valid = true };
-    var p = spy.presence_();
+    var p = spy.toPresence();
     p.search(false, false);
     try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_search, .place, .order_in_seen }, spy.take());
     try t.expectEqual(presence.Phase.shown, p.phase);
@@ -144,7 +144,7 @@ test "⌥Space while focused hides and forgets the session, during the entrance 
 
 test "an entrance's fallback timer reveals only its own entrance" {
     var spy: PresenceSpy = .{};
-    var p = spy.presence_();
+    var p = spy.toPresence();
     p.search(false, false);
     p.search(true, false);
     p.search(false, false);
@@ -175,7 +175,7 @@ test "⌥Space on a panel that is up but not focused brings it front with no ent
 
 test "⌥⇧C opens the board, notes the target only from hidden, and hides only the board" {
     var spy: PresenceSpy = .{};
-    var p = spy.presence_();
+    var p = spy.toPresence();
     p.board(false, false);
     try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_board, .place, .order_in_unseen, .start_entrance_timer }, spy.take());
     _ = p.framePresented(true);
@@ -199,14 +199,14 @@ test "⌥Space over a focused board switches to search in place instead of hidin
 
 test "launch shows the panel unless the grant guide is up; a reopen always does" {
     var spy: PresenceSpy = .{};
-    var p = spy.presence_();
+    var p = spy.toPresence();
     p.launched(true);
     try t.expectEqualSlices(presence.Effect, &.{}, spy.take());
     p.launched(false);
     try t.expectEqualSlices(presence.Effect, &showing, spy.take());
 
     var spy2: PresenceSpy = .{};
-    var q = spy2.presence_();
+    var q = spy2.toPresence();
     q.reopened();
     try t.expectEqualSlices(presence.Effect, &showing, spy2.take());
 }
@@ -702,8 +702,7 @@ test "search and clipboard board sessions expire separately, and zero retention 
     try t.expectEqual(@as(usize, 0), p.list.rows.len);
 }
 
-// The state machines' invariants, docs/state-machines.md. Each test names the
-// invalid state it once reached.
+// The state machines' invariants. Each test names the invalid state it once reached.
 
 test "a board action keeps the entry it named when a copy lands before the shell runs it" {
     var f: BoardFixture = undefined;

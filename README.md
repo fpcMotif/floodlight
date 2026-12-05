@@ -38,7 +38,7 @@ open app/zig-out/Nanospot.app
 
 ## Quality gates
 
-`make check` runs the same mechanical gates locally and in CI:
+`make check` runs the mechanical gates locally. CI runs `make lint`, `make test-core`, and `make test-nanoui`, then compares benches against the base commit.
 
 ```sh
 make check                # core + app fmt check, unit tests, cross-build, release benches, bundle codesign, and snapshot
@@ -49,13 +49,15 @@ make docs                 # build the Astro site in docs/ with bun
 
 | Gate | Script | What it verifies |
 | --- | --- | --- |
-| `make test-core` | `scripts/test-core.sh` | `zig fmt --check`, engine unit tests, Linux/macOS cross-build, and `nscore` index/search/bench smoke test. |
-| `make test-nanoui` | `scripts/test-nanoui.sh` | `zig fmt --check`, offscreen `ui.Tester` unit and state-machine tests, `NANOSPOT_BENCH` p99 latency budgets, `com.nanospot.app` bundle codesign requirement, and headless PNG snapshot. |
+| `make lint` | `scripts/lint_rules.zig` | Repository rules: Zig-only scripts, bun lockfiles, core/app import and dependency bounds, camelCase functions, the headless assert, and that paths and make targets named in markdown exist. |
+| `make test-core` | `scripts/test_core.zig` | `zig fmt --check`, engine unit tests, Linux/macOS cross-build, and `nscore` index/search/bench smoke test. |
+| `make test-nanoui` | `scripts/test_nanoui.zig` | `zig fmt --check`, offscreen `ui.Tester` unit and state-machine tests, `NANOSPOT_BENCH` p99 latency budgets, `com.nanospot.app` bundle codesign requirement, and headless PNG snapshot. |
 
 ## Architecture
 
 ```text
-app/src/main.zig (Shell: windows, hotkeys, timers, worker dispatch, OS wiring)
+app/src/main.zig (AppShell: windows, hotkeys, timers, worker dispatch, OS wiring)
+└─ Shell (app/src/shell.zig: summon, paste, capture, and action decisions behind a Host seam)
   ├─ Presence (app/src/presence.zig: hidden / entering / shown state machine)
   ├─ Panel (app/src/panel.zig + panel/view.zig + panel/suggestions.zig)
   │   ├─ search.Catalog (app/src/search.zig: apps, worker thread, FileIndex swap gating)
@@ -63,11 +65,9 @@ app/src/main.zig (Shell: windows, hotkeys, timers, worker dispatch, OS wiring)
   │   ├─ list.List (app/src/list.zig: arena-owned rows, filter counts, selection)
   │   └─ Board (app/src/board.zig: Clipboard History rows, Clipboard Inspector, footer actions)
   │       └─ clipboard.Store (app/src/clipboard/: SQLite + image files, single-pass classification)
-  ├─ permission.Flow + Guidance (app/src/permission.zig: Full Disk Access grant flow)
+  ├─ permission.Grant (app/src/permission.zig: Full Disk Access grant flow)
   └─ mac (app/src/mac/: Carbon hotkeys, Liquid Glass slab, NSPasteboard, Quick Look, TCC)
 ```
-
-[`GLOSSARY.md`](GLOSSARY.md) defines the domain terms, and [`docs/adr/`](docs/adr/) records the architectural decisions.
 
 ## Comments
 
