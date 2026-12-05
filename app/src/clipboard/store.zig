@@ -445,7 +445,7 @@ pub const Store = struct {
     /// Records what `board` holds, as copied from `app`. True when any of it
     /// was stored; a repeat of the newest entry is not.
     pub fn capture(s: *Store, arena: std.mem.Allocator, board: Pasteboard, app: App, now: f64) !bool {
-        const items = model.captures(arena, board, app.bundle_id);
+        const items = model.captures(arena, board, app);
         if (items.len == 0) return false;
         try s.run("BEGIN IMMEDIATE", .{});
         errdefer s.run("ROLLBACK", .{}) catch {};

@@ -457,9 +457,13 @@ pub const Pasteboard = struct {
 pub const App = struct { bundle_id: []const u8, name: []const u8 };
 
 /// What a copy becomes: its files, else its picture, else its text; nothing
-/// when it is marked private or Nanospot's own, or past a size cap.
-pub fn captures(arena: std.mem.Allocator, board: Pasteboard, source: []const u8) []const Capture {
+/// when it is marked private or Nanospot's own, comes from a password
+/// manager, or is past a size cap.
+pub fn captures(arena: std.mem.Allocator, board: Pasteboard, app: App) []const Capture {
+    // Not every password manager sets the concealed type, so the source app decides too.
+    if (isSensitiveSource(app.bundle_id, app.name)) return &.{};
     for (skipped_types) |ty| if (board.has_type(board.ctx, ty)) return &.{};
+    const source = app.bundle_id;
     var out: std.ArrayList(Capture) = .empty;
     for (board.file_paths(board.ctx, arena)) |path| {
         if (path.len == 0) continue;

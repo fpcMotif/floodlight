@@ -406,6 +406,27 @@ test "a copy marked private, transient, auto-generated or Nanospot's own is not 
     try t.expectEqualStrings("Notes", rows[0].source_name);
 }
 
+test "a copy from a password manager is not recorded, even without a private marker" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const managers = [_]clipboard.App{
+        .{ .bundle_id = "com.1password.1password", .name = "1Password" },
+        .{ .bundle_id = "com.bitwarden.desktop", .name = "Bitwarden" },
+        .{ .bundle_id = "com.apple.Passwords", .name = "Passwords" },
+        .{ .bundle_id = "org.example.vault", .name = "KeePassXC" },
+    };
+    for (managers, 0..) |app, i| {
+        var fake: FakePasteboard = .{ .types = &.{"public.utf8-plain-text"}, .string = "hunter2" };
+        try t.expect(!try store.capture(a, fake.pasteboard(), app, @floatFromInt(i + 1)));
+    }
+    try t.expectEqual(@as(usize, 0), (try store.list(a, "")).len);
+}
+
 test "copied files win over a picture and text, each file once, and the picture is never read" {
     var ts = try TmpStore.init();
     defer ts.deinit();
