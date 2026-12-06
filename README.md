@@ -49,8 +49,8 @@ make docs                 # build the Astro site in docs/ with bun
 
 | Gate | Script | What it verifies |
 | --- | --- | --- |
-| `make test-core` | `scripts/test-core.sh` | `zig fmt --check`, engine unit tests, Linux/macOS cross-build, and `nscore` index/search/bench smoke test. |
-| `make test-nanoui` | `scripts/test-nanoui.sh` | `zig fmt --check`, offscreen `ui.Tester` unit and state-machine tests, `NANOSPOT_BENCH` p99 latency budgets, `com.nanospot.app` bundle codesign requirement, and headless PNG snapshot. |
+| `make test-core` | `scripts/test_core.zig` | `zig fmt --check`, engine unit tests, Linux/macOS cross-build, and `nscore` index/search/bench smoke test. |
+| `make test-nanoui` | `scripts/test_nanoui.zig` | `zig fmt --check`, offscreen `ui.Tester` unit and state-machine tests, `NANOSPOT_BENCH` p99 latency budgets, `com.nanospot.app` bundle codesign requirement, and headless PNG snapshot. |
 
 ## Architecture
 
@@ -66,8 +66,6 @@ app/src/main.zig (Shell: windows, hotkeys, timers, worker dispatch, OS wiring)
   ├─ permission.Flow + Guidance (app/src/permission.zig: Full Disk Access grant flow)
   └─ mac (app/src/mac/: Carbon hotkeys, Liquid Glass slab, NSPasteboard, Quick Look, TCC)
 ```
-
-[`GLOSSARY.md`](GLOSSARY.md) defines the domain terms, and [`docs/adr/`](docs/adr/) records the architectural decisions.
 
 ## Comments
 

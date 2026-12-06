@@ -34,6 +34,9 @@ jobs:
       - name: Install pinned Zig
         run: make install-zig
 
+      - name: Enforce repository lint rules
+        run: make lint
+
       - name: Test, cross-build, and bench the core
         run: make test-core
 

@@ -1,8 +1,8 @@
-.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig run spec test test-core test-nanoui
+.PHONY: bench-nanoui-latency bench-nanoui-memory bench-regression build bundle check clean docs format install install-zig lint spec test test-core test-nanoui run
 
 ZIG = $(shell SCRIPT_DIR="$$PWD/scripts" . ./scripts/tools.sh && resolve_tool zig "$$NANOSPOT_ZIG_VERSION" version)
 
-check:
+check: lint
 	@status=0; \
 	"$(ZIG)" run scripts/test_core.zig -- "$(ZIG)" || status=1; \
 	"$(ZIG)" run scripts/test_nanoui.zig -- "$(ZIG)" || status=1; \
@@ -11,6 +11,9 @@ check:
 	echo "check: all gates passed"
 
 test: test-core test-nanoui
+
+lint:
+	"$(ZIG)" run -lc scripts/lint_rules.zig
 
 format:
 	"$(ZIG)" fmt core/build.zig core/src
