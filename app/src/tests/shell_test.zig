@@ -28,6 +28,8 @@ const HostSpy = struct {
     revealed: std.ArrayList([]u8) = .empty,
     clipboard_writes: usize = 0,
     deliver_checks: usize = 0,
+    read_board_calls: usize = 0,
+    pasteboard_reads: usize = 0,
     icon_calls: std.atomic.Value(usize) = .init(0),
     decode_calls: std.atomic.Value(usize) = .init(0),
     main_thread_calls: std.atomic.Value(usize) = .init(0),
@@ -92,31 +94,38 @@ const HostSpy = struct {
             spy.fail_next_read = false;
             return error.SqliteBusy;
         }
+        spy.read_board_calls += 1;
         const pb: clipboard.Pasteboard = .{
             .ctx = spy,
             .has_type = struct {
-                fn f(_: ?*anyopaque, _: []const u8) bool {
+                fn f(c: ?*anyopaque, _: []const u8) bool {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
                     return false;
                 }
             }.f,
             .file_paths = struct {
-                fn f(_: ?*anyopaque, _: std.mem.Allocator) []const []const u8 {
+                fn f(c: ?*anyopaque, _: std.mem.Allocator) []const []const u8 {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
                     return &.{};
                 }
             }.f,
             .image_byte_count = struct {
-                fn f(_: ?*anyopaque) ?usize {
+                fn f(c: ?*anyopaque) ?usize {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
                     return null;
                 }
             }.f,
             .image = struct {
-                fn f(_: ?*anyopaque, _: std.mem.Allocator) ?clipboard.PastedImage {
+                fn f(c: ?*anyopaque, _: std.mem.Allocator) ?clipboard.PastedImage {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
                     return null;
                 }
             }.f,
             .text = struct {
                 fn f(c: ?*anyopaque, _: std.mem.Allocator) []const u8 {
-                    return @as(*HostSpy, @ptrCast(@alignCast(c))).clip_text;
+                    const s: *HostSpy = @ptrCast(@alignCast(c));
+                    s.pasteboard_reads += 1;
+                    return s.clip_text;
                 }
             }.f,
         };
@@ -257,6 +266,9 @@ test "a transient Clipboard Capture failure keeps change_count so the next tick 
     defer sh.deinit();
     sh.syncPasteboardCount();
     try t.expectEqual(@as(isize, 1), sh.change_count);
+    _ = sh.captureTick();
+    try t.expectEqual(@as(usize, 0), spy.read_board_calls);
+    try t.expectEqual(@as(usize, 0), spy.pasteboard_reads);
 
     spy.change_count = 2;
     spy.clip_text = "recovered after busy";
@@ -267,6 +279,8 @@ test "a transient Clipboard Capture failure keeps change_count so the next tick 
     // Next 500 ms tick retries the same change_count = 2 and stores the entry.
     _ = sh.captureTick();
     try t.expectEqual(@as(isize, 2), sh.change_count);
+    try t.expectEqual(@as(usize, 1), spy.read_board_calls);
+    try t.expect(spy.pasteboard_reads > 0);
 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
