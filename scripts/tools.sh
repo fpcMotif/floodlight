@@ -19,7 +19,7 @@ tool_candidates() {
 }
 
 tool_version() {
-    "$1" "$2" 2>/dev/null | tr -d '\r' | grep -o '[0-9][0-9.]*' | head -1
+    "$1" "$2" 2>/dev/null | tr -d '\r' | grep -o '[0-9][0-9A-Za-z.+-]*' | head -1
 }
 
 tool_at_version() {

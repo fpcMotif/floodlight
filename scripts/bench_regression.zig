@@ -321,7 +321,7 @@ fn runLogged(
         .environ_map = env,
         .expand_arg0 = .expand,
     });
-    if (!res.term.success()) {
+    if (!res.term.eql(.success)) {
         std.debug.print("bench-regression: {s} failed in {s}:\n{s}{s}", .{
             argv[0], cwd, res.stdout, res.stderr,
         });

@@ -132,7 +132,7 @@ fn seedTemplateHome(
     });
     defer gpa.free(synth_res.stdout);
     defer gpa.free(synth_res.stderr);
-    if (!synth_res.term.success()) return error.SynthFailed;
+    if (!synth_res.term.eql(.success)) return error.SynthFailed;
 
     var env = try base_env.clone(gpa);
     defer env.deinit();
@@ -144,7 +144,7 @@ fn seedTemplateHome(
     });
     defer gpa.free(seed_res.stdout);
     defer gpa.free(seed_res.stderr);
-    if (!seed_res.term.success()) return error.SeedFailed;
+    if (!seed_res.term.eql(.success)) return error.SeedFailed;
     return template_home;
 }
 
@@ -340,5 +340,5 @@ fn runStep(
     });
     errdefer child.kill(io);
     const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
+    if (!term.eql(.success)) std.process.exit(1);
 }

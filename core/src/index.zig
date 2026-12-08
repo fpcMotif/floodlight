@@ -15,7 +15,7 @@ const assert = std.debug.assert;
 pub const no_parent: u32 = std.math.maxInt(u32);
 pub const max_path_depth: u32 = 1024;
 
-pub const Flags = packed struct(u8) {
+pub const Flags = bitpack struct(u8) {
     dir: bool = false,
     // Version-2 files written before this field went away set bit 1 for a
     // symlink. Nothing reads it, and leaving it unnamed keeps them readable.

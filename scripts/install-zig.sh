@@ -29,20 +29,40 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/nanospot-zig.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT INT TERM
 archive="$work_dir/$name.tar.xz"
 
-echo "install-zig: fetching $name"
-curl --fail --location --silent --show-error \
-    "https://ziglang.org/download/$NANOSPOT_ZIG_VERSION/$name.tar.xz" --output "$archive"
+case "$NANOSPOT_ZIG_VERSION" in
+    *-dev.*) official_url="https://ziglang.org/builds/$name.tar.xz" ;;
+    *) official_url="https://ziglang.org/download/$NANOSPOT_ZIG_VERSION/$name.tar.xz" ;;
+esac
+mirrors=$(curl --fail --location --silent --connect-timeout 10 --max-time 20 \
+    https://ziglang.org/download/community-mirrors.txt || true)
 
-# macOS ships shasum, most Linux images ship sha256sum; either answers.
-if command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 "$archive" | cut -d' ' -f1)
-else
-    actual=$(sha256sum "$archive" | cut -d' ' -f1)
-fi
-if [ "$actual" != "$sha" ]; then
-    echo "install-zig: checksum mismatch for $name" >&2
+archive_sha256() {
+    # macOS ships shasum, most Linux images ship sha256sum; either answers.
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$archive" | cut -d' ' -f1
+    else
+        sha256sum "$archive" | cut -d' ' -f1
+    fi
+}
+
+actual=
+for source in $mirrors official; do
+    if [ "$source" = official ]; then
+        url=$official_url
+    else
+        url="$source/$name.tar.xz?source=nanospot-install-zig"
+    fi
+    echo "install-zig: fetching $url"
+    curl --fail --location --silent --show-error --connect-timeout 10 --max-time 600 \
+        "$url" --output "$archive" || continue
+    actual=$(archive_sha256)
+    [ "$actual" = "$sha" ] && break
+    echo "install-zig: checksum mismatch for $name from $url" >&2
     echo "  expected $sha" >&2
     echo "  actual   $actual" >&2
+done
+if [ "$actual" != "$sha" ]; then
+    echo "install-zig: no source served $name with the pinned checksum" >&2
     exit 1
 fi
 

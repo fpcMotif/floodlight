@@ -113,7 +113,7 @@ fn runBuildBundle(io: std.Io, app_dir: []const u8, zig_bin: []const u8) !void {
     });
     errdefer child.kill(io);
     const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
+    if (!term.eql(.success)) std.process.exit(1);
 }
 
 fn startSession(
@@ -153,7 +153,7 @@ fn startSession(
     });
     gpa.free(seed_res.stdout);
     gpa.free(seed_res.stderr);
-    if (!seed_res.term.success()) return error.SeedFailed;
+    if (!seed_res.term.eql(.success)) return error.SeedFailed;
 
     var log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true });
     defer log_file.close(io);

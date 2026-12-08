@@ -432,7 +432,7 @@ fn scoreOne(
     // Fewer path components and a shorter name break ties, so `Documents`
     // beats `Documents/old/Documents` for the query "documents". The id comes
     // last so equal hits order the same however the table was split.
-    const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(name.len, 0xffff)) << 32 | id;
+    const tie = (@as(u64, v.depth[id]) << 48) | (@as(u64, @min(name.len, 0xffff)) << 32) | id;
     heap.offer(.{ .id = id, .score = total }, tie);
     if (heap.floor()) |f| floor_state.raise(f);
 }
@@ -675,7 +675,7 @@ fn expectBruteForce(v: index.View, qtext: []const u8, k: usize) !void {
     while (id < v.count()) : (id += 1) {
         if (bruteScore(v, &q, id)) |s| {
             const nm = v.name(id);
-            const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(nm.len, 0xffff)) << 32 | id;
+            const tie = (@as(u64, v.depth[id]) << 48) | (@as(u64, @min(nm.len, 0xffff)) << 32) | id;
             want_heap.offer(.{ .id = id, .score = s }, tie);
         }
     }
@@ -760,7 +760,7 @@ test "SIMD tightening and PathCache pruning match brute-force results identicall
         while (id < v.count()) : (id += 1) {
             if (bruteScore(v, &q, id)) |s| {
                 const nm = v.name(id);
-                const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(nm.len, 0xffff)) << 32 | id;
+                const tie = (@as(u64, v.depth[id]) << 48) | (@as(u64, @min(nm.len, 0xffff)) << 32) | id;
                 want_heap.offer(.{ .id = id, .score = s }, tie);
             }
         }
