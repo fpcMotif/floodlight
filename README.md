@@ -20,7 +20,7 @@ It searches applications, files, folders, and the web from one Liquid Glass pane
 ## Requirements
 
 - macOS 14 or newer
-- Zig 0.17.0 (`make install-zig` fetches the checksum-pinned toolchain into `.tools/`)
+- Zig 0.18.0-dev.1385+f20d3fbca (`make install-zig` fetches the checksum-pinned toolchain into `.tools/`)
 
 ## Build and run
 
