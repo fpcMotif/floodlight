@@ -17,6 +17,7 @@ pub const installSlab = window.installSlab;
 pub const mainScreenVisibleFrame = window.mainScreenVisibleFrame;
 pub const pointerScreenVisibleFrame = window.pointerScreenVisibleFrame;
 pub const screenVisibleFrame = window.screenVisibleFrame;
+pub const screenCount = window.screenCount;
 pub const showWithoutFocus = window.showWithoutFocus;
 pub const systemSettingsWindow = window.systemSettingsWindow;
 pub const releaseFreedMemory = window.releaseFreedMemory;

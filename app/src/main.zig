@@ -77,8 +77,9 @@ const AppShell = struct {
     latency_session: bool = false,
     /// The panel is faded out and waits for `orderOutFaded`.
     fade_pending: bool = false,
-    /// Bench mode (`NANOSPOT_BENCH_SCREEN`, probe sessions only): the panel
-    /// opens on this display and never takes the keyboard.
+    /// Bench mode (probe sessions only): the panel opens on this display
+    /// (`NANOSPOT_BENCH_SCREEN`, else `latency_probe.defaultBenchScreen`) and
+    /// never takes the keyboard.
     bench_screen: ?usize = null,
 
     pub fn apply(s: *AppShell, out: shell_mod.Outcome) void {
@@ -393,8 +394,13 @@ const AppShell = struct {
     }
 
     fn positionOnPointerScreen(s: *AppShell, sz: shell_mod.Size) void {
-        const bench = if (s.bench_screen) |i| mac.screenVisibleFrame(i) else null;
-        const screen = bench orelse mac.pointerScreenVisibleFrame();
+        // A probe session never follows the pointer, even when its display
+        // went away mid-run, so the user's screen stays untouched.
+        const screen = if (s.bench_screen) |i|
+            mac.screenVisibleFrame(i) orelse mac.mainScreenVisibleFrame()
+        else
+            mac.pointerScreenVisibleFrame();
+        std.debug.assert(screen.w > 0 and screen.h > 0);
         const want = presence.panelFrame(screen, sz.w, sz.h);
         if (presence.sameFrame(mac.frameOf(s.panel_window), want)) return;
         mac.setFrame(s.panel_window, want);
