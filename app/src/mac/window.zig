@@ -205,6 +205,11 @@ pub fn pointerScreenVisibleFrame() permission.Rect {
     return mainScreenVisibleFrame();
 }
 
+pub fn screenCount() usize {
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    return objc.msg(objc.NSUInteger, screens, "count", .{});
+}
+
 /// The visible frame of `NSScreen.screens[index]`, or null when that display
 /// is not connected.
 pub fn screenVisibleFrame(index: usize) ?permission.Rect {

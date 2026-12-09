@@ -47,13 +47,24 @@ pub fn parseBenchScreen(raw: ?[]const u8) ParseBenchScreenError!?usize {
     return n - 1;
 }
 
-pub fn resolveBenchScreenOrExit() ?usize {
+/// Without `NANOSPOT_BENCH_SCREEN`, a probe session opens on the first display
+/// after the primary one (a Sidecar iPad, say), so a bench run leaves the
+/// screen the user works on alone. A lone display gets the panel.
+pub fn defaultBenchScreen(screen_count: usize) usize {
+    std.debug.assert(screen_count <= max_screens);
+    const index: usize = if (screen_count > 1) 1 else 0;
+    std.debug.assert(index == 0 or index < screen_count);
+    return index;
+}
+
+pub fn resolveBenchScreenOrExit() usize {
     const raw = std.c.getenv("NANOSPOT_BENCH_SCREEN");
     const slice: ?[]const u8 = if (raw) |p| std.mem.span(p) else null;
-    return parseBenchScreen(slice) catch {
+    const pinned = parseBenchScreen(slice) catch {
         std.debug.print("NANOSPOT_LATENCY error invalid NANOSPOT_BENCH_SCREEN={s} (expected 1..{d})\n", .{ slice orelse "", max_screens });
         std.process.exit(1);
     };
+    return pinned orelse defaultBenchScreen(@min(mac.screenCount(), max_screens));
 }
 
 pub fn parseRounds(raw: ?[]const u8) ParseRoundsError!usize {
@@ -940,6 +951,14 @@ test "parseBenchScreen maps a 1-based display number to a screen index" {
     try t.expectError(error.InvalidBenchScreen, parseBenchScreen("0"));
     try t.expectError(error.InvalidBenchScreen, parseBenchScreen("33"));
     try t.expectError(error.InvalidBenchScreen, parseBenchScreen("two"));
+}
+
+test "defaultBenchScreen keeps probe sessions off the primary display" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), defaultBenchScreen(0));
+    try t.expectEqual(@as(usize, 0), defaultBenchScreen(1));
+    try t.expectEqual(@as(usize, 1), defaultBenchScreen(2));
+    try t.expectEqual(@as(usize, 1), defaultBenchScreen(3));
 }
 
 test "addLagNs and isMissedFrame compute at-target, at-display, and half-refresh threshold" {
