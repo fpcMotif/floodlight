@@ -5,7 +5,7 @@ description: How Nanospot structures search, the file index, and clipboard histo
 
 ## At a glance
 
-Nanospot's launcher UI lives in `app/`, written in Zig on nanoui 0.9.2. It covers the search panel, the Full Disk Access drag flow, and the clipboard board.
+Nanospot's launcher UI lives in `app/`, written in Zig on nanoui 0.14.13 (`fpcMotif/nanoui` at `434d4c0`, branch `floodlight-perf-zig018`). It covers the search panel, the Full Disk Access drag flow, and the clipboard board.
 
 File search runs on the Zig core in `core/`. The core scans the home folder into one memory-mapped index file and searches it without allocating. A C ABI (`core/include/nanospot_core.h`) lets any other frontend use the same index.
 
@@ -20,6 +20,7 @@ Nanospot registers global hotkeys (`⌥Space` for search, `⌥⇧C` for the boar
 | `57cc8fe4` | **nanoui frontend.** Panel on ⌥Space, Liquid Glass slab, app and file search, the Full Disk Access guidance panel with a drag source. |
 | `8daab45f` | **Parity and clipboard.** Layout metrics, filter chips with counts, Top Hit, kind badges, the Google row, and the clipboard board with SQLite storage. |
 | `f6cd5c6d` | **Resize fix and hotkey.** No stretched frame when the panel resizes. Clipboard board hotkey set to ⌥⇧C. |
+| `d01e0713` | **Zig 0.18 and nanoui 0.14.13.** Zig 0.18.0-dev.1385+f20d3fbca and the nanoui `floodlight-perf-zig018` branch. `make install-zig` fetches dev builds from the community mirrors, then `ziglang.org/builds/`. |
 
 ## How the pieces stack
 
@@ -147,7 +148,7 @@ The board opens on ⌥⇧C. It is 760 × 560 pt: a 320 pt list, a 425 pt inspect
 
 - **Full Disk Access resets when code-signing identity changes.** Run `tccutil reset SystemPolicyAllFiles com.nanospot.app`, then drag the app into the list again.
 - **Resizing a Metal window shows a stale frame.** The window grows before a frame at the new size is presented, and Core Animation scales the old frame to fit. Pin the layer with `contentsGravity` and redraw just after the resize (`f6cd5c6d`).
-- **Zig 0.17 has no `std.fs` file API.** Use `std.Io` or `core/src/sys.zig`. A parameter cannot share a name with a top-level declaration.
+- **Zig 0.18 has no `std.fs` file API.** Use `std.Io` or `core/src/sys.zig`. A parameter cannot share a name with a top-level declaration.
 - **jj refuses large files.** `testing/fff-exploration/…/trace.jsonl` is 85.8 MiB. Commit named paths only.
 - **The glass is clear by design.** Desktop text shows through the rows.
 

@@ -100,11 +100,13 @@ pub fn signpostEnd(s: Signpost) void {
     signpostEmit(s, signpost_end);
 }
 
-/// For a surface's `after_frame`. nanoui 0.9.2 slows its display link to a
+/// For a surface's `after_frame`. Older nanoui slowed its display link to a
 /// frame the view asks for later (a caret blink, a scroll bar's fade): the
-/// slow link's drawables are for up to half a second ahead, and one drawn
-/// at a keypress lands after the faster frames that follow, an old list
-/// shown again. When that frame is due was taken before this runs.
+/// slow link's drawables were for up to half a second ahead, and one drawn
+/// at a keypress landed after the faster frames that followed, an old list
+/// shown again. nanoui 0.14.13 pauses the link and wakes it at the display's
+/// pace instead (`src/ui/surface_wake.zig`). This guard has not been
+/// measured again on it. When that frame is due was taken before this runs.
 pub fn keepLinkAtDisplayRate(c: *nanoui.ui.Context) void {
     if (c.frame_in != null) c.frame_in = 0;
 }
