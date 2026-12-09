@@ -1,0 +1,1 @@
+../../../../core/include/nanospot_core.h
