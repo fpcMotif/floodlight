@@ -106,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
     defer root.close(io);
 
     var walker = try root.walkSelectively(arena);
-    defer walker.deinit();
+    defer walker.deinit(io);
 
     while (try walker.next(io)) |entry| {
         if (entry.kind == .directory) {

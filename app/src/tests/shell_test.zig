@@ -959,7 +959,7 @@ test "board thumbnails decode on the worker in one batch and only the first page
     _ = sh.hotKey(.clipboard, false);
     fresh.frame();
     try t.expectEqual(@as(u32, 8), fresh.ctx.text.images.decodes_left);
-    try t.expectEqual(@as(usize, chrome.metrics.max_visible_rows), fresh.ctx.text.images.entries.count());
+    try t.expectEqual(board_mod.board_metrics.first_page_rows, fresh.ctx.text.images.entries.count());
     while (sh.icons.hasPending()) {
         wake.sem.waitUncancelable(t.io);
         _ = sh.pollIcons();

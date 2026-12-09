@@ -58,7 +58,7 @@ fn verifyCodesign(
 
     const has_in_out = std.mem.indexOf(u8, res.stdout, expected_req) != null;
     const has_in_err = std.mem.indexOf(u8, res.stderr, expected_req) != null;
-    if (!res.term.success() or (!has_in_out and !has_in_err)) {
+    if (!res.term.eql(.success) or (!has_in_out and !has_in_err)) {
         std.debug.print(
             "test-nanoui: bundle designated requirement must name com.nanospot.app:\n{s}{s}",
             .{ res.stdout, res.stderr },
@@ -84,5 +84,5 @@ fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
     });
     errdefer child.kill(io);
     const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
+    if (!term.eql(.success)) std.process.exit(1);
 }

@@ -261,7 +261,7 @@ test "an older store's pictures move out to files and the database gives the spa
     defer ts.deinit();
     const big = try t.allocator.alloc(u8, 2 << 20);
     defer t.allocator.free(big);
-    for (big, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 13);
+    for (big, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 13);
     {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();

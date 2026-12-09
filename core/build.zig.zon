@@ -2,7 +2,7 @@
     .name = .nanospot_core,
     .version = "0.1.0",
     .fingerprint = 0x12614ddaa8b3c77d,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.18.0-dev.1385+f20d3fbca",
     .dependencies = .{},
     .paths = .{
         "build.zig",

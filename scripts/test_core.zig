@@ -55,5 +55,5 @@ fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
     });
     errdefer child.kill(io);
     const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
+    if (!term.eql(.success)) std.process.exit(1);
 }
