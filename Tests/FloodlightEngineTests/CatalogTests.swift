@@ -96,9 +96,9 @@ struct CatalogTests {
             try Test.cancel("Finder is not installed at the standard path.")
         }
 
-        let suiteName = "FloodlightTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightCoreServicesTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -123,10 +123,10 @@ struct CatalogTests {
                 .contains { $0.fileURL == dockAgentURL }))
     }
 
-    @Test func blocklistExcludesApplicationFromImmediateAndIndexedResults() throws {
-        let suiteName = "FloodlightBlocklistCatalogTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func blocklistExcludesApplicationFromImmediateAndIndexedResults() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightBlocklistCatalogTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
 
         let blocklist = BlocklistStore(defaults: defaults)
         blocklist.block(name: "Clash")
@@ -149,9 +149,9 @@ struct CatalogTests {
     }
 
     @Test func blocklistExcludesApplicationFromTheIndexedPass() async throws {
-        let suiteName = "FloodlightBlocklistIndexedTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightBlocklistIndexedTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightBlocklistIndexedTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -177,10 +177,10 @@ struct CatalogTests {
         #expect(try await catalog.indexedItems(for: "clash").isEmpty)
     }
 
-    @Test func blocklistNameRulesMatchRegardlessOfCaseAndDiacritics() throws {
-        let suiteName = "FloodlightBlocklistFoldingTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func blocklistNameRulesMatchRegardlessOfCaseAndDiacritics() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightBlocklistFoldingTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
 
         let blocklist = BlocklistStore(defaults: defaults)
         blocklist.block(name: "CLÁSH")
@@ -207,9 +207,9 @@ struct CatalogTests {
             try Test.cancel("Safari is not installed at the standard path.")
         }
 
-        let suiteName = "FloodlightTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightCatalogTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -263,10 +263,10 @@ struct CatalogTests {
         #expect(camera.first?.subtitle == "Matches: camera")
     }
 
-    @Test func fastApplicationSearchDoesNotWaitForFFF() throws {
-        let suiteName = "FloodlightTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func fastApplicationSearchDoesNotWaitForFFF() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightFastCatalogTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -286,9 +286,9 @@ struct CatalogTests {
     }
 
     @Test func fastAndIndexedApplicationSearchAgreeOnScore() async throws {
-        let suiteName = "FloodlightScoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightScoreTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightScoreTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -324,10 +324,10 @@ struct CatalogTests {
     /// Someone types the start of the name they mean. Whatever else they open
     /// all day, the app they typed the start of comes first — a correction is
     /// what the ranking falls back to, never what it prefers.
-    @Test func aSaturatedTypoMatchStaysBelowAnUnlaunchedNamePrefixMatch() throws {
-        let suiteName = "FloodlightLearningPrefixTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func aSaturatedTypoMatchStaysBelowAnUnlaunchedNamePrefixMatch() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLearningPrefixTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightLearningPrefixTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -351,10 +351,10 @@ struct CatalogTests {
 
     /// The same rule one shape down: a word prefix is still something the
     /// person typed, so it outranks a correction however hot the correction is.
-    @Test func aSaturatedTypoMatchStaysBelowAnUnlaunchedWordPrefixMatch() throws {
-        let suiteName = "FloodlightLearningWordPrefixTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func aSaturatedTypoMatchStaysBelowAnUnlaunchedWordPrefixMatch() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLearningWordPrefixTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightLearningWordPrefixTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -376,10 +376,10 @@ struct CatalogTests {
 
     /// Learning is confined, not cancelled: among results that matched the
     /// same way it still decides the order, and visibly so.
-    @Test func applicationsThatMatchedTheSameWayAreOrderedByLaunchHistory() throws {
-        let suiteName = "FloodlightLearningSameShapeTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func applicationsThatMatchedTheSameWayAreOrderedByLaunchHistory() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLearningSameShapeTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightLearningSameShapeTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -406,9 +406,9 @@ struct CatalogTests {
     /// each identifier up on its own. They have to land on the same number, or
     /// rows reshuffle under the person's cursor as the slower pass arrives.
     @Test func bothPassesAgreeOnScoreForAnApplicationWithLaunchHistory() async throws {
-        let suiteName = "FloodlightLearningPassParityTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightLearningPassParityTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightLearningPassParityTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -477,9 +477,9 @@ struct CatalogTests {
     }
 
     @Test func applicationCatalogDiscardsRecalledCandidatesWithoutMatchEvidence() async throws {
-        let suiteName = "FloodlightZeroEvidenceTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightZeroEvidenceTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightZeroEvidenceTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -514,9 +514,9 @@ struct CatalogTests {
     }
 
     @Test func refreshTracksApplicationInstallRenameAndRemovalAfterStartup() async throws {
-        let suiteName = "FloodlightRefreshTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightRefreshTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightRefreshTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 
@@ -591,9 +591,9 @@ struct CatalogTests {
     }
 
     @Test func applicationRefreshIsSingleFlight() async throws {
-        let suiteName = "FloodlightSingleFlightTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightSingleFlightTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let supportURL = TemporaryDirectory.make(label: "FloodlightSingleFlightTests")
         defer { try? FileManager.default.removeItem(at: supportURL) }
 

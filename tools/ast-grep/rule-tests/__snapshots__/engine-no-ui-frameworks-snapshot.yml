@@ -1,10 +1,60 @@
 id: engine-no-ui-frameworks
 snapshots:
+  import AVFoundation:
+    labels:
+    - source: import AVFoundation
+      style: primary
+      start: 0
+      end: 19
+    - source: AVFoundation
+      style: secondary
+      start: 7
+      end: 19
+    - source: AVFoundation
+      style: secondary
+      start: 7
+      end: 19
   import AppKit:
     labels:
     - source: import AppKit
       style: primary
       start: 0
+      end: 13
+    - source: AppKit
+      style: secondary
+      start: 7
+      end: 13
+    - source: AppKit
+      style: secondary
+      start: 7
+      end: 13
+  import ApplicationServices:
+    labels:
+    - source: import ApplicationServices
+      style: primary
+      start: 0
+      end: 26
+    - source: ApplicationServices
+      style: secondary
+      start: 7
+      end: 26
+    - source: ApplicationServices
+      style: secondary
+      start: 7
+      end: 26
+  import Carbon:
+    labels:
+    - source: import Carbon
+      style: primary
+      start: 0
+      end: 13
+    - source: Carbon
+      style: secondary
+      start: 7
+      end: 13
+    - source: Carbon
+      style: secondary
+      start: 7
       end: 13
   import Cocoa:
     labels:
@@ -12,17 +62,111 @@ snapshots:
       style: primary
       start: 0
       end: 12
+    - source: Cocoa
+      style: secondary
+      start: 7
+      end: 12
+    - source: Cocoa
+      style: secondary
+      start: 7
+      end: 12
+  import CoreGraphics:
+    labels:
+    - source: import CoreGraphics
+      style: primary
+      start: 0
+      end: 19
+    - source: CoreGraphics
+      style: secondary
+      start: 7
+      end: 19
+    - source: CoreGraphics
+      style: secondary
+      start: 7
+      end: 19
+  import Floodlight:
+    labels:
+    - source: import Floodlight
+      style: primary
+      start: 0
+      end: 17
+    - source: Floodlight
+      style: secondary
+      start: 7
+      end: 17
+    - source: Floodlight
+      style: secondary
+      start: 7
+      end: 17
+  import ImageIO:
+    labels:
+    - source: import ImageIO
+      style: primary
+      start: 0
+      end: 14
+    - source: ImageIO
+      style: secondary
+      start: 7
+      end: 14
+    - source: ImageIO
+      style: secondary
+      start: 7
+      end: 14
+  import QuickLookThumbnailing:
+    labels:
+    - source: import QuickLookThumbnailing
+      style: primary
+      start: 0
+      end: 28
+    - source: QuickLookThumbnailing
+      style: secondary
+      start: 7
+      end: 28
+    - source: QuickLookThumbnailing
+      style: secondary
+      start: 7
+      end: 28
   import QuickLookUI:
     labels:
     - source: import QuickLookUI
       style: primary
       start: 0
       end: 18
+    - source: QuickLookUI
+      style: secondary
+      start: 7
+      end: 18
+    - source: QuickLookUI
+      style: secondary
+      start: 7
+      end: 18
+  import ServiceManagement:
+    labels:
+    - source: import ServiceManagement
+      style: primary
+      start: 0
+      end: 24
+    - source: ServiceManagement
+      style: secondary
+      start: 7
+      end: 24
+    - source: ServiceManagement
+      style: secondary
+      start: 7
+      end: 24
   import SwiftUI:
     labels:
     - source: import SwiftUI
       style: primary
       start: 0
+      end: 14
+    - source: SwiftUI
+      style: secondary
+      start: 7
+      end: 14
+    - source: SwiftUI
+      style: secondary
+      start: 7
       end: 14
   import UIKit:
     labels:
@@ -30,3 +174,25 @@ snapshots:
       style: primary
       start: 0
       end: 12
+    - source: UIKit
+      style: secondary
+      start: 7
+      end: 12
+    - source: UIKit
+      style: secondary
+      start: 7
+      end: 12
+  import struct CoreGraphics.CGFloat:
+    labels:
+    - source: import struct CoreGraphics.CGFloat
+      style: primary
+      start: 0
+      end: 34
+    - source: CoreGraphics
+      style: secondary
+      start: 14
+      end: 26
+    - source: CoreGraphics.CGFloat
+      style: secondary
+      start: 14
+      end: 34

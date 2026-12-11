@@ -1,4 +1,5 @@
 import AppKit
+import FloodlightTestSupport
 import Foundation
 import SwiftUI
 import Testing
@@ -413,10 +414,10 @@ final class OnboardingTests {
         )
     }
 
-    private var retainedDefaults: [RetainedDefaults] = []
+    private var retainedDefaults: [IsolatedDefaults] = []
 
     private func makeDefaults() throws -> (UserDefaults, String) {
-        let isolated = RetainedDefaults(prefix: "FloodlightOnboardingTests")
+        let isolated = IsolatedDefaults.make(label: "FloodlightOnboardingTests")
         retainedDefaults.append(isolated)
         return (isolated.defaults, isolated.suiteName)
     }
@@ -455,19 +456,5 @@ private final class OnboardingFlowSpy {
 
     func openSpotlightSettings() {
         spotlightSettingsOpenCount += 1
-    }
-}
-
-private final class RetainedDefaults {
-    let defaults: UserDefaults
-    let suiteName: String
-
-    init(prefix: String) {
-        suiteName = "\(prefix)-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
-    }
-
-    deinit {
-        defaults.removePersistentDomain(forName: suiteName)
     }
 }

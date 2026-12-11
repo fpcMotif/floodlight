@@ -21,3 +21,6 @@ Floodlight.xcodeproj/xcuserdata/
 
 # Local vendored checkouts (fff-swift etc.) that Package.swift does not reference.
 Vendor/
+
+# Ephemeral design and research scratchpad.
+.scratch

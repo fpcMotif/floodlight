@@ -479,7 +479,7 @@ enum SearchResultProjection {
         // otherwise prefer: it strips a leading U+FEFF as a byte-order mark,
         // and the Character walk this replaces kept it. `decoding:` copies
         // the bytes as they are, and they are whole scalars of valid UTF-8.
-        // swiftlint:disable:next optional_data_string_conversion
+        // swiftlint:disable:next optional_data_string_conversion - preserves leading U+FEFF bytes that String(bytes:encoding:) strips
         return String(decoding: collapsed, as: UTF8.self)
     }
 

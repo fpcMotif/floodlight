@@ -1,0 +1,7 @@
+id: tests-no-cross-target-testable
+valid:
+  - import FloodlightEngine
+  - "@testable import Floodlight"
+  - import FloodlightTestSupport
+invalid:
+  - "@testable import FloodlightEngine"

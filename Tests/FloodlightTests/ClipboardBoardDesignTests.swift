@@ -172,7 +172,7 @@ struct ClipboardBoardDesignTests {
 
         // Every chord shown must map to a real panel command.
         for action in actions where action.modifiers.contains(.command) {
-            let command = FloodlightPanelController.panelCommand(
+            let command = FloodlightPanelController.panelKeyCommand(
                 for: action.keyEquivalent,
                 shiftHeld: false
             )
@@ -308,6 +308,7 @@ struct ClipboardBoardDesignTests {
         context.actionsHandler = { opened += 1 }
         context.requestActions()
         #expect(opened == 1)
-        #expect(FloodlightPanelController.panelCommand(for: "k", shiftHeld: false) == .openActions)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "k", shiftHeld: false) == .openActions)
     }
 }

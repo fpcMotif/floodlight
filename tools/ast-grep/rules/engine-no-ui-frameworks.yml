@@ -2,20 +2,28 @@ id: engine-no-ui-frameworks
 language: Swift
 severity: error
 message: >-
-  FloodlightEngine must not import a UI framework — move the view code to
-  Sources/Floodlight and have it read the engine's results.
+  FloodlightEngine must not import UI, media, window-server, or shell modules —
+  move the platform/view integration to `Sources/Floodlight` and have it consume
+  the engine's plain value types.
 note: >-
-  The engine is the deep module: results, ranking, action execution. It stays
-  testable without a window server and reusable by anything that is not this
-  particular panel, and both of those stop being true the moment a view type
-  leaks in. If the engine needs to describe something visual, it vends data the
-  shell renders — `SearchItemKind.symbolName` is the shape to copy.
+  The engine is the deep module: results, ranking, classification, and persistence.
+  It stays testable without a window server and decoupled from the macOS shell,
+  and both of those stop being true the moment a UI, Carbon, Quartz, media,
+  Quick Look, login-item, or `Floodlight` target dependency leaks in. If the
+  engine needs to describe something visual, it vends data the shell renders —
+  `SearchItemKind.symbolName` is the shape to copy.
+
+  Bans `import` (including declaration-scoped and `@testable import`) of
+  `SwiftUI`, `AppKit`, `Cocoa`, `UIKit`, `QuickLookUI`, `ApplicationServices`,
+  `AVFoundation`, `Carbon`, `CoreGraphics`, `ImageIO`, `QuickLookThumbnailing`,
+  `ServiceManagement`, and `Floodlight` in `Sources/FloodlightEngine/**/*.swift`.
 files:
   - "Sources/FloodlightEngine/**/*.swift"
 rule:
-  any:
-    - pattern: import SwiftUI
-    - pattern: import AppKit
-    - pattern: import Cocoa
-    - pattern: import UIKit
-    - pattern: import QuickLookUI
+  kind: import_declaration
+  has:
+    kind: identifier
+    has:
+      kind: simple_identifier
+      nthChild: 1
+      regex: "^(SwiftUI|AppKit|Cocoa|UIKit|QuickLookUI|ApplicationServices|AVFoundation|Carbon|CoreGraphics|ImageIO|QuickLookThumbnailing|ServiceManagement|Floodlight)$"

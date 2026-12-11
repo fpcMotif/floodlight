@@ -1,0 +1,14 @@
+id: ui-no-tertiary-text
+valid:
+  - 'Text("Title").foregroundStyle(.primary)'
+  - 'Text("Subtitle").foregroundStyle(.secondary)'
+  - 'Text("Select an entry").foregroundStyle(FloodlightMetrics.placeholderStyle)'
+  - 'RoundedRectangle(cornerRadius: 8).fill(.tertiary)'
+  - 'let color = NSColor.tertiaryLabelColor'
+invalid:
+  - 'Text("Caption").foregroundStyle(.tertiary)'
+  - 'Image(systemName: "doc.text").foregroundStyle(.tertiary)'
+  - 'foregroundStyle(.tertiary)'
+  - 'Text("Caption").foregroundStyle(.tertiary, .quaternary)'
+  - 'Text("Caption").foregroundStyle(HierarchicalShapeStyle.tertiary)'
+  - 'let style = HierarchicalShapeStyle.tertiary'

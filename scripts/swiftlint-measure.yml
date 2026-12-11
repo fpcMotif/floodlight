@@ -36,3 +36,8 @@ cyclomatic_complexity:
 closure_body_length:
   warning: 1
   error: 1000000
+
+function_parameter_count:
+  warning: 1
+  error: 1000000
+  ignores_default_parameters: true

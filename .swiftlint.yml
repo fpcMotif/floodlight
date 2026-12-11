@@ -101,16 +101,17 @@ identifier_name:
 # anything reaches, naming the rule and the value to set. The list below is
 # documentation; the check is the enforcement.
 #
-#   file_length           658  Tests/FloodlightTests/SelectedResultActionPerformerTests.swift
-#   type_body_length      564  FFFIndexTests
-#   function_body_length  100  SourceSearchEngine.execute(token:query:immediate:)
-#   cyclomatic_complexity  11  that function, tied with ClipboardCaptureService.poll
-#   closure_body_length   108  OnboardingView.clipboardSection
+#   file_length              656  Tests/FloodlightTests/SelectedResultActionPerformerTests.swift
+#   type_body_length         564  FFFIndexTests
+#   function_body_length     100  SourceSearchEngine.execute(token:query:immediate:)
+#   cyclomatic_complexity     11  that function, tied with ClipboardCaptureService.poll
+#   closure_body_length      108  OnboardingView.clipboardSection
+#   function_parameter_count   5  guard against parameter-list data clumps
 #
 # --strict means the `warning` value IS the failure threshold; `error` is just
 # documentation of a number nothing should ever approach.
 file_length:
-  warning: 658
+  warning: 656
   error: 800
   ignore_comment_only_lines: true
 
@@ -130,6 +131,11 @@ cyclomatic_complexity:
 closure_body_length:
   warning: 108
   error: 150
+
+function_parameter_count:
+  warning: 5
+  error: 8
+  ignores_default_parameters: true
 
 # `nesting` counts nested *declarations* — a type inside a type, a function
 # inside a function. It says nothing about indentation: a body nested five

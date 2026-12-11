@@ -1,7 +1,7 @@
-import FloodlightEngine
 import FloodlightTestSupport
 import Foundation
 import Testing
+@testable import FloodlightEngine
 
 /// Keyword engines take arbitrary user text and hand it to two things that
 /// historically go wrong: a subprocess and a URL.

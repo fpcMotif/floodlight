@@ -39,22 +39,23 @@ struct FloodlightPanelStressTests {
         )))
     }
 
-    // MARK: - panelCommand
+    // MARK: - panelKeyCommand
 
-    @Test func panelCommandForEverySingleCharacter() {
+    @Test func panelKeyCommandForEverySingleCharacter() {
         // Every lowercase letter: c, d, l, r (no shift), y map to known commands;
         // everything else is unmatched.
         #expect(FloodlightPanelController
-            .panelCommand(for: "c", shiftHeld: false) == .copySelection)
+            .panelKeyCommand(for: "c", shiftHeld: false) == .copySelection)
         #expect(FloodlightPanelController
-            .panelCommand(for: "d", shiftHeld: false) == .deleteSelection)
-        #expect(FloodlightPanelController.panelCommand(for: "l", shiftHeld: false) == .chooseRoot)
+            .panelKeyCommand(for: "d", shiftHeld: false) == .deleteSelection)
         #expect(FloodlightPanelController
-            .panelCommand(for: "r", shiftHeld: false) == .revealSelection)
+            .panelKeyCommand(for: "l", shiftHeld: false) == .chooseRoot)
         #expect(FloodlightPanelController
-            .panelCommand(for: "y", shiftHeld: false) == .togglePreview)
+            .panelKeyCommand(for: "r", shiftHeld: false) == .revealSelection)
         #expect(FloodlightPanelController
-            .panelCommand(for: ".", shiftHeld: false) == .togglePin)
+            .panelKeyCommand(for: "y", shiftHeld: false) == .togglePreview)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: ".", shiftHeld: false) == .togglePin)
 
         let knownCommands: Set = ["c", "d", "k", "l", "r", "y"]
         for character in "abcdefghijklmnopqrstuvwxyz" {
@@ -63,33 +64,38 @@ struct FloodlightPanelStressTests {
                 continue
             }
             #expect(
-                FloodlightPanelController.panelCommand(for: ch, shiftHeld: false) == .unmatched,
+                FloodlightPanelController.panelKeyCommand(for: ch, shiftHeld: false) == .unmatched,
                 "expected unmatched for \(ch)"
             )
         }
     }
 
-    @Test func panelCommandForNil() {
-        #expect(FloodlightPanelController.panelCommand(for: nil, shiftHeld: false) == .unmatched)
+    @Test func panelKeyCommandForNil() {
+        #expect(FloodlightPanelController.panelKeyCommand(for: nil, shiftHeld: false) == .unmatched)
     }
 
-    @Test func panelCommandForMultiCharString() {
-        #expect(FloodlightPanelController.panelCommand(for: "cl", shiftHeld: false) == .unmatched)
-        #expect(FloodlightPanelController.panelCommand(for: "cc", shiftHeld: false) == .unmatched)
-    }
-
-    @Test func panelCommandForEmptyString() {
-        #expect(FloodlightPanelController.panelCommand(for: "", shiftHeld: false) == .unmatched)
-    }
-
-    @Test func panelCommandShiftOnlyAffectsR() {
-        #expect(FloodlightPanelController.panelCommand(for: "r", shiftHeld: true) == .rebuildIndex)
+    @Test func panelKeyCommandForMultiCharString() {
         #expect(FloodlightPanelController
-            .panelCommand(for: "r", shiftHeld: false) == .revealSelection)
+            .panelKeyCommand(for: "cl", shiftHeld: false) == .unmatched)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "cc", shiftHeld: false) == .unmatched)
+    }
+
+    @Test func panelKeyCommandForEmptyString() {
+        #expect(FloodlightPanelController.panelKeyCommand(for: "", shiftHeld: false) == .unmatched)
+    }
+
+    @Test func panelKeyCommandShiftOnlyAffectsR() {
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "r", shiftHeld: true) == .rebuildIndex)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "r", shiftHeld: false) == .revealSelection)
         // Shift is ignored for other commands.
-        #expect(FloodlightPanelController.panelCommand(for: "c", shiftHeld: true) == .copySelection)
-        #expect(FloodlightPanelController.panelCommand(for: "l", shiftHeld: true) == .chooseRoot)
-        #expect(FloodlightPanelController.panelCommand(for: "y", shiftHeld: true) == .togglePreview)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "c", shiftHeld: true) == .copySelection)
+        #expect(FloodlightPanelController.panelKeyCommand(for: "l", shiftHeld: true) == .chooseRoot)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "y", shiftHeld: true) == .togglePreview)
     }
 
     // MARK: - commandDigit
@@ -190,20 +196,20 @@ struct FloodlightPanelStressTests {
         #expect(editor.selectedRange() == NSRange(location: 0, length: 9))
     }
 
-    // MARK: - PanelCommand equality & hashability
+    // MARK: - PanelKeyCommand equality & hashability
 
-    @Test func panelCommandEquality() {
-        #expect(FloodlightPanelController.PanelCommand.copySelection == .copySelection)
-        #expect(FloodlightPanelController.PanelCommand.chooseRoot == .chooseRoot)
-        #expect(FloodlightPanelController.PanelCommand.rebuildIndex == .rebuildIndex)
-        #expect(FloodlightPanelController.PanelCommand.revealSelection == .revealSelection)
-        #expect(FloodlightPanelController.PanelCommand.togglePreview == .togglePreview)
-        #expect(FloodlightPanelController.PanelCommand.unmatched == .unmatched)
-        #expect(FloodlightPanelController.PanelCommand.copySelection != .unmatched)
+    @Test func panelKeyCommandEquality() {
+        #expect(FloodlightPanelController.PanelKeyCommand.copySelection == .copySelection)
+        #expect(FloodlightPanelController.PanelKeyCommand.chooseRoot == .chooseRoot)
+        #expect(FloodlightPanelController.PanelKeyCommand.rebuildIndex == .rebuildIndex)
+        #expect(FloodlightPanelController.PanelKeyCommand.revealSelection == .revealSelection)
+        #expect(FloodlightPanelController.PanelKeyCommand.togglePreview == .togglePreview)
+        #expect(FloodlightPanelController.PanelKeyCommand.unmatched == .unmatched)
+        #expect(FloodlightPanelController.PanelKeyCommand.copySelection != .unmatched)
     }
 
-    @Test func panelCommandHashability() {
-        let set: Set<FloodlightPanelController.PanelCommand> = [
+    @Test func panelKeyCommandHashability() {
+        let set: Set<FloodlightPanelController.PanelKeyCommand> = [
             .copySelection,
             .chooseRoot,
             .rebuildIndex,

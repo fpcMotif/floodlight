@@ -1,0 +1,38 @@
+id: tests-no-tautological-assertion
+snapshots:
+  '#expect(item.id != item.id, "unexpected")':
+    labels:
+    - source: '#expect(item.id != item.id, "unexpected")'
+      style: primary
+      start: 0
+      end: 41
+  '#expect(item.title == item.title, "must match")':
+    labels:
+    - source: '#expect(item.title == item.title, "must match")'
+      style: primary
+      start: 0
+      end: 47
+  '#expect(value != value)':
+    labels:
+    - source: '#expect(value != value)'
+      style: primary
+      start: 0
+      end: 23
+  '#expect(value == value)':
+    labels:
+    - source: '#expect(value == value)'
+      style: primary
+      start: 0
+      end: 23
+  XCTAssertEqual(item.id, item.id, "same id"):
+    labels:
+    - source: XCTAssertEqual(item.id, item.id, "same id")
+      style: primary
+      start: 0
+      end: 43
+  XCTAssertEqual(score, score):
+    labels:
+    - source: XCTAssertEqual(score, score)
+      style: primary
+      start: 0
+      end: 28

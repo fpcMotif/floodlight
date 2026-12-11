@@ -1,0 +1,25 @@
+id: tests-no-tautological-assertion
+language: Swift
+severity: error
+message: >-
+  Tautological self-comparison in test assertion — compare the expression under
+  test against an independently constructed expected value.
+note: >-
+  `#expect(x == x)` and `XCTAssertEqual(x, x)` pass for every value (save NaN)
+  without exercising an invariant, and `#expect(x != x)` can never describe a
+  meaningful domain expectation. When testing `Equatable` round-tripping,
+  construct two distinct values (for example via `init(rawValue:)` or a helper)
+  rather than comparing the exact same AST expression to itself.
+
+  Matches `#expect($X == $X)`, `#expect($X != $X)`, and `XCTAssertEqual($X, $X)`
+  (with or without trailing failure-message arguments) across `Tests/**/*.swift`.
+files:
+  - "Tests/**/*.swift"
+rule:
+  any:
+    - pattern: "#expect($X == $X)"
+    - pattern: "#expect($X == $X, $$$REST)"
+    - pattern: "#expect($X != $X)"
+    - pattern: "#expect($X != $X, $$$REST)"
+    - pattern: XCTAssertEqual($X, $X)
+    - pattern: XCTAssertEqual($X, $X, $$$REST)

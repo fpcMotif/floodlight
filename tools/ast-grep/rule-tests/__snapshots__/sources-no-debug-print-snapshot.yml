@@ -1,0 +1,44 @@
+id: sources-no-debug-print
+snapshots:
+  Swift.debugPrint(state):
+    labels:
+    - source: Swift.debugPrint(state)
+      style: primary
+      start: 0
+      end: 23
+  Swift.dump(item):
+    labels:
+    - source: Swift.dump(item)
+      style: primary
+      start: 0
+      end: 16
+  Swift.print("trace"):
+    labels:
+    - source: Swift.print("trace")
+      style: primary
+      start: 0
+      end: 20
+  debugPrint(error):
+    labels:
+    - source: debugPrint(error)
+      style: primary
+      start: 0
+      end: 17
+  'dump(results, name: "results")':
+    labels:
+    - source: 'dump(results, name: "results")'
+      style: primary
+      start: 0
+      end: 30
+  'print("a", "b", terminator: "")':
+    labels:
+    - source: 'print("a", "b", terminator: "")'
+      style: primary
+      start: 0
+      end: 31
+  'print("query: \(query)")':
+    labels:
+    - source: 'print("query: \(query)")'
+      style: primary
+      start: 0
+      end: 24

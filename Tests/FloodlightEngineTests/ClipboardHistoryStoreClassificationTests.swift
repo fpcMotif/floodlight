@@ -209,6 +209,40 @@ struct ClipboardHistoryStoreClassificationTests {
         #expect(store.search(query: "xy").isEmpty)
     }
 
+    @Test func ftsUpdateTriggerIsColumnScopedSoPinAndUnpinTouchOnlyOneRow() throws {
+        let (dbURL, cleanup) = try TemporaryDirectory.makeClipboardDatabase()
+        defer { cleanup() }
+        let entryID: String
+        do {
+            let store = try ClipboardHistoryStore(databaseURL: dbURL)
+            entryID = try #require(store.record(text: "Trigram indexed payload")).id
+        }
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        let handle = try #require(db)
+        defer { sqlite3_close(handle) }
+
+        let triggerSQL = try #require(triggerDefinition(db: handle, name: "clipboard_entries_au"))
+        #expect(triggerSQL.contains("AFTER UPDATE OF text, kind, image_width, image_height"))
+
+        let beforePin = sqlite3_total_changes(handle)
+        try executeUpdate(
+            db: handle,
+            sql: "UPDATE clipboard_entries SET pinned_at = 1700000000.0 WHERE id = ?;",
+            id: entryID
+        )
+        #expect(sqlite3_total_changes(handle) - beforePin == 1)
+
+        let beforeUnpin = sqlite3_total_changes(handle)
+        try executeUpdate(
+            db: handle,
+            sql: "UPDATE clipboard_entries SET pinned_at = NULL WHERE id = ?;",
+            id: entryID
+        )
+        #expect(sqlite3_total_changes(handle) - beforeUnpin == 1)
+    }
+
     // MARK: - Raw database helpers
 
     /// `[kind, detail]` as stored, or `nil` when the row has no stored
@@ -250,6 +284,36 @@ struct ClipboardHistoryStoreClassificationTests {
                     message: String(cString: sqlite3_errmsg(db))
                 )
             }
+        }
+    }
+
+    private func triggerDefinition(db: OpaquePointer, name: String) -> String? {
+        let sql = "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        ClipboardHistorySQLite.bindText(stmt, index: 1, value: name)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return ClipboardHistorySQLite.readText(stmt, index: 0)
+    }
+
+    private func executeUpdate(db: OpaquePointer, sql: String, id: String) throws {
+        var stmt: OpaquePointer?
+        let prep = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prep == SQLITE_OK else {
+            throw ClipboardHistorySQLite.Failure(
+                code: prep,
+                message: String(cString: sqlite3_errmsg(db))
+            )
+        }
+        defer { sqlite3_finalize(stmt) }
+        ClipboardHistorySQLite.bindText(stmt, index: 1, value: id)
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_DONE else {
+            throw ClipboardHistorySQLite.Failure(
+                code: step,
+                message: String(cString: sqlite3_errmsg(db))
+            )
         }
     }
 }

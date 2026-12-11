@@ -1,0 +1,106 @@
+id: projection-stays-pure
+snapshots:
+  Task { await refresh() }:
+    labels:
+    - source: Task
+      style: primary
+      start: 0
+      end: 4
+  import AppKit:
+    labels:
+    - source: import AppKit
+      style: primary
+      start: 0
+      end: 13
+  import SwiftUI:
+    labels:
+    - source: import SwiftUI
+      style: primary
+      start: 0
+      end: 14
+  'let body = try? String(contentsOfFile: path, encoding: .utf8)':
+    labels:
+    - source: 'String(contentsOfFile: path, encoding: .utf8)'
+      style: primary
+      start: 16
+      end: 61
+    - source: String
+      style: secondary
+      start: 16
+      end: 22
+    - source: contentsOfFile
+      style: secondary
+      start: 23
+      end: 37
+  'let bytes = try? Data(contentsOf: url)':
+    labels:
+    - source: 'Data(contentsOf: url)'
+      style: primary
+      start: 17
+      end: 38
+    - source: Data
+      style: secondary
+      start: 17
+      end: 21
+    - source: contentsOf
+      style: secondary
+      start: 22
+      end: 32
+  'let exists = FileManager.default.fileExists(atPath: path)':
+    labels:
+    - source: FileManager
+      style: primary
+      start: 13
+      end: 24
+  let kind = ClipboardTextContent.classify(text):
+    labels:
+    - source: ClipboardTextContent.classify
+      style: primary
+      start: 11
+      end: 40
+  'let ns = try? NSString(contentsOfURL: url, encoding: NSUTF8StringEncoding)':
+    labels:
+    - source: 'NSString(contentsOfURL: url, encoding: NSUTF8StringEncoding)'
+      style: primary
+      start: 14
+      end: 74
+    - source: NSString
+      style: secondary
+      start: 14
+      end: 22
+    - source: contentsOfURL
+      style: secondary
+      start: 23
+      end: 36
+  'let obj = try? JSONSerialization.jsonObject(with: data)':
+    labels:
+    - source: JSONSerialization
+      style: primary
+      start: 15
+      end: 32
+  'let raw = NSData(contentsOf: url)':
+    labels:
+    - source: 'NSData(contentsOf: url)'
+      style: primary
+      start: 10
+      end: 33
+    - source: NSData
+      style: secondary
+      start: 10
+      end: 16
+    - source: contentsOf
+      style: secondary
+      start: 17
+      end: 27
+  'let value = UserDefaults.standard.string(forKey: "k")':
+    labels:
+    - source: UserDefaults
+      style: primary
+      start: 12
+      end: 24
+  'let workspace: NSWorkspace = .shared':
+    labels:
+    - source: NSWorkspace
+      style: primary
+      start: 15
+      end: 26

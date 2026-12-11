@@ -1,25 +1,24 @@
+import FloodlightTestSupport
 import Foundation
 import os
 import Testing
 @testable import FloodlightEngine
 
 struct BlocklistStoreTests {
-    @Test func newlyCreatedStoreIsEmptyByDefault() throws {
-        let suiteName = "BlocklistStoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func newlyCreatedStoreIsEmptyByDefault() {
+        let isolated = IsolatedDefaults.make(label: "BlocklistStoreTests")
+        defer { withExtendedLifetime(isolated) {} }
 
-        let store = BlocklistStore(defaults: defaults)
+        let store = BlocklistStore(defaults: isolated.defaults)
         #expect(store.rules.isEmpty)
         #expect(!store.isBlocked(name: "Claude", id: "application:/Applications/Claude.app"))
     }
 
-    @Test func blockedNameExcludesCaseInsensitively() throws {
-        let suiteName = "BlocklistStoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func blockedNameExcludesCaseInsensitively() {
+        let isolated = IsolatedDefaults.make(label: "BlocklistStoreTests")
+        defer { withExtendedLifetime(isolated) {} }
 
-        let store = BlocklistStore(defaults: defaults)
+        let store = BlocklistStore(defaults: isolated.defaults)
         store.block(name: "Clash")
 
         #expect(store.isBlocked(name: "Clash", id: "application:/Applications/Clash.app"))
@@ -28,12 +27,11 @@ struct BlocklistStoreTests {
         #expect(!store.isBlocked(name: "Claude", id: "application:/Applications/Claude.app"))
     }
 
-    @Test func blockedIDExcludesExactIdentifier() throws {
-        let suiteName = "BlocklistStoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func blockedIDExcludesExactIdentifier() {
+        let isolated = IsolatedDefaults.make(label: "BlocklistStoreTests")
+        defer { withExtendedLifetime(isolated) {} }
 
-        let store = BlocklistStore(defaults: defaults)
+        let store = BlocklistStore(defaults: isolated.defaults)
         let targetID = "application:/Applications/Utilities/Helper.app"
         store.block(id: targetID)
 
@@ -41,12 +39,11 @@ struct BlocklistStoreTests {
         #expect(!store.isBlocked(name: "Helper", id: "application:/Applications/Helper.app"))
     }
 
-    @Test func unblockingRestoresSearchability() throws {
-        let suiteName = "BlocklistStoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func unblockingRestoresSearchability() {
+        let isolated = IsolatedDefaults.make(label: "BlocklistStoreTests")
+        defer { withExtendedLifetime(isolated) {} }
 
-        let store = BlocklistStore(defaults: defaults)
+        let store = BlocklistStore(defaults: isolated.defaults)
         store.block(name: "Clash")
         #expect(store.isBlocked(name: "Clash", id: "application:/Applications/Clash.app"))
 
@@ -54,16 +51,15 @@ struct BlocklistStoreTests {
         #expect(!store.isBlocked(name: "Clash", id: "application:/Applications/Clash.app"))
     }
 
-    @Test func blocklistPersistsAcrossInstances() throws {
-        let suiteName = "BlocklistStoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func blocklistPersistsAcrossInstances() {
+        let isolated = IsolatedDefaults.make(label: "BlocklistStoreTests")
+        defer { withExtendedLifetime(isolated) {} }
 
-        let store1 = BlocklistStore(defaults: defaults)
+        let store1 = BlocklistStore(defaults: isolated.defaults)
         store1.block(name: "Clash")
         store1.block(id: "application:/Applications/Noise.app")
 
-        let store2 = BlocklistStore(defaults: defaults)
+        let store2 = BlocklistStore(defaults: isolated.defaults)
         #expect(store2.isBlocked(name: "Clash", id: "application:/Applications/Clash.app"))
         #expect(store2.isBlocked(name: "Noise", id: "application:/Applications/Noise.app"))
     }

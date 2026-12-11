@@ -18,10 +18,7 @@ func projectResults(
     indexed: [SearchItem],
     apps: [SearchItem],
     system: [SearchItem],
-    keywordRegistry: KeywordEngineRegistry = KeywordEngineRegistry(
-        engines: KeywordEngineCatalog.all,
-        defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
-    )
+    keywordRegistry: KeywordEngineRegistry = .builtIn
 ) -> [SearchItem] {
     SearchResultProjection.project(
         .local(.init(

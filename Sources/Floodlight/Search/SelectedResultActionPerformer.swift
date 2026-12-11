@@ -138,6 +138,9 @@ struct AppKitSelectedResultActionEffects: SelectedResultActionEffects {
     }
 }
 
+/// Isolates pasteboard writes, Launch Services opens, assistant launches, and
+/// selection-learning writes behind narrow injected seams so `SearchCoordinator`
+/// owns only session state and publication without coupling to AppKit side effects.
 @MainActor
 final class SelectedResultActionPerformer {
     typealias TrackSelection = @Sendable (

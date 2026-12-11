@@ -6,17 +6,10 @@ import XCTest
 
 final class SearchPerformanceTests: XCTestCase {
     func testFastApplicationSearchPerformanceBudget() {
-        let suiteName = "FloodlightPerformanceTests-\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            XCTFail("Could not create isolated defaults")
-            return
-        }
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
+        let isolated = IsolatedDefaults.make(label: "FloodlightPerformanceTests")
 
         let catalog = ApplicationCatalog(
-            recentStore: RecentStore(defaults: defaults)
+            recentStore: RecentStore(defaults: isolated.defaults)
         )
         let queries = [
             "a",
@@ -55,21 +48,14 @@ final class SearchPerformanceTests: XCTestCase {
     }
 
     func testFastApplicationSearchWithPopulatedBlocklistPerformanceBudget() {
-        let suiteName = "FloodlightPerformanceTests-\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            XCTFail("Could not create isolated defaults")
-            return
-        }
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
+        let isolated = IsolatedDefaults.make(label: "FloodlightPerformanceTests")
 
-        let blocklist = BlocklistStore(defaults: defaults)
+        let blocklist = BlocklistStore(defaults: isolated.defaults)
         blocklist.block(name: "Chess")
         blocklist.block(id: "application:/Applications/Xcode.app")
 
         let catalog = ApplicationCatalog(
-            recentStore: RecentStore(defaults: defaults),
+            recentStore: RecentStore(defaults: isolated.defaults),
             blocklistStore: blocklist
         )
         let queries = [
@@ -299,12 +285,15 @@ final class SearchPerformanceTests: XCTestCase {
         }
 
         let scanMilliseconds = median(samples)
+        let fileSource = FFFFileSource(index: index, rootURL: root)
+        let matchedItems = try await fileSource.indexedItems(for: "fixture", limit: 10)
         print(
             "FLOODLIGHT_BENCH expanded_fff_scan_ms="
                 + String(format: "%.3f", scanMilliseconds)
                 + " indexed_files=\(indexedFiles)"
         )
         XCTAssertEqual(indexedFiles, 2_500)
+        XCTAssertEqual(matchedItems.count, 10)
     }
 
     private func measure(

@@ -609,7 +609,7 @@ struct SearchViewRenderingTests {
         // An unknown symbol name renders as an empty tile — the row looks
         // broken rather than merely plain, so the catalog's names are
         // pinned against NSImage's resolver.
-        for engine in KeywordEngineCatalog.all {
+        for engine in KeywordEngineRegistry.builtIn.engineSymbols {
             #expect(
                 NSImage(systemSymbolName: engine.symbolName, accessibilityDescription: nil) != nil,
                 "\(engine.id)'s symbolName must be a real SF Symbol"

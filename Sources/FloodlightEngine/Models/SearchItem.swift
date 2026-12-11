@@ -324,7 +324,7 @@ extension IndexedSearchItem {
         isDirectory && url.pathExtension.caseInsensitiveCompare("app") == .orderedSame
     }
 
-    package func makeSearchItem() -> SearchItem {
+    func makeSearchItem() -> SearchItem {
         let kind: SearchItemKind
         let title: String
         if isApplicationBundle {

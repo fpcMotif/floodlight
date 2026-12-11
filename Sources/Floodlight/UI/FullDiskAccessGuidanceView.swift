@@ -62,7 +62,7 @@ package struct FullDiskAccessGuidanceView: View {
 
                 Text("Or click + in System Settings and choose \(appName)")
                     .font(.system(size: 10.5, weight: .regular))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
 
         case .granted:
@@ -109,7 +109,7 @@ package struct FullDiskAccessGuidanceView: View {
 
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

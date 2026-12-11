@@ -677,10 +677,7 @@ final class SearchCoordinatorIntegrationTests: SearchCoordinatorIntegrationTestC
             indexed: [],
             apps: [],
             system: [],
-            keywordRegistry: KeywordEngineRegistry(
-                engines: KeywordEngineCatalog.all,
-                defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
-            )
+            keywordRegistry: .builtIn
         ).first { $0.id == "keyword-engine:claude" })
     }
 

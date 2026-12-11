@@ -20,12 +20,20 @@ enum RootPicker {
         return panel.url
     }
 
-    /// Presents the chooser and, if the user picks a folder, re-roots `model`
-    /// to it. The one call both of the shell's picker sites want.
-    @discardableResult
-    static func chooseAndApply(to model: SearchCoordinator) -> URL? {
-        guard let selectedURL = choose(currentRoot: model.rootURL) else { return nil }
+    /// Presents the chooser and starts committing the picked folder on `model`.
+    static func chooseAndApply(to model: SearchCoordinator) {
+        guard let selectedURL = choose(currentRoot: model.rootURL) else { return }
         model.changeRoot(to: selectedURL)
-        return selectedURL
+    }
+
+    /// Presents the chooser and resolves to the committed `rootURL` only after
+    /// `model.applyRoot` returns `true` (ADR 0007).
+    static func chooseAndApplyCommitted(to model: SearchCoordinator) async -> URL? {
+        await applyPickedRoot(choose(currentRoot: model.rootURL), to: model)
+    }
+
+    static func applyPickedRoot(_ selectedURL: URL?, to model: SearchCoordinator) async -> URL? {
+        guard let selectedURL, await model.applyRoot(selectedURL) else { return nil }
+        return model.rootURL
     }
 }

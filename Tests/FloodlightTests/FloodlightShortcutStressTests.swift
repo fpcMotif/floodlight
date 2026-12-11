@@ -1,10 +1,13 @@
 import AppKit
 import Carbon
+import FloodlightTestSupport
 import Foundation
 import Testing
 @testable import Floodlight
 
 struct FloodlightShortcutStressTests {
+    private let isolatedDefaults = IsolatedDefaults.make(label: "FloodlightShortcutStressTests")
+
     // MARK: - action choice sets
 
     @Test func summonActionOffersCommandThenOptionSpaceWithCommandSpaceDefault() {
@@ -153,7 +156,7 @@ struct FloodlightShortcutStressTests {
     // MARK: - Hashable
 
     @Test func hashableEquality() {
-        #expect(FloodlightShortcut.commandSpace == FloodlightShortcut.commandSpace)
+        #expect(FloodlightShortcut(rawValue: "commandSpace") == FloodlightShortcut.commandSpace)
         #expect(FloodlightShortcut.commandSpace != FloodlightShortcut.optionSpace)
         let set = Set(FloodlightShortcut.allCases)
         #expect(set.count == FloodlightShortcut.allCases.count)
@@ -162,8 +165,7 @@ struct FloodlightShortcutStressTests {
     // MARK: - Helpers
 
     private func makeDefaults() throws -> (UserDefaults, String) {
-        let suiteName = "FloodlightShortcutStressTests-\(UUID().uuidString)"
-        return try (#require(UserDefaults(suiteName: suiteName)), suiteName)
+        (isolatedDefaults.defaults, isolatedDefaults.suiteName)
     }
 }
 

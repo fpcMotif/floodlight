@@ -1,0 +1,50 @@
+id: ui-no-tertiary-text
+language: Swift
+severity: error
+message: >-
+  SwiftUI text hierarchy in `Sources/Floodlight/UI` uses `.primary` and
+  `.secondary` — switch to `.secondary`, or use
+  `FloodlightMetrics.placeholderStyle` for genuine placeholders and empty states.
+note: >-
+  `.tertiary` drops below legible contrast on translucent materials and dark
+  wells when used as a third tier of body/metadata copy. Regular UI copy and
+  chrome stay on `.primary` and `.secondary`; genuine placeholder and
+  empty-state labels route through `FloodlightMetrics.placeholderStyle` so the
+  single semantic exception is explicit at the call site.
+
+  Matches `.foregroundStyle(.tertiary)` (explicit receiver or implicit `self`,
+  including multi-argument `foregroundStyle` overloads) and any reference to
+  `HierarchicalShapeStyle.tertiary`. Non-text fills such as `.fill(.tertiary)`
+  and AppKit's `NSColor.tertiaryLabelColor` inside `FloodlightTextField` do not
+  trip this rule.
+files:
+  - "Sources/Floodlight/UI/**/*.swift"
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            any:
+              - kind: simple_identifier
+                regex: "^foregroundStyle$"
+              - kind: navigation_expression
+                has:
+                  field: suffix
+                  kind: navigation_suffix
+                  has:
+                    field: suffix
+                    kind: simple_identifier
+                    regex: "^foregroundStyle$"
+        - has:
+            kind: call_suffix
+            has:
+              kind: value_arguments
+              has:
+                kind: value_argument
+                has:
+                  kind: prefix_expression
+                  has:
+                    field: target
+                    kind: simple_identifier
+                    regex: "^tertiary$"
+    - pattern: HierarchicalShapeStyle.tertiary

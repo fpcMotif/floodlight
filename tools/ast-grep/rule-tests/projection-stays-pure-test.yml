@@ -1,0 +1,20 @@
+id: projection-stays-pure
+valid:
+  - 'import FloodlightEngine'
+  - 'import Foundation'
+  - 'output.append(contentsOf: candidates)'
+  - 'let title = String(decoding: bytes, as: UTF8.self)'
+  - 'let kind = entry.classifiedKind'
+invalid:
+  - 'import AppKit'
+  - 'import SwiftUI'
+  - 'let exists = FileManager.default.fileExists(atPath: path)'
+  - 'let workspace: NSWorkspace = .shared'
+  - 'let value = UserDefaults.standard.string(forKey: "k")'
+  - 'let obj = try? JSONSerialization.jsonObject(with: data)'
+  - 'let kind = ClipboardTextContent.classify(text)'
+  - 'Task { await refresh() }'
+  - 'let bytes = try? Data(contentsOf: url)'
+  - 'let body = try? String(contentsOfFile: path, encoding: .utf8)'
+  - 'let raw = NSData(contentsOf: url)'
+  - 'let ns = try? NSString(contentsOfURL: url, encoding: NSUTF8StringEncoding)'

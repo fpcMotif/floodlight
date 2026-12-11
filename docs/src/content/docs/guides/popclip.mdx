@@ -4,7 +4,8 @@ description: Reach Floodlight's keyword search engines from any selected text, w
 ---
 
 Floodlight's [keyword search engines](../search/#keyword-search-engines) —
-Twitter/X, YouTube, Ask Codex, Ask Claude — are deliberately built from the
+Google, Wikipedia, GitHub, Stack Overflow, Twitter/X, YouTube, Ask Codex,
+Ask Claude — are deliberately built from the
 same shape [PopClip](https://pilotmoon.com/popclip/) extensions already use:
 a title, a keyword-free destination, and either a URL or a local command.
 That means PopClip doesn't need to talk to Floodlight at all. Selecting text
@@ -40,6 +41,30 @@ schema has moved on from what's shown here:
     <array>
         <dict>
             <key>Title</key>
+            <string>Search Google</string>
+            <key>Url</key>
+            <string>https://www.google.com/search?q=***</string>
+        </dict>
+        <dict>
+            <key>Title</key>
+            <string>Search Wikipedia</string>
+            <key>Url</key>
+            <string>https://en.wikipedia.org/wiki/Special:Search?search=***</string>
+        </dict>
+        <dict>
+            <key>Title</key>
+            <string>Search GitHub</string>
+            <key>Url</key>
+            <string>https://github.com/search?q=***</string>
+        </dict>
+        <dict>
+            <key>Title</key>
+            <string>Search Stack Overflow</string>
+            <key>Url</key>
+            <string>https://stackoverflow.com/search?q=***</string>
+        </dict>
+        <dict>
+            <key>Title</key>
             <string>Search Twitter/X</string>
             <key>Url</key>
             <string>https://x.com/search?q=***</string>
@@ -72,12 +97,12 @@ The two shell scripts sit alongside `Config.plist` in the same
 
 ```sh title="ask-claude.sh"
 #!/bin/sh
-claude -p "$POPCLIP_TEXT"
+claude -p -- "$POPCLIP_TEXT"
 ```
 
 ```sh title="ask-codex.sh"
 #!/bin/sh
-codex exec "$POPCLIP_TEXT"
+codex exec -- "$POPCLIP_TEXT"
 ```
 
 Make both scripts executable (`chmod +x ask-claude.sh ask-codex.sh`), then

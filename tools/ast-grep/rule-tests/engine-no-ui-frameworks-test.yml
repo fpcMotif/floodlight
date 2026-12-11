@@ -3,6 +3,8 @@ valid:
   - import Foundation
   - import os
   - import FFFKit
+  - import CryptoKit
+  - import SQLite3
   # `SwiftUI` as an identifier is not an import of it.
   - let note = "SwiftUI renders this"
   - func appKitBridge() {}
@@ -12,3 +14,12 @@ invalid:
   - import Cocoa
   - import UIKit
   - import QuickLookUI
+  - import ApplicationServices
+  - import AVFoundation
+  - import Carbon
+  - import CoreGraphics
+  - import struct CoreGraphics.CGFloat
+  - import ImageIO
+  - import QuickLookThumbnailing
+  - import ServiceManagement
+  - import Floodlight

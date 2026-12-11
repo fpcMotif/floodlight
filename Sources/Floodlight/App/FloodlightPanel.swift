@@ -368,7 +368,7 @@ final class FloodlightPanelController {
             return true
         }
 
-        switch Self.panelCommand(
+        switch Self.panelKeyCommand(
             for: characters,
             shiftHeld: modifiers.contains(.shift)
         ) {
@@ -397,7 +397,7 @@ final class FloodlightPanelController {
         return true
     }
 
-    enum PanelCommand: Hashable, Sendable {
+    enum PanelKeyCommand: Hashable, Sendable {
         case copySelection
         case chooseRoot
         case rebuildIndex
@@ -409,7 +409,7 @@ final class FloodlightPanelController {
         case unmatched
     }
 
-    static func panelCommand(for characters: String?, shiftHeld: Bool) -> PanelCommand {
+    static func panelKeyCommand(for characters: String?, shiftHeld: Bool) -> PanelKeyCommand {
         switch characters {
         case "c":
             .copySelection

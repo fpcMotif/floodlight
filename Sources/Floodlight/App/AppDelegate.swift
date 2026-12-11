@@ -395,7 +395,7 @@ extension AppDelegate: ApplicationPresentationEffects {
             },
             chooseScope: { [weak self] in
                 guard let self else { return nil }
-                return RootPicker.chooseAndApply(to: model)
+                return await RootPicker.chooseAndApplyCommitted(to: model)
             },
             onFinished: onFinished,
             onDismissed: onDismissed

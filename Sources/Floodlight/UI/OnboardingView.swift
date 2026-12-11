@@ -210,7 +210,7 @@ struct OnboardingView: View {
 
                 Text("Drag Floodlight into System Settings, or click Grant access.")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 12)
             }
@@ -534,7 +534,7 @@ private struct ShortcutPreview: View {
             KeyCap(symbol: shortcut.modifierSymbol, width: 54)
             Text("+")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             KeyCap(symbol: shortcut.keyLabel, width: 112)
         }
     }

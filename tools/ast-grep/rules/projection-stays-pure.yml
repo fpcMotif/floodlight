@@ -1,0 +1,42 @@
+id: projection-stays-pure
+language: Swift
+severity: error
+message: >-
+  `SearchResultProjection` must remain a pure synchronous value projection —
+  pre-compute UI, filesystem, defaults, pasteboard, classification, and async
+  inputs upstream and pass plain values into `project(...)`.
+note: >-
+  `SearchResultProjection` turns engine snapshots and session state into the
+  atomic `SearchResultPublication` (ADR 0002). Keeping it free of UI frameworks,
+  filesystem/defaults/workspace singletons, JSON parsing, clipboard
+  re-classification (ADR 0009), tasks, and disk-reading initializers guarantees
+  every projection pass is deterministic, side-effect-free, and fast enough to
+  run synchronously on every publication.
+
+  Bans `import AppKit`, `import SwiftUI`, `FileManager`, `NSWorkspace`,
+  `UserDefaults`, `JSONSerialization`, `ClipboardTextContent.classify`, `Task`,
+  and `Data`/`String`/`NSData`/`NSString` `(contentsOf:...)` initializers in
+  `SearchResultProjection.swift`. Collection operations such as
+  `output.append(contentsOf:)` and pure byte decoding such as
+  `String(decoding:as:)` do not trip this rule.
+files:
+  - "Sources/Floodlight/Search/SearchResultProjection.swift"
+rule:
+  any:
+    - pattern: import AppKit
+    - pattern: import SwiftUI
+    - kind: simple_identifier
+      regex: "^(FileManager|NSWorkspace|UserDefaults|JSONSerialization|Task)$"
+    - kind: type_identifier
+      regex: "^(FileManager|NSWorkspace|UserDefaults|JSONSerialization|Task)$"
+    - pattern: ClipboardTextContent.classify
+    - all:
+        - kind: call_expression
+        - has:
+            kind: simple_identifier
+            regex: "^(Data|String|NSData|NSString)$"
+        - has:
+            stopBy:
+              kind: call_expression
+            kind: value_argument_label
+            regex: "^(contentsOf|contentsOfFile|contentsOfURL)$"

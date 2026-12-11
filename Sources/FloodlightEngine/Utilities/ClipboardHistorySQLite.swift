@@ -308,7 +308,7 @@ enum ClipboardHistorySQLite {
         // otherwise prefer: it treats a leading U+FEFF as a byte-order mark and
         // strips it, so a clipboard entry that is exactly a zero-width no-break
         // space comes back empty. `decoding:` copies the bytes as they are.
-        // swiftlint:disable:next optional_data_string_conversion
+        // swiftlint:disable:next optional_data_string_conversion - preserves leading U+FEFF bytes that String(bytes:encoding:) strips
         return String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
     }
 

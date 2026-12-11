@@ -1,0 +1,32 @@
+id: clipboard-classify-once
+language: Swift
+severity: error
+message: >-
+  Clipboard text is classified once at capture/storage time (ADR 0009) — read
+  the stored `ClipboardEntry` classification metadata instead of calling
+  `ClipboardTextContent.classify` or `JSONSerialization` again.
+note: >-
+  Re-running `ClipboardTextContent.classify` or `JSONSerialization` during
+  projection, search, or rendering repeats potentially megabyte-scale parsing on
+  every keystroke and risks disagreeing with the stored entry kind. Only
+  `ClipboardTextContent.swift`, `ClipboardEntry.swift`, and
+  `ClipboardHistorySQLite.swift` may classify raw text or invoke
+  `JSONSerialization`; every downstream consumer reads the persisted fields on
+  `ClipboardEntry`.
+
+  Bans `ClipboardTextContent.classify` and `JSONSerialization` across
+  `Sources/**/*.swift` outside those three files. Reading `ClipboardTextContent`
+  enum cases (such as `.link` or `.code`) does not trip this rule.
+files:
+  - "Sources/**/*.swift"
+ignores:
+  - "Sources/FloodlightEngine/Utilities/ClipboardTextContent.swift"
+  - "Sources/FloodlightEngine/Utilities/ClipboardEntry.swift"
+  - "Sources/FloodlightEngine/Utilities/ClipboardHistorySQLite.swift"
+rule:
+  any:
+    - pattern: ClipboardTextContent.classify
+    - kind: simple_identifier
+      regex: "^JSONSerialization$"
+    - kind: type_identifier
+      regex: "^JSONSerialization$"

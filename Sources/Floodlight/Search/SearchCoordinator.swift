@@ -106,7 +106,11 @@ final class SearchCoordinator {
     @ObservationIgnored
     private var keywordRegistry: KeywordEngineRegistry
     @ObservationIgnored
-    private var searchTask: Task<Void, Never>?
+    private let defaults: UserDefaults
+    @ObservationIgnored
+    private var scopeChangeGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var executionTask: Task<Void, Never>?
     @ObservationIgnored
     private var startupTask: Task<Void, Never>?
     @ObservationIgnored
@@ -117,8 +121,9 @@ final class SearchCoordinator {
         sourceSearch: any SourceSearching,
         recentStore: RecentStore,
         blocklistStore: BlocklistStore = BlocklistStore(),
-        clipboardSearch: ClipboardSearch = ClipboardSearch(store: ClipboardHistoryStore.inMemory()),
+        clipboardSearch: ClipboardSearch = .inMemory(),
         rootURL: URL,
+        defaults: UserDefaults = .standard,
         assistantRunner: any AssistantProcessRunning = AssistantProcessRunner(),
         runningApplicationActivator: any RunningApplicationActivating =
             WorkspaceRunningApplicationActivator(),
@@ -130,6 +135,7 @@ final class SearchCoordinator {
         self.blocklistStore = blocklistStore
         self.clipboardSearch = clipboardSearch
         self.rootURL = rootURL
+        self.defaults = defaults
         self.assistantRunner = assistantRunner
         pathCache = PathResolutionCache(resolver: pathResolver)
         self.onDismiss = onDismiss
@@ -186,12 +192,13 @@ final class SearchCoordinator {
     /// panel (#66).
     convenience init(
         clipboardSearch: ClipboardSearch,
+        defaults: UserDefaults = .standard,
         assistantRunner: any AssistantProcessRunning = AssistantProcessRunner(),
         actionEffects: any SelectedResultActionEffects = AppKitSelectedResultActionEffects(),
         onDismiss: @escaping @MainActor () -> Void
     ) {
         let fileManager = FileManager.default
-        let savedRoot = UserDefaults.standard.string(forKey: "index-root")
+        let savedRoot = defaults.string(forKey: "index-root")
         let defaultRoot = fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent("Downloads", isDirectory: true)
         let initialRoot = savedRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -231,6 +238,7 @@ final class SearchCoordinator {
             blocklistStore: blocklistStore,
             clipboardSearch: clipboardSearch,
             rootURL: initialRoot,
+            defaults: defaults,
             assistantRunner: assistantRunner,
             actionEffects: actionEffects,
             onDismiss: onDismiss
@@ -238,7 +246,7 @@ final class SearchCoordinator {
     }
 
     deinit {
-        searchTask?.cancel()
+        executionTask?.cancel()
         startupTask?.cancel()
     }
 
@@ -278,8 +286,8 @@ final class SearchCoordinator {
     }
 
     func reset() {
-        searchTask?.cancel()
-        searchTask = nil
+        executionTask?.cancel()
+        executionTask = nil
         assistantRunSession.cancel()
         mode = .local
         isResetting = true
@@ -501,14 +509,24 @@ final class SearchCoordinator {
 
     func changeRoot(to url: URL) {
         Task {
-            do {
-                try await sourceSearch.changeScope(to: url)
-                rootURL = url.standardizedFileURL
-                UserDefaults.standard.set(rootURL.path, forKey: "index-root")
-                await reresolvePathForCommittedScope()
-            } catch {
-                NSLog("Floodlight search-scope update failed: %@", error.localizedDescription)
-            }
+            await applyRoot(url)
+        }
+    }
+
+    @discardableResult
+    func applyRoot(_ url: URL) async -> Bool {
+        scopeChangeGeneration &+= 1
+        let requestGeneration = scopeChangeGeneration
+        do {
+            try await sourceSearch.changeScope(to: url)
+            guard requestGeneration == scopeChangeGeneration else { return false }
+            rootURL = url.standardizedFileURL
+            defaults.set(rootURL.path, forKey: "index-root")
+            await reresolvePathForCommittedScope()
+            return true
+        } catch {
+            NSLog("Floodlight search-scope update failed: %@", error.localizedDescription)
+            return false
         }
     }
 
@@ -518,24 +536,24 @@ final class SearchCoordinator {
 
     private func scheduleSearch(immediate: Bool = false) {
         if case let .web(context) = mode {
-            searchTask?.cancel()
-            searchTask = nil
+            executionTask?.cancel()
+            executionTask = nil
             publishWebModeResults(context: context)
             return
         }
 
         if case .clipboard = mode {
-            searchTask?.cancel()
-            searchTask = nil
+            executionTask?.cancel()
+            executionTask = nil
             publishClipboardModeResults()
             return
         }
 
         let requestQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        searchTask?.cancel()
+        executionTask?.cancel()
 
         guard !requestQuery.isEmpty else {
-            searchTask = nil
+            executionTask = nil
             publication = idleLocalPublication()
             return
         }
@@ -564,7 +582,7 @@ final class SearchCoordinator {
         )
         let scopeRoot = rootURL
         let previousCache = pathCache
-        searchTask = Task { @MainActor [weak self] in
+        executionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled else { return }
             // The path lookup and the Source Search pass start together and
@@ -617,8 +635,8 @@ final class SearchCoordinator {
     /// index is touched — and any in-flight pass is cancelled so it can't
     /// land its results over the engine rows.
     private func publishWebModeResults(context: SearchMode.WebContext) {
-        searchTask?.cancel()
-        searchTask = nil
+        executionTask?.cancel()
+        executionTask = nil
         publication = SearchResultProjection.project(
             .web(.init(
                 query: query.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -691,8 +709,8 @@ fileprivate extension SearchCoordinator {
         selectedFilter: SearchResultFilter? = nil,
         selection: SearchResultSelection? = nil
     ) {
-        searchTask?.cancel()
-        searchTask = nil
+        executionTask?.cancel()
+        executionTask = nil
         publication = clipboardSearch.publication(
             query: query,
             selectedFilter: selectedFilter ?? self.selectedFilter,
