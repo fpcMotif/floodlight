@@ -338,10 +338,7 @@ struct SearchCoordinatorTests {
             indexed: [],
             apps: [],
             system: [],
-            keywordRegistry: KeywordEngineRegistry(
-                engines: KeywordEngineCatalog.all.filter { $0.id != "claude" },
-                defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
-            )
+            keywordRegistry: KeywordEngineRegistry.builtIn.excluding(id: "claude")
         )
 
         #expect(!results.contains { $0.id == "keyword-engine:claude" })
@@ -442,6 +439,46 @@ struct SearchCoordinatorTests {
         try await waitUntil { await runner.cancelledCount == 1 }
     }
 
+    @Test func resetCancelsAndClearsAnInFlightAssistantRun() async throws {
+        let runner = FakeAssistantProcessRunner(availableCommands: ["claude"])
+        let coordinator = makeSearchCoordinatorWithInertPresentation(assistantRunner: runner)
+        let item = try makeClaudeAskItem(coordinator)
+
+        coordinator.query = "claude explain this function"
+        coordinator.activate(item)
+        #expect(coordinator.assistantRun == AssistantRun(itemID: item.id, state: .running))
+        try await waitUntil { await runner.hasPendingRun }
+
+        coordinator.reset()
+
+        #expect(coordinator.assistantRun == nil)
+        #expect(coordinator.assistantAnswerState(for: item) == nil)
+        try await waitUntil { await runner.cancelledCount == 1 }
+    }
+
+    @Test func movingSelectionPreservesAnAssistantRunOnItsOriginatingRow() async throws {
+        let runner = FakeAssistantProcessRunner(availableCommands: ["claude"])
+        let coordinator = makeSearchCoordinatorWithInertPresentation(assistantRunner: runner)
+        let item = try makeClaudeAskItem(coordinator)
+        let otherRow = makeApplication(name: "Xcode", score: 1_000)
+
+        coordinator.activate(item)
+        #expect(coordinator.assistantRun == AssistantRun(itemID: item.id, state: .running))
+
+        coordinator.select(otherRow)
+        coordinator.moveSelection(by: 1)
+        #expect(coordinator.assistantRun == AssistantRun(itemID: item.id, state: .running))
+        #expect(coordinator.assistantAnswerState(for: item) == .running)
+        #expect(coordinator.assistantAnswerState(for: otherRow) == nil)
+
+        await runner.complete(with: .success("Still attached to its ask row."))
+        try await waitUntil {
+            coordinator
+                .assistantAnswerState(for: item) == .answered("Still attached to its ask row.")
+        }
+        #expect(coordinator.assistantAnswerState(for: otherRow) == nil)
+    }
+
     /// Builds the "Ask Claude" row directly through Result Projection — the
     /// coordinator's live pipeline only includes it once `start()` resolves
     /// availability, which these tests don't drive (that's covered by
@@ -452,10 +489,7 @@ struct SearchCoordinatorTests {
             indexed: [],
             apps: [],
             system: [],
-            keywordRegistry: KeywordEngineRegistry(
-                engines: KeywordEngineCatalog.all,
-                defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
-            )
+            keywordRegistry: .builtIn
         )
         return try #require(results.first { $0.id == "keyword-engine:claude" })
     }

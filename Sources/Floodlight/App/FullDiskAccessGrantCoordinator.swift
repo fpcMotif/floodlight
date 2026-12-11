@@ -29,7 +29,35 @@ package final class FullDiskAccessGrantCoordinator {
     private var pollTimer: Timer?
     private var dismissTask: Task<Void, Never>?
     private var panel: FullDiskAccessGuidancePanel?
+    private var lastAnchoredInputs: AnchoredInputs?
     private var notificationObservers: [NSObjectProtocol] = []
+
+    private struct AnchoredInputs {
+        let targetRect: NSRect?
+        let parentRect: NSRect?
+
+        func shouldReanchor(for next: AnchoredInputs) -> Bool {
+            Self.rectMovedBeyondThreshold(from: targetRect, to: next.targetRect)
+                || Self.rectMovedBeyondThreshold(from: parentRect, to: next.parentRect)
+        }
+
+        private static func rectMovedBeyondThreshold(from lhs: NSRect?, to rhs: NSRect?) -> Bool {
+            switch (lhs, rhs) {
+            case (.none, .none):
+                return false
+            case (.some, .none), (.none, .some):
+                return true
+            case let (.some(first), .some(second)):
+                if abs(first.origin.x - second.origin.x) > 4
+                    || abs(first.origin.y - second.origin.y) > 4
+                {
+                    return true
+                }
+                return abs(first.size.width - second.size.width) > 4
+                    || abs(first.size.height - second.size.height) > 4
+            }
+        }
+    }
 
     package init(
         openSettings: @escaping () -> Void = {
@@ -98,9 +126,17 @@ package final class FullDiskAccessGrantCoordinator {
         }
 
         if autoPresentPanel, let panel {
-            let targetRect = targetWindowLocator()
-            let parentRect = parentWindowProvider?()
-            panel.updateAnchorFrame(targetRect: targetRect, parentRect: parentRect)
+            let nextInputs = AnchoredInputs(
+                targetRect: targetWindowLocator(),
+                parentRect: parentWindowProvider?()
+            )
+            if lastAnchoredInputs?.shouldReanchor(for: nextInputs) ?? true {
+                lastAnchoredInputs = nextInputs
+                panel.updateAnchorFrame(
+                    targetRect: nextInputs.targetRect,
+                    parentRect: nextInputs.parentRect
+                )
+            }
         }
     }
 
@@ -108,6 +144,7 @@ package final class FullDiskAccessGrantCoordinator {
         stopPolling()
         panel?.close()
         panel = nil
+        lastAnchoredInputs = nil
         phase = .dismissed
         onDismissed()
     }
@@ -180,6 +217,7 @@ package final class FullDiskAccessGrantCoordinator {
         }
         let targetRect = targetWindowLocator()
         let parentRect = parentWindowProvider?()
+        lastAnchoredInputs = AnchoredInputs(targetRect: targetRect, parentRect: parentRect)
         panel?.show(targetRect: targetRect, parentRect: parentRect)
     }
 

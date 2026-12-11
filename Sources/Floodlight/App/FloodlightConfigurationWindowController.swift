@@ -26,10 +26,10 @@ enum FloodlightConfigurationPresentation {
 @MainActor
 final class FloodlightConfigurationWindowController: NSWindowController, NSWindowDelegate {
     private let presentation: FloodlightConfigurationPresentation
-    private let session: OnboardingSession
+    let session: OnboardingSession
     private let flow: OnboardingFlowState
     private let setLaunchAtLogin: (Bool) -> String?
-    private let chooseScope: () -> URL?
+    private let chooseScope: () async -> URL?
     private let onFinished: () -> Void
     private let onDismissed: () -> Void
 
@@ -46,7 +46,7 @@ final class FloodlightConfigurationWindowController: NSWindowController, NSWindo
         selectShortcut: @escaping (GlobalHotKeyAction, FloodlightShortcut)
             -> GlobalHotKeyReplacementOutcome,
         setLaunchAtLogin: @escaping (Bool) -> String?,
-        chooseScope: @escaping () -> URL?,
+        chooseScope: @escaping () async -> URL?,
         onFinished: @escaping () -> Void,
         onDismissed: @escaping () -> Void
     ) {
@@ -101,7 +101,9 @@ final class FloodlightConfigurationWindowController: NSWindowController, NSWindo
                 self?.flow.handleClipboardShortcutSelection($0)
             },
             onSetLaunchAtLogin: { [weak self] in self?.handleLaunchAtLogin($0) },
-            onChooseScope: { [weak self] in self?.handleChooseScope() },
+            onChooseScope: { [weak self] in
+                Task { await self?.handleChooseScope() }
+            },
             onOpenSpotlightSettings: { [weak self] in
                 self?.flow.beginSpotlightReplacement()
             },
@@ -150,9 +152,9 @@ final class FloodlightConfigurationWindowController: NSWindowController, NSWindo
         }
     }
 
-    private func handleChooseScope() {
-        guard let selectedURL = chooseScope() else { return }
-        session.rootURL = selectedURL.standardizedFileURL
+    func handleChooseScope() async {
+        guard let committedURL = await chooseScope() else { return }
+        session.rootURL = committedURL.standardizedFileURL
     }
 
     func finish() {

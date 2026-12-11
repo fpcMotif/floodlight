@@ -1,7 +1,7 @@
 import AppKit
 
 /// Seam over `NSWorkspace`'s running-application lookup, so
-/// `SearchCoordinator`'s fast path for already-open applications is
+/// `SelectedResultActionPerformer`'s fast path for already-open applications is
 /// testable without touching AppKit or launching anything for real.
 @MainActor
 protocol RunningApplicationActivating {

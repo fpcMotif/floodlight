@@ -1,0 +1,158 @@
+id: ui-no-tertiary-text
+snapshots:
+  'Image(systemName: "doc.text").foregroundStyle(.tertiary)':
+    labels:
+    - source: 'Image(systemName: "doc.text").foregroundStyle(.tertiary)'
+      style: primary
+      start: 0
+      end: 56
+    - source: foregroundStyle
+      style: secondary
+      start: 30
+      end: 45
+    - source: .foregroundStyle
+      style: secondary
+      start: 29
+      end: 45
+    - source: 'Image(systemName: "doc.text").foregroundStyle'
+      style: secondary
+      start: 0
+      end: 45
+    - source: tertiary
+      style: secondary
+      start: 47
+      end: 55
+    - source: .tertiary
+      style: secondary
+      start: 46
+      end: 55
+    - source: .tertiary
+      style: secondary
+      start: 46
+      end: 55
+    - source: (.tertiary)
+      style: secondary
+      start: 45
+      end: 56
+    - source: (.tertiary)
+      style: secondary
+      start: 45
+      end: 56
+  Text("Caption").foregroundStyle(.tertiary):
+    labels:
+    - source: Text("Caption").foregroundStyle(.tertiary)
+      style: primary
+      start: 0
+      end: 42
+    - source: foregroundStyle
+      style: secondary
+      start: 16
+      end: 31
+    - source: .foregroundStyle
+      style: secondary
+      start: 15
+      end: 31
+    - source: Text("Caption").foregroundStyle
+      style: secondary
+      start: 0
+      end: 31
+    - source: tertiary
+      style: secondary
+      start: 33
+      end: 41
+    - source: .tertiary
+      style: secondary
+      start: 32
+      end: 41
+    - source: .tertiary
+      style: secondary
+      start: 32
+      end: 41
+    - source: (.tertiary)
+      style: secondary
+      start: 31
+      end: 42
+    - source: (.tertiary)
+      style: secondary
+      start: 31
+      end: 42
+  Text("Caption").foregroundStyle(.tertiary, .quaternary):
+    labels:
+    - source: Text("Caption").foregroundStyle(.tertiary, .quaternary)
+      style: primary
+      start: 0
+      end: 55
+    - source: foregroundStyle
+      style: secondary
+      start: 16
+      end: 31
+    - source: .foregroundStyle
+      style: secondary
+      start: 15
+      end: 31
+    - source: Text("Caption").foregroundStyle
+      style: secondary
+      start: 0
+      end: 31
+    - source: tertiary
+      style: secondary
+      start: 33
+      end: 41
+    - source: .tertiary
+      style: secondary
+      start: 32
+      end: 41
+    - source: .tertiary
+      style: secondary
+      start: 32
+      end: 41
+    - source: (.tertiary, .quaternary)
+      style: secondary
+      start: 31
+      end: 55
+    - source: (.tertiary, .quaternary)
+      style: secondary
+      start: 31
+      end: 55
+  Text("Caption").foregroundStyle(HierarchicalShapeStyle.tertiary):
+    labels:
+    - source: HierarchicalShapeStyle.tertiary
+      style: primary
+      start: 32
+      end: 63
+  foregroundStyle(.tertiary):
+    labels:
+    - source: foregroundStyle(.tertiary)
+      style: primary
+      start: 0
+      end: 26
+    - source: foregroundStyle
+      style: secondary
+      start: 0
+      end: 15
+    - source: tertiary
+      style: secondary
+      start: 17
+      end: 25
+    - source: .tertiary
+      style: secondary
+      start: 16
+      end: 25
+    - source: .tertiary
+      style: secondary
+      start: 16
+      end: 25
+    - source: (.tertiary)
+      style: secondary
+      start: 15
+      end: 26
+    - source: (.tertiary)
+      style: secondary
+      start: 15
+      end: 26
+  let style = HierarchicalShapeStyle.tertiary:
+    labels:
+    - source: HierarchicalShapeStyle.tertiary
+      style: primary
+      start: 12
+      end: 43

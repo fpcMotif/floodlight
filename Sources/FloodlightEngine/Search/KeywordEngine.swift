@@ -159,8 +159,8 @@ package struct KeywordEngine: Sendable, Identifiable {
 }
 
 /// The resolved destinations Keyword-Addressed Search may use right now.
-/// Callers ask this value domain questions instead of sharing its engine
-/// arrays and keyword lookup representation.
+/// Kept as an immutable value swapped atomically on `@MainActor` after startup
+/// CLI probing so per-keystroke projection and Tab transitions need no actor hop.
 package struct KeywordEngineRegistry: Sendable {
     package struct WebModeAddress: Equatable, Sendable {
         package let engineID: String
@@ -168,6 +168,14 @@ package struct KeywordEngineRegistry: Sendable {
         package let remainder: String
     }
 
+    // periphery:ignore - Shell test fixture preserving internal KeywordEngineCatalog.all.
+    package static let builtIn = KeywordEngineRegistry(
+        engines: KeywordEngineCatalog.all,
+        defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
+    )
+
+    // periphery:ignore - Backing storage for shell test seams engineSymbols and excluding(id:).
+    private let orderedEngines: [KeywordEngine]
     private let keywordLookup: [String: KeywordEngine]
     private let webKeywordLookup: [String: KeywordEngine]
     private let webEngines: [KeywordEngine]
@@ -190,6 +198,7 @@ package struct KeywordEngineRegistry: Sendable {
             preconditionFailure("The default keyword engine must be a web destination")
         }
 
+        orderedEngines = engines
         var keywordLookup: [String: KeywordEngine] = [:]
         var webKeywordLookup: [String: KeywordEngine] = [:]
         keywordLookup.reserveCapacity(engines.reduce(into: 0) { count, engine in
@@ -220,6 +229,19 @@ package struct KeywordEngineRegistry: Sendable {
 
     package var defaultWebEngineID: String {
         defaultWebEngine.id
+    }
+
+    // periphery:ignore - Pins shipping SF Symbol names in SearchViewRenderingTests without exposing KeywordEngineCatalog.all.
+    package var engineSymbols: [(id: String, symbolName: String)] {
+        orderedEngines.map { ($0.id, $0.symbolName) }
+    }
+
+    // periphery:ignore - Shell test helper exercising unavailable-CLI fallback without exposing KeywordEngineCatalog.all.
+    package func excluding(id: String) -> KeywordEngineRegistry {
+        KeywordEngineRegistry(
+            engines: orderedEngines.filter { $0.id != id },
+            defaultWebEngineID: defaultWebEngine.id
+        )
     }
 
     package func addressedResult(for query: String) -> SearchItem? {
@@ -356,7 +378,7 @@ package struct KeywordEngineRegistry: Sendable {
 package enum KeywordEngineCatalog {
     /// The engine a resolved registry uses when nothing explicitly addresses
     /// another web destination.
-    package static let defaultEngine = KeywordEngine(
+    static let defaultEngine = KeywordEngine(
         id: "google",
         title: "Search Google",
         name: "Google",
@@ -366,7 +388,7 @@ package enum KeywordEngineCatalog {
         destination: .webSearch(urlTemplate: "https://www.google.com/search?q={query}")
     )
 
-    package static let all: [KeywordEngine] = [
+    static let all: [KeywordEngine] = [
         defaultEngine,
         KeywordEngine(
             id: "wikipedia",

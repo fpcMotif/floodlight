@@ -1,3 +1,4 @@
+import FloodlightTestSupport
 import Foundation
 import Testing
 @testable import FloodlightEngine
@@ -446,6 +447,109 @@ struct KeywordEngineTests {
     @Test func searchURLForAnAssistantEngineIsNil() throws {
         let claude = try #require(KeywordEngineCatalog.all.first { $0.id == "claude" })
         #expect(claude.searchURL(for: "anything") == nil)
+    }
+
+    @Test func registryMaintainsFirstClaimAndWebModeConsistencyAcrossArbitraryTables() throws {
+        let keywordGen = Gen.element(of: ["g", "!g", "yt", "wiki", "claude", "codex", "go", "!go"])
+        let remainderGen = Gen<String>.string(
+            alphabet: Array("abcdefghijklmnopqrstuvwxyz0123456789"),
+            length: 1...12
+        )
+        let enginePool: [KeywordEngine] = KeywordEngineCatalog.all + [
+            KeywordEngine(
+                id: "dup-web",
+                title: "Search Dup",
+                name: "Dup",
+                tint: .blue,
+                keywords: ["claude", "go"],
+                kind: .web,
+                destination: .webSearch(urlTemplate: "https://dup.example/?q={query}")
+            ),
+        ]
+        let tableGen = Gen.array(of: Gen.element(of: enginePool), count: 1...6)
+
+        try checkProperty(
+            "registry first-claim, web-mode filtering, and tab completion agree across tables",
+            tableGen,
+            keywordGen,
+            remainderGen,
+            runs: 250
+        ) { sampled, keyword, remainder in
+            Self.registryHoldsInvariants(sampled: sampled, keyword: keyword, remainder: remainder)
+        }
+    }
+
+    @Test func popClipGuideStaysInSyncWithEveryBuiltInKeywordEngine() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let guideURL = projectRoot.appendingPathComponent(
+            "docs/src/content/docs/guides/popclip.mdx"
+        )
+        let guide = try String(contentsOf: guideURL, encoding: .utf8)
+
+        #expect(KeywordEngineCatalog.all.count == 8)
+        for engine in KeywordEngineCatalog.all {
+            #expect(
+                guide.contains("<string>\(engine.title)</string>"),
+                "popclip.mdx must list \(engine.title)"
+            )
+            switch engine.destination {
+            case let .webSearch(urlTemplate):
+                let expectedURL = urlTemplate.replacingOccurrences(of: "{query}", with: "***")
+                #expect(
+                    guide.contains("<string>\(expectedURL)</string>"),
+                    "popclip.mdx must carry \(engine.id)'s URL template"
+                )
+            case let .assistant(command, baseArguments):
+                let flags = baseArguments.joined(separator: " ")
+                let expectedInvocation = "\(command) \(flags) -- \"$POPCLIP_TEXT\""
+                #expect(
+                    guide.contains(expectedInvocation),
+                    "popclip.mdx must invoke \(engine.id) with -- before \"$POPCLIP_TEXT\""
+                )
+            }
+        }
+    }
+
+    private static func registryHoldsInvariants(
+        sampled: [KeywordEngine],
+        keyword: String,
+        remainder: String
+    ) -> Bool {
+        var seenIDs: Set<String> = []
+        var engines = sampled.filter { seenIDs.insert($0.id).inserted }
+        if !engines.contains(where: { $0.id == KeywordEngineCatalog.defaultEngine.id }) {
+            engines.insert(KeywordEngineCatalog.defaultEngine, at: 0)
+        }
+        let registry = KeywordEngineRegistry(
+            engines: engines,
+            defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
+        )
+        let query = "\(keyword.uppercased())   \(remainder) "
+        let expectedAny = engines.first {
+            $0.keywords.contains { $0.caseInsensitiveCompare(keyword) == .orderedSame }
+        }
+        let expectedWeb = engines.first {
+            $0.kind == .web
+                && $0.keywords.contains { $0.caseInsensitiveCompare(keyword) == .orderedSame }
+        }
+        guard registry.addressedResult(for: query)?.id == expectedAny?.rowID else { return false }
+        guard registry.webModeAddress(for: query)?.engineID == expectedWeb?.id else { return false }
+
+        let webEngines = engines.filter { $0.kind == .web }
+        let activeID = expectedWeb?.id ?? KeywordEngineCatalog.defaultEngine.id
+        let webRows = registry.webModeResults(for: remainder, activeEngineID: activeID)
+        guard webRows.count == webEngines.count else { return false }
+        guard webRows.first?.id == "web-mode:\(activeID)" else { return false }
+
+        let tabHint = expectedAny.flatMap { registry.tabCompletionTitle(
+            for: query,
+            resultID: $0.rowID
+        ) }
+        let expectedHint = expectedAny?.kind == .web ? expectedAny?.title : nil
+        return tabHint == expectedHint
     }
 }
 

@@ -1,10 +1,13 @@
 import AppKit
+import FloodlightTestSupport
 import Foundation
 import Testing
 @testable import Floodlight
 
 @MainActor
 struct OnboardingSessionStressTests {
+    private let isolatedDefaults = IsolatedDefaults.make(label: "OnboardingSessionStressTests")
+
     // MARK: - session initialization
 
     @Test func sessionInitializationSetsProperties() throws {
@@ -273,7 +276,6 @@ struct OnboardingSessionStressTests {
     // MARK: - Helpers
 
     private func makeDefaults() throws -> (UserDefaults, String) {
-        let suiteName = "OnboardingSessionStressTests-\(UUID().uuidString)"
-        return try (#require(UserDefaults(suiteName: suiteName)), suiteName)
+        (isolatedDefaults.defaults, isolatedDefaults.suiteName)
     }
 }

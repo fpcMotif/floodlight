@@ -1,4 +1,3 @@
-import AppKit
 import FloodlightEngine
 import SwiftUI
 
@@ -44,19 +43,19 @@ struct SearchView: View {
                     LinearGradient(
                         colors: colorScheme == .dark
                             ? [
-                                .white.opacity(0.35),
-                                .white.opacity(0.12),
-                                .white.opacity(0.06),
+                                .white.opacity(FloodlightMetrics.slabDarkTopStrokeOpacity),
+                                .white.opacity(FloodlightMetrics.slabMidStrokeOpacity),
+                                .white.opacity(FloodlightMetrics.slabBottomStrokeOpacity),
                             ]
                             : [
-                                .white.opacity(0.8),
-                                .black.opacity(0.12),
-                                .black.opacity(0.06),
+                                .white.opacity(FloodlightMetrics.slabLightTopStrokeOpacity),
+                                .black.opacity(FloodlightMetrics.slabMidStrokeOpacity),
+                                .black.opacity(FloodlightMetrics.slabBottomStrokeOpacity),
                             ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.5
+                    lineWidth: FloodlightMetrics.slabStrokeWidth
                 )
             }
         }
@@ -68,7 +67,7 @@ private struct SearchBar: View {
     @State private var isClearButtonHovered = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: FloodlightMetrics.searchBarSpacing) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: FloodlightMetrics.searchIconSize, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
@@ -117,7 +116,7 @@ private struct SearchBar: View {
                     transaction.disablesAnimations = true
                 }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, FloodlightMetrics.searchBarHorizontalPadding)
         .frame(height: FloodlightMetrics.searchHeight, alignment: .center)
         // No background in any mode (#94): the row's surface is the shared
         // glass slab, so the bar is the same capsule whichever mode the
@@ -146,7 +145,10 @@ private struct SearchBar: View {
                         width: FloodlightMetrics.clearButtonSize,
                         height: FloodlightMetrics.clearButtonSize
                     )
-                    .frame(width: 24, height: 24)
+                    .frame(
+                        width: FloodlightMetrics.clearButtonHitSize,
+                        height: FloodlightMetrics.clearButtonHitSize
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -173,24 +175,12 @@ private struct WebModeToken: View {
 
     var body: some View {
         Image(systemName: engine.symbolName)
-            .font(.system(size: 12, weight: .semibold))
+            .font(FloodlightMetrics.Typography.modeToken)
             .foregroundStyle(engine.tint.color)
-            .frame(width: 26, height: 26)
+            .frame(width: FloodlightMetrics.modeTokenSize, height: FloodlightMetrics.modeTokenSize)
             .modifier(FloodlightChipSurface(isSelected: true))
             .accessibilityElement(children: .combine)
             .accessibilityLabel(engine.name)
-    }
-}
-
-private struct ClipboardModeToken: View {
-    var body: some View {
-        Image(systemName: "doc.on.clipboard")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
-            .frame(width: 26, height: 26)
-            .modifier(FloodlightChipSurface(isSelected: true))
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Clipboard")
     }
 }
 
@@ -212,7 +202,7 @@ private struct SearchResultsSection: View {
                 boardContext: boardContext
             )
         } else if !model.query.isEmpty {
-            Divider().opacity(0.45)
+            Divider().opacity(FloodlightMetrics.clipboardDividerOpacity)
             // Web mode publishes no filter options — rendering the bar
             // anyway leaves an empty strip between the field and the
             // rows. Its height goes to the results, so the panel never
@@ -246,102 +236,11 @@ private struct SearchResultsSection: View {
     }
 }
 
-/// The board body (#57 review): filter bar, list/inspector, footer
-/// divider, and footer sit on one opaque "well" — a solid fill with a
-/// hairline inside stroke, inset from the panel's glass on its leading,
-/// trailing, and bottom edges only, so its top edge reads as the seam
-/// between the glass field above and the solid board below.
-///
-/// The list and the filter bar are the session's rows and intents, so they
-/// keep the coordinator; the inspector and the footer's affordances read
-/// what Clipboard Search publishes about the selection.
-private struct ClipboardWell: View {
-    let model: SearchCoordinator
-    let clipboardSearch: ClipboardSearch
-    let boardContext: ClipboardBoardContext
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if showsFilterBar {
-                SearchFilterBar(model: model)
-            }
-            content
-                .frame(height: contentHeight)
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(wellShape)
-        .overlay(
-            wellShape.strokeBorder(
-                Color.primary.opacity(FloodlightMetrics.clipboardWellStrokeOpacity),
-                lineWidth: 1
-            )
-        )
-        .padding(.leading, FloodlightMetrics.clipboardWellInset)
-        .padding(.trailing, FloodlightMetrics.clipboardWellInset)
-        .padding(.bottom, FloodlightMetrics.clipboardWellInset)
-    }
-
-    private var showsFilterBar: Bool {
-        !model.filterOptions.isEmpty
-    }
-
-    /// The board has no divider under the search row to subtract — it
-    /// subtracts the well's own bottom inset instead, since that space also
-    /// sits outside the content this height is sized for.
-    private var contentHeight: CGFloat {
-        FloodlightMetrics.panelHeight(hasQuery: true, isClipboardMode: true)
-            - FloodlightMetrics.searchHeight
-            - FloodlightMetrics.clipboardWellInset
-            - (showsFilterBar ? FloodlightMetrics.filterBarHeight : 0)
-    }
-
-    private var wellShape: RoundedRectangle {
-        RoundedRectangle(
-            cornerRadius: FloodlightMetrics.clipboardWellCornerRadius,
-            style: .continuous
-        )
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        if model.results.isEmpty {
-            EmptyResultsView(
-                filter: model.selectedFilter,
-                query: model.query,
-                isClipboardMode: true
-            )
-        } else {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    ResultList(model: model)
-                        .frame(width: FloodlightMetrics.clipboardListWidth)
-                    Divider().opacity(0.45)
-                    ClipboardInspectorPane(
-                        snapshot: clipboardSearch.inspector,
-                        imagePayloadProvider: { [clipboardSearch] entryID in
-                            clipboardSearch.fullImageData(for: entryID)
-                        }
-                    )
-                    .frame(maxWidth: .infinity)
-                    .background(Color.primary.opacity(0.03))
-                }
-                Divider().opacity(0.45)
-                ClipboardFooterBar(
-                    entryCount: model.results.count,
-                    commands: ClipboardBoardCommands(session: model),
-                    clipboardSearch: clipboardSearch,
-                    boardContext: boardContext
-                )
-            }
-        }
-    }
-}
-
 /// Shown only when the active filter yields zero rows — the unfiltered
 /// list is never empty, since the web fallback always fills the last slot.
 /// Selection and key handling need no special-casing: an empty `results`
 /// array already behaves as an ordinary zero-row list everywhere else.
-private struct EmptyResultsView: View {
+struct EmptyResultsView: View {
     let filter: SearchResultFilter
     let query: String
     let isClipboardMode: Bool
@@ -357,9 +256,9 @@ private struct EmptyResultsView: View {
             Spacer(minLength: 0)
             Text(emptyMessage)
                 .font(FloodlightMetrics.Typography.emptyState)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(FloodlightMetrics.placeholderStyle)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
+                .padding(.horizontal, FloodlightMetrics.emptyStateHorizontalPadding)
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
@@ -379,13 +278,13 @@ private struct EmptyResultsView: View {
     }
 }
 
-private struct SearchFilterBar: View {
+struct SearchFilterBar: View {
     let model: SearchCoordinator
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             chips
-                .padding(.horizontal, 14)
+                .padding(.horizontal, FloodlightMetrics.filterBarHorizontalPadding)
         }
         .scrollClipDisabled()
         .frame(height: FloodlightMetrics.filterBarHeight)
@@ -397,7 +296,7 @@ private struct SearchFilterBar: View {
     }
 
     private var chipRow: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: FloodlightMetrics.filterChipRowSpacing) {
             ForEach(model.filterOptions) { option in
                 SearchFilterChip(
                     option: option,
@@ -418,9 +317,9 @@ private struct SearchFilterChip: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: FloodlightMetrics.filterChipInnerSpacing) {
                 Image(systemName: option.filter.symbolName)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(FloodlightMetrics.Typography.filterChipIcon)
                     .foregroundStyle(isSelected ? .primary : .secondary)
 
                 Text(option.filter.title)
@@ -434,15 +333,18 @@ private struct SearchFilterChip: View {
                             .monospacedDigit()
                     }
                 }
-                .font(.system(size: 10, weight: .semibold))
+                .font(FloodlightMetrics.Typography.filterChipCount)
                 .foregroundStyle(.secondary)
-                .frame(width: 27, height: 13)
+                .frame(
+                    width: FloodlightMetrics.filterChipCountWidth,
+                    height: FloodlightMetrics.filterChipCountHeight
+                )
             }
             .font(FloodlightMetrics.Typography.chip)
             .foregroundStyle(.primary)
-            .padding(.leading, 10)
-            .padding(.trailing, 7)
-            .frame(height: 26)
+            .padding(.leading, FloodlightMetrics.filterChipLeadingPadding)
+            .padding(.trailing, FloodlightMetrics.filterChipTrailingPadding)
+            .frame(height: FloodlightMetrics.filterChipHeight)
             .modifier(FloodlightChipSurface(isSelected: isSelected))
             .contentShape(Capsule())
         }
@@ -456,7 +358,7 @@ private struct SearchFilterChip: View {
     }
 }
 
-private struct ResultList: View {
+struct ResultList: View {
     let model: SearchCoordinator
 
     var body: some View {
@@ -569,105 +471,5 @@ private struct ResultList: View {
         .accessibilityAction(.default) {
             model.activate(item)
         }
-    }
-}
-
-/// The board's footer holds no coordinator: the count and the three
-/// Selected-Result commands arrive from the well, and everything that
-/// enables a chip is what Clipboard Search publishes.
-private struct ClipboardFooterBar: View {
-    let entryCount: Int
-    let commands: ClipboardBoardCommands
-    let clipboardSearch: ClipboardSearch
-    let boardContext: ClipboardBoardContext
-
-    /// Names the application that was frontmost when the panel opened (#57),
-    /// and says "Copy" once Return cannot paste there (#66).
-    private var pasteLabel: String {
-        ClipboardBoardContext.pasteLabel(
-            targetAppName: boardContext.pasteTargetAppName,
-            isDeliveryAvailable: boardContext.isPasteDeliveryAvailable
-        )
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text("\(entryCount) \(entryCount == 1 ? "entry" : "entries")")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
-
-            Spacer()
-
-            HStack(spacing: 8) {
-                Button(action: commands.paste) {
-                    FooterChip(title: pasteLabel, key: "↵")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(pasteLabel)
-
-                // Always laid out: arrowing from a previewable entry to a
-                // plain one must not slide the other chips sideways.
-                Button {
-                    boardContext.requestPreview()
-                } label: {
-                    FooterChip(title: "Preview", key: "␣")
-                }
-                .buttonStyle(.plain)
-                .disabled(!canPreview)
-                .opacity(canPreview ? 1 : FloodlightMetrics.footerChipDisabledOpacity)
-                .accessibilityLabel("Preview")
-
-                Button {
-                    boardContext.requestActions()
-                } label: {
-                    FooterChip(title: "Actions", key: "⌘K")
-                }
-                .buttonStyle(.plain)
-                .background(
-                    ClipboardActionsMenuAnchor(
-                        commands: commands,
-                        clipboardSearch: clipboardSearch,
-                        boardContext: boardContext,
-                        pasteLabel: pasteLabel
-                    )
-                )
-                .accessibilityLabel("Actions")
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: FloodlightMetrics.clipboardFooterHeight)
-        .background(Color.secondary.opacity(0.04))
-    }
-
-    /// The published flag, never the preview action — asking that here
-    /// stats the disk and writes Quick Look's temporary file on every pass
-    /// of the footer's body (#72).
-    private var canPreview: Bool {
-        clipboardSearch.isSelectionPreviewable
-    }
-}
-
-/// A footer affordance's label beside its key hint — the one capsule shape
-/// `ClipboardFooterBar`'s three buttons share, so their fonts and paddings
-/// can never drift apart from each other.
-private struct FooterChip: View {
-    let title: String
-    let key: String
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-            Text(key)
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.25))
-                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.secondary.opacity(0.12))
-        .clipShape(Capsule())
     }
 }

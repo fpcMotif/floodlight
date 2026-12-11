@@ -1,6 +1,9 @@
 import Foundation
 import os
 
+/// macOS `.app` bundles are directory packages while FFF indexes regular files;
+/// writing one empty marker file per discovered bundle gives applications FFF's
+/// fuzzy scoring, frecency, and query history without indexing package internals.
 package final class ApplicationCatalog: Catalog {
     private struct Application: Sendable {
         let name: String
@@ -383,7 +386,7 @@ package final class ApplicationCatalog: Catalog {
         // Discovery, not the query path: this runs once per filesystem walk and
         // orders the whole catalog alphabetically, which *is* the full order — a
         // bounded top-K would be the wrong answer here, not a faster one.
-        // ast-grep-ignore: search-path-no-full-sort
+        // ast-grep-ignore: search-path-no-full-sort - one-time discovery walk orders the full catalog alphabetically, not the hot query path
         return applications.sorted {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }

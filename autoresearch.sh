@@ -41,7 +41,7 @@ STARTUP_MS=$(grep "source_immediate_snapshot_ms=" "$PERF_LOG" | sed -E 's/.*sour
 TOP_RANKED_US=$(grep "top_ranked_selection_us=" "$PERF_LOG" | sed -E 's/.*top_ranked_selection_us=([0-9.]+).*/\1/' | head -n 1)
 FUZZY_US=$(grep "fuzzy_matcher_scoring_us=" "$PERF_LOG" | sed -E 's/.*fuzzy_matcher_scoring_us=([0-9.]+).*/\1/' | head -n 1)
 
-STARTUP_US=$(python3 -c "print(f'{(float(\"${STARTUP_MS}\") * 1000):.3f}')")
+STARTUP_US=$(awk -v ms="$STARTUP_MS" 'BEGIN { printf "%.3f", ms * 1000 }')
 
 # Primary Metric (Deliverable Size in Bytes)
 echo "METRIC deliverable_size_bytes=${APP_BYTES}"

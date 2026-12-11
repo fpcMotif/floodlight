@@ -290,6 +290,21 @@ package final class IsolatedDefaults: @unchecked Sendable {
         self.defaults = defaults
     }
 
+    private init(suiteName: String, defaults: UserDefaults) {
+        self.suiteName = suiteName
+        self.defaults = defaults
+    }
+
+    package static func make(label: String = "FloodlightTests") -> IsolatedDefaults {
+        let suiteName = "\(label)-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            preconditionFailure(
+                "Could not create an isolated UserDefaults suite named \(suiteName)"
+            )
+        }
+        return IsolatedDefaults(suiteName: suiteName, defaults: defaults)
+    }
+
     deinit {
         defaults.removePersistentDomain(forName: suiteName)
     }

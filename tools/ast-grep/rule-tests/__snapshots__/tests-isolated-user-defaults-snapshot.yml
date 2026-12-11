@@ -1,0 +1,26 @@
+id: tests-isolated-user-defaults
+snapshots:
+  'UserDefaults.standard.set(true, forKey: "flag")':
+    labels:
+    - source: UserDefaults.standard
+      style: primary
+      start: 0
+      end: 21
+  'let defaults = UserDefaults(suiteName: "TestSuite")':
+    labels:
+    - source: 'UserDefaults(suiteName: "TestSuite")'
+      style: primary
+      start: 15
+      end: 51
+  'let defaults = UserDefaults(suiteName: suiteName)!':
+    labels:
+    - source: 'UserDefaults(suiteName: suiteName)'
+      style: primary
+      start: 15
+      end: 49
+  let defaults = UserDefaults.standard:
+    labels:
+    - source: UserDefaults.standard
+      style: primary
+      start: 15
+      end: 36

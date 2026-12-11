@@ -145,4 +145,40 @@ struct GuidancePanelAnchorPolicyTests {
 
         coordinator.dismiss()
     }
+
+    @Test func manualUserNudgePersistsAcrossPollsUntilTargetWindowMovesBeyondThreshold() {
+        var currentTarget: NSRect? = NSRect(x: 400, y: 300, width: 640, height: 480)
+        var currentParent: NSRect? = NSRect(x: 200, y: 200, width: 760, height: 530)
+        let coordinator = FullDiskAccessGrantCoordinator(
+            openSettings: {},
+            fullDiskAccessProvider: { false },
+            bundleURL: { URL(fileURLWithPath: "/Applications/Floodlight.app") },
+            targetWindowLocator: { currentTarget },
+            parentWindowProvider: { currentParent },
+            autoPresentPanel: true
+        )
+
+        coordinator.beginGrantFlow()
+        defer { coordinator.dismiss() }
+        guard let panel = coordinator.activeGuidancePanel else {
+            Issue.record("expected activeGuidancePanel")
+            return
+        }
+
+        let nudgedOrigin = NSPoint(x: panel.frame.origin.x + 90, y: panel.frame.origin.y + 45)
+        panel.setFrameOrigin(nudgedOrigin)
+
+        coordinator.poll()
+        #expect(panel.frame.origin == nudgedOrigin)
+
+        // Sub-threshold jitter (<= 4pt) must not snap the manually nudged panel back.
+        currentTarget = NSRect(x: 403, y: 304, width: 640, height: 480)
+        coordinator.poll()
+        #expect(panel.frame.origin == nudgedOrigin)
+
+        // Moving the target window > 4pt re-anchors the guidance panel.
+        currentTarget = NSRect(x: 520, y: 360, width: 640, height: 480)
+        coordinator.poll()
+        #expect(panel.frame.origin != nudgedOrigin)
+    }
 }

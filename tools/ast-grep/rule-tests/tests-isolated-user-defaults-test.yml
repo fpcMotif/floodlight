@@ -1,0 +1,10 @@
+id: tests-isolated-user-defaults
+valid:
+  - 'let isolated = IsolatedDefaults.make(label: "MyTests")'
+  - 'let isolated = try IsolatedDefaults()'
+  - 'func makeStore(defaults: UserDefaults) {}'
+invalid:
+  - 'let defaults = UserDefaults.standard'
+  - 'UserDefaults.standard.set(true, forKey: "flag")'
+  - 'let defaults = UserDefaults(suiteName: "TestSuite")'
+  - 'let defaults = UserDefaults(suiteName: suiteName)!'

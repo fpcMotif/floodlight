@@ -24,6 +24,8 @@ package struct SearchSnapshot: Sendable, Equatable {
 
 package protocol SourceSearching: Sendable {
     func warmUp() async
+    /// Open-ended snapshot stream that re-emits when warm-up, refresh, rebuild, or
+    /// scope changes settle, freeing callers from repeating the query on source events.
     func search(_ query: String, immediate: Bool) async -> AsyncStream<SearchSnapshot>
     // periphery:ignore - Explicit Search Execution lifecycle seam.
     func cancel() async

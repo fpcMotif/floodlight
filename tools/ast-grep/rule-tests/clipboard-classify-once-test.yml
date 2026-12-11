@@ -1,0 +1,9 @@
+id: clipboard-classify-once
+valid:
+  - 'let kind: ClipboardTextContent.ContentType = .link'
+  - 'let decoded = try JSONDecoder().decode(Record.self, from: data)'
+invalid:
+  - 'let classified = ClipboardTextContent.classify(text)'
+  - 'let fn = ClipboardTextContent.classify'
+  - 'let object = try? JSONSerialization.jsonObject(with: data)'
+  - 'let parserType: JSONSerialization.Type = JSONSerialization.self'

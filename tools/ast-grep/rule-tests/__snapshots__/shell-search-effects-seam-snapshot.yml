@@ -1,0 +1,32 @@
+id: shell-search-effects-seam
+snapshots:
+  NSPasteboard.general.clearContents():
+    labels:
+    - source: NSPasteboard.general
+      style: primary
+      start: 0
+      end: 20
+  NSWorkspace.shared.activateFileViewerSelecting([url]):
+    labels:
+    - source: NSWorkspace.shared.activateFileViewerSelecting
+      style: primary
+      start: 0
+      end: 46
+  NSWorkspace.shared.open(url):
+    labels:
+    - source: NSWorkspace.shared.open
+      style: primary
+      start: 0
+      end: 23
+  'NSWorkspace.shared.openApplication(at: appURL, configuration: .init())':
+    labels:
+    - source: NSWorkspace.shared.openApplication
+      style: primary
+      start: 0
+      end: 34
+  let pasteboard = NSPasteboard.general:
+    labels:
+    - source: NSPasteboard.general
+      style: primary
+      start: 17
+      end: 37

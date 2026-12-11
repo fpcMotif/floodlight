@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import os
 
-package final class FFFIndex: @unchecked Sendable {
+final class FFFIndex: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.vmg.fff-swift", qos: .userInitiated)
     private let searchGenerationLock = NSLock()
     private var latestSearchGeneration: UInt64 = 0
@@ -18,7 +18,7 @@ package final class FFFIndex: @unchecked Sendable {
     private let logFilePath: String?
     private let logLevel: String
 
-    package init(
+    init(
         rootURL: URL,
         storageURL: URL? = nil,
         enableContentIndexing: Bool = true,
@@ -49,7 +49,7 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func start() async throws {
+    func start() async throws {
         try await perform {
             guard self.handle == nil else { return }
 
@@ -98,7 +98,7 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func search(_ query: String, limit: UInt32 = 60) async throws -> [FFFSearchResult] {
+    func search(_ query: String, limit: UInt32 = 60) async throws -> [FFFSearchResult] {
         let requestGeneration = reserveSearchGeneration()
         return try await perform {
             guard self.isLatestSearch(requestGeneration) else {
@@ -192,7 +192,7 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func searchFiles(
+    func searchFiles(
         _ query: String,
         limit: UInt32 = 60
     ) async throws -> [FFFSearchResult] {
@@ -284,7 +284,7 @@ package final class FFFIndex: @unchecked Sendable {
     /// slices instead: each slice is still an FFI wait, so the arming
     /// guarantee above is unchanged, but the queue comes back between them and
     /// cancellation has somewhere to land.
-    package func waitForScan(timeoutMilliseconds: UInt64) async throws -> FFFIndexProgress {
+    func waitForScan(timeoutMilliseconds: UInt64) async throws -> FFFIndexProgress {
         var remaining = timeoutMilliseconds
         while true {
             let slice = min(remaining, Self.scanWaitSliceMilliseconds)
@@ -305,7 +305,7 @@ package final class FFFIndex: @unchecked Sendable {
     /// budget, short enough that a search queued behind one waits milliseconds.
     private static let scanWaitSliceMilliseconds: UInt64 = 50
 
-    package func searchContent(
+    func searchContent(
         _ query: String,
         limit: UInt32 = 16,
         timeBudgetMilliseconds: UInt64 = 35
@@ -370,7 +370,7 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func rescan() async throws {
+    func rescan() async throws {
         try await perform {
             guard let handle = self.handle else {
                 throw FFFIndexError.message("The FFF index has not started.")
@@ -379,7 +379,7 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func changeRoot(to url: URL) async throws {
+    func changeRoot(to url: URL) async throws {
         try await perform {
             let standardized = Self.canonicalFileURL(url)
             guard let handle = self.handle else {
@@ -395,7 +395,10 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
-    package func track(query: String, selectedURL: URL) {
+    /// Dispatched asynchronously onto the serial FFI queue so LMDB frecency and
+    /// query-history writes never delay result activation, and gated to paths inside
+    /// `rootURL` because out-of-scope selections cannot map into this index's tree.
+    func track(query: String, selectedURL: URL) {
         queue.async {
             guard let handle = self.handle,
                   selectedURL.path.hasPrefix(self.rootURL.path)

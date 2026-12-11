@@ -1,0 +1,58 @@
+id: ui-clipboard-no-magic-metrics
+language: Swift
+severity: error
+message: >-
+  Panel or clipboard metric literal at the call site — hoist spacing, padding,
+  sizing, corner radius, opacity, line spacing, and typography values into
+  `FloodlightMetrics` (or `FloodlightMetrics.Typography`).
+note: >-
+  Search panel and clipboard board views (`SearchView`, `ClipboardInspectorPane`,
+  and `ClipboardBoardViews`) share geometry and surface tokens across the panel;
+  scattering raw numbers across call sites lets paddings, heights, radii, and
+  type sizes drift out of concentric alignment.
+
+  Flags any non-`0`/`1` integer or floating-point literal inside the argument
+  list of `system`, `padding`, `frame`, `opacity`, `lineSpacing`,
+  `RoundedRectangle`, `VStack`, or `HStack`. Structural zeroes and unit values
+  (`VStack(spacing: 0)`, `lineWidth: 1`, `.opacity(canPreview ? 1 : ...)`,
+  `.padding(.vertical, 1)`), semantic counts such as `.lineLimit(6)` or
+  `TapGesture(count: 2)`, and named `FloodlightMetrics` constants do not trip
+  this rule.
+files:
+  - "Sources/Floodlight/UI/SearchView.swift"
+  - "Sources/Floodlight/UI/ClipboardInspectorPane.swift"
+  - "Sources/Floodlight/UI/ClipboardBoardViews.swift"
+rule:
+  all:
+    - any:
+        - kind: integer_literal
+        - kind: real_literal
+    - not:
+        regex: "^(0|1|0\\.0|1\\.0)$"
+    - inside:
+        kind: value_arguments
+        stopBy:
+          any:
+            - kind: call_suffix
+            - kind: lambda_literal
+        inside:
+          kind: call_suffix
+          inside:
+            kind: call_expression
+            has:
+              any:
+                - kind: simple_identifier
+                  regex: "^(system|padding|frame|opacity|lineSpacing|RoundedRectangle|VStack|HStack)$"
+                - kind: prefix_expression
+                  has:
+                    field: target
+                    kind: simple_identifier
+                    regex: "^(system|padding|frame|opacity|lineSpacing|RoundedRectangle|VStack|HStack)$"
+                - kind: navigation_expression
+                  has:
+                    field: suffix
+                    kind: navigation_suffix
+                    has:
+                      field: suffix
+                      kind: simple_identifier
+                      regex: "^(system|padding|frame|opacity|lineSpacing|RoundedRectangle|VStack|HStack)$"

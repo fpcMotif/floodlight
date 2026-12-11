@@ -1,4 +1,5 @@
 import Carbon
+import FloodlightTestSupport
 import Foundation
 import Testing
 @testable import Floodlight
@@ -541,10 +542,10 @@ final class GlobalHotKeyRegistrationTests {
         )
     }
 
-    private var retainedDefaults: [RetainedDefaults] = []
+    private var retainedDefaults: [IsolatedDefaults] = []
 
     private func makeDefaults() -> UserDefaults {
-        let isolated = RetainedDefaults(prefix: "GlobalHotKeyRegistrationTests")
+        let isolated = IsolatedDefaults.make(label: "GlobalHotKeyRegistrationTests")
         retainedDefaults.append(isolated)
         return isolated.defaults
     }
@@ -636,19 +637,5 @@ private final class ScriptedToken: GlobalHotKeyHandlerToken, GlobalHotKeyRegistr
         }
         self.onInvalidate = nil
         return nil
-    }
-}
-
-private final class RetainedDefaults {
-    let defaults: UserDefaults
-    let suiteName: String
-
-    init(prefix: String) {
-        suiteName = "\(prefix)-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
-    }
-
-    deinit {
-        defaults.removePersistentDomain(forName: suiteName)
     }
 }

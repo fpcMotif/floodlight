@@ -95,36 +95,41 @@ struct FloodlightPanelTests {
         #expect(FloodlightPanelController.commandDigit(for: "10") == nil)
     }
 
-    @Test func commandChordsMapToPanelCommands() {
+    @Test func commandChordsMapToPanelKeyCommands() {
         #expect(FloodlightPanelController
-            .panelCommand(for: "c", shiftHeld: false) == .copySelection)
-        #expect(FloodlightPanelController.panelCommand(for: "l", shiftHeld: false) == .chooseRoot)
+            .panelKeyCommand(for: "c", shiftHeld: false) == .copySelection)
         #expect(FloodlightPanelController
-            .panelCommand(for: "y", shiftHeld: false) == .togglePreview)
+            .panelKeyCommand(for: "l", shiftHeld: false) == .chooseRoot)
         #expect(FloodlightPanelController
-            .panelCommand(for: "\r", shiftHeld: false) == .revealSelection)
+            .panelKeyCommand(for: "y", shiftHeld: false) == .togglePreview)
         #expect(FloodlightPanelController
-            .panelCommand(for: "\n", shiftHeld: false) == .revealSelection)
+            .panelKeyCommand(for: "\r", shiftHeld: false) == .revealSelection)
         #expect(FloodlightPanelController
-            .panelCommand(for: "k", shiftHeld: false) == .openActions)
+            .panelKeyCommand(for: "\n", shiftHeld: false) == .revealSelection)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "k", shiftHeld: false) == .openActions)
     }
 
     @Test func shiftDistinguishesRebuildIndexFromRevealSelection() {
-        #expect(FloodlightPanelController.panelCommand(for: "r", shiftHeld: true) == .rebuildIndex)
         #expect(FloodlightPanelController
-            .panelCommand(for: "r", shiftHeld: false) == .revealSelection)
+            .panelKeyCommand(for: "r", shiftHeld: true) == .rebuildIndex)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "r", shiftHeld: false) == .revealSelection)
     }
 
     @Test func shiftIsIgnoredByChordsOtherThanRebuildIndex() {
-        #expect(FloodlightPanelController.panelCommand(for: "c", shiftHeld: true) == .copySelection)
-        #expect(FloodlightPanelController.panelCommand(for: "l", shiftHeld: true) == .chooseRoot)
-        #expect(FloodlightPanelController.panelCommand(for: "y", shiftHeld: true) == .togglePreview)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "c", shiftHeld: true) == .copySelection)
+        #expect(FloodlightPanelController.panelKeyCommand(for: "l", shiftHeld: true) == .chooseRoot)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "y", shiftHeld: true) == .togglePreview)
     }
 
-    @Test func unmatchedCharactersProduceNoPanelCommand() {
-        #expect(FloodlightPanelController.panelCommand(for: "q", shiftHeld: false) == .unmatched)
-        #expect(FloodlightPanelController.panelCommand(for: "cl", shiftHeld: false) == .unmatched)
-        #expect(FloodlightPanelController.panelCommand(for: nil, shiftHeld: false) == .unmatched)
+    @Test func unmatchedCharactersProduceNoPanelKeyCommand() {
+        #expect(FloodlightPanelController.panelKeyCommand(for: "q", shiftHeld: false) == .unmatched)
+        #expect(FloodlightPanelController
+            .panelKeyCommand(for: "cl", shiftHeld: false) == .unmatched)
+        #expect(FloodlightPanelController.panelKeyCommand(for: nil, shiftHeld: false) == .unmatched)
     }
 
     @Test func searchFieldHandlesStandardEditingShortcutsDirectly() {

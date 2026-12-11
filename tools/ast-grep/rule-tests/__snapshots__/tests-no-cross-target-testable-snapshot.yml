@@ -1,0 +1,8 @@
+id: tests-no-cross-target-testable
+snapshots:
+  '@testable import FloodlightEngine':
+    labels:
+    - source: '@testable import FloodlightEngine'
+      style: primary
+      start: 0
+      end: 33

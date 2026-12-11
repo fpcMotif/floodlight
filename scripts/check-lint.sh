@@ -29,7 +29,7 @@ measure_config="$SCRIPT_DIR/swiftlint-measure.yml"
 # The rules whose thresholds are a ratchet. Adding one here means adding it to
 # swiftlint-measure.yml too — a rule listed here that the measuring run never
 # reports is a hard failure below, so the two cannot fall out of step quietly.
-ratcheted_rules="file_length type_body_length function_body_length cyclomatic_complexity closure_body_length"
+ratcheted_rules="file_length type_body_length function_body_length cyclomatic_complexity closure_body_length function_parameter_count"
 
 # The self-test's scratch config lives outside the repository. A fixed name
 # inside it would outlive a SIGKILL as an untracked file somebody then commits.

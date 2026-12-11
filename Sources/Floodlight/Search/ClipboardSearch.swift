@@ -101,6 +101,18 @@ final class ClipboardSearch {
         self.now = now
     }
 
+    static func inMemory(
+        previewDirectory: URL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("FloodlightClipboardPreviews", isDirectory: true),
+        now: @escaping () -> Date = { .now }
+    ) -> ClipboardSearch {
+        ClipboardSearch(
+            store: .inMemory(),
+            previewDirectory: previewDirectory,
+            now: now
+        )
+    }
+
     // MARK: - Row identity
 
     /// The row identifier a Clipboard History entry gets, and the way back

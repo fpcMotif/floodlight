@@ -25,15 +25,24 @@ log="$PROJECT_DIR/.build/performance.log"
 # Not `swift test | tee`: in a pipeline the exit status is tee's, so a failed
 # budget would be reported as a pass. A gate that cannot fail is not a gate.
 status=0
-swift test -c release --filter 'PerformanceTests' >"$log" 2>&1 || status=$?
+FLOODLIGHT_RUN_INDEX_BENCH="${FLOODLIGHT_RUN_INDEX_BENCH:-1}" \
+    swift test -c release --filter 'PerformanceTests' >"$log" 2>&1 || status=$?
 cat "$log"
+
+expected_benches=$(grep -rn '"FLOODLIGHT_BENCH ' "$PROJECT_DIR/Tests" | wc -l | tr -d ' ')
+emitted_benches=$(grep -c 'FLOODLIGHT_BENCH ' "$log" || true)
 
 echo
 if [ "$status" -eq 0 ]; then
-    echo "test-performance: budgets held. Measured:"
-    grep FLOODLIGHT_BENCH "$log" || echo "  (no FLOODLIGHT_BENCH lines — did the filter match anything?)"
+    if [ "$expected_benches" -le 0 ] || [ "$emitted_benches" -lt "$expected_benches" ]; then
+        echo "test-performance: expected at least $expected_benches FLOODLIGHT_BENCH lines, got $emitted_benches" >&2
+        grep 'FLOODLIGHT_BENCH ' "$log" >&2 || true
+        exit 1
+    fi
+    echo "test-performance: budgets held ($emitted_benches/$expected_benches benchmarks reported). Measured:"
+    grep 'FLOODLIGHT_BENCH ' "$log"
 else
     echo "test-performance: a latency budget was exceeded. Measured:" >&2
-    grep FLOODLIGHT_BENCH "$log" >&2 || true
+    grep 'FLOODLIGHT_BENCH ' "$log" >&2 || true
     exit "$status"
 fi

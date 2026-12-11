@@ -1,8 +1,7 @@
-import FFFKit
-import FloodlightEngine
 import FloodlightTestSupport
 import Foundation
 import Testing
+@testable import FloodlightEngine
 
 /// Invariants of the search model: identity, filtering, counting, and the
 /// one published ordering.

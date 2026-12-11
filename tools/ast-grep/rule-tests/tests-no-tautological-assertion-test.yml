@@ -1,0 +1,13 @@
+id: tests-no-tautological-assertion
+valid:
+  - "#expect(actual == expected)"
+  - "#expect(FloodlightShortcut(rawValue: \"commandSpace\") == .commandSpace)"
+  - "#expect(lhs != rhs, \"shortcuts must differ\")"
+  - XCTAssertEqual(result.count, 3)
+invalid:
+  - "#expect(value == value)"
+  - "#expect(item.title == item.title, \"must match\")"
+  - "#expect(value != value)"
+  - "#expect(item.id != item.id, \"unexpected\")"
+  - XCTAssertEqual(score, score)
+  - XCTAssertEqual(item.id, item.id, "same id")

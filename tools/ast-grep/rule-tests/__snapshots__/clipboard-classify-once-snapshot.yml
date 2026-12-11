@@ -1,0 +1,26 @@
+id: clipboard-classify-once
+snapshots:
+  let classified = ClipboardTextContent.classify(text):
+    labels:
+    - source: ClipboardTextContent.classify
+      style: primary
+      start: 17
+      end: 46
+  let fn = ClipboardTextContent.classify:
+    labels:
+    - source: ClipboardTextContent.classify
+      style: primary
+      start: 9
+      end: 38
+  'let object = try? JSONSerialization.jsonObject(with: data)':
+    labels:
+    - source: JSONSerialization
+      style: primary
+      start: 18
+      end: 35
+  'let parserType: JSONSerialization.Type = JSONSerialization.self':
+    labels:
+    - source: JSONSerialization
+      style: primary
+      start: 16
+      end: 33

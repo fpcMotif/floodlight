@@ -1,3 +1,4 @@
+import FloodlightTestSupport
 import Foundation
 import ServiceManagement
 import Testing
@@ -5,9 +6,10 @@ import Testing
 
 @MainActor
 struct LaunchAtLoginControllerTests {
-    @Test func failedFirstRegistrationIsRetriedOnNextLaunch() throws {
-        let (defaults, suiteName) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func failedFirstRegistrationIsRetriedOnNextLaunch() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLaunchAtLoginTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let service = FakeLaunchAtLoginService(status: .notRegistered)
         service.registerError = TestError.registrationFailed
         var loggedErrors: [String] = []
@@ -31,9 +33,10 @@ struct LaunchAtLoginControllerTests {
         #expect(controller.isEnabled)
     }
 
-    @Test func alreadyEnabledServiceCompletesFirstRunWithoutReregistering() throws {
-        let (defaults, suiteName) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func alreadyEnabledServiceCompletesFirstRunWithoutReregistering() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLaunchAtLoginTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let service = FakeLaunchAtLoginService(status: .enabled)
         let controller = LaunchAtLoginController(service: service, defaults: defaults)
 
@@ -44,8 +47,9 @@ struct LaunchAtLoginControllerTests {
     }
 
     @Test func explicitOptOutPreventsAutomaticReregistration() throws {
-        let (defaults, suiteName) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = IsolatedDefaults.make(label: "FloodlightLaunchAtLoginTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let service = FakeLaunchAtLoginService(status: .enabled)
         let controller = LaunchAtLoginController(service: service, defaults: defaults)
 
@@ -58,9 +62,10 @@ struct LaunchAtLoginControllerTests {
         #expect(defaults.bool(forKey: LaunchAtLoginController.configuredKey))
     }
 
-    @Test func deniedServiceReturnsActionableError() throws {
-        let (defaults, suiteName) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    @Test func deniedServiceReturnsActionableError() {
+        let isolated = IsolatedDefaults.make(label: "FloodlightLaunchAtLoginTests")
+        defer { withExtendedLifetime(isolated) {} }
+        let defaults = isolated.defaults
         let service = FakeLaunchAtLoginService(status: .requiresApproval)
         let controller = LaunchAtLoginController(service: service, defaults: defaults)
 
@@ -68,12 +73,6 @@ struct LaunchAtLoginControllerTests {
             try controller.setEnabled(true)
         }
         #expect(!defaults.bool(forKey: LaunchAtLoginController.configuredKey))
-    }
-
-    private func makeDefaults() throws -> (UserDefaults, String) {
-        let suiteName = "FloodlightLaunchAtLoginTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        return (defaults, suiteName)
     }
 }
 

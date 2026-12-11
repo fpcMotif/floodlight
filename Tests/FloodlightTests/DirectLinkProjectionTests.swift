@@ -78,9 +78,6 @@ struct DirectLinkProjectionTests {
     }
 
     private var catalogRegistry: KeywordEngineRegistry {
-        KeywordEngineRegistry(
-            engines: KeywordEngineCatalog.all,
-            defaultWebEngineID: KeywordEngineCatalog.defaultEngine.id
-        )
+        .builtIn
     }
 }

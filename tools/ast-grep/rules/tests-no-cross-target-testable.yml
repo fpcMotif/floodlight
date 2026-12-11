@@ -1,0 +1,23 @@
+id: tests-no-cross-target-testable
+language: Swift
+severity: error
+message: >-
+  Cross-target `@testable import FloodlightEngine` outside `FloodlightEngineTests`
+  — use plain `import FloodlightEngine` and consume the engine's `package`
+  interface, or move white-box engine unit tests into `Tests/FloodlightEngineTests`.
+note: >-
+  `FloodlightTests` and `FloodlightTestSupport` sit across the target seam just
+  as `Sources/Floodlight` does. Allowing `@testable import FloodlightEngine`
+  there punches through `internal` engine encapsulation and couples shell tests
+  to private engine storage instead of its `package` contract.
+
+  Bans `@testable import FloodlightEngine` in `Tests/FloodlightTests/**/*.swift`
+  and `Tests/FloodlightTestSupport/**/*.swift`. Plain `import FloodlightEngine`,
+  `@testable import Floodlight` in `FloodlightTests`, and white-box
+  `@testable import FloodlightEngine` inside `Tests/FloodlightEngineTests/**`
+  do not trip this rule.
+files:
+  - "Tests/FloodlightTests/**/*.swift"
+  - "Tests/FloodlightTestSupport/**/*.swift"
+rule:
+  pattern: "@testable import FloodlightEngine"

@@ -62,6 +62,7 @@ struct ClipboardCaptureServiceTests {
         let store: ClipboardHistoryStore
         let observer: ScriptedPasteboardObserver
         let exclusions: ClipboardExclusionStore
+        let isolatedDefaults: IsolatedDefaults
     }
 
     private func makeHarness(
@@ -73,7 +74,8 @@ struct ClipboardCaptureServiceTests {
         if let initialText {
             observer.setContents(string: initialText)
         }
-        let defaults = UserDefaults(suiteName: "test-exclusions-\(UUID().uuidString)")!
+        let isolatedDefaults = IsolatedDefaults.make(label: "ClipboardCaptureServiceTests")
+        let defaults = isolatedDefaults.defaults
         let exclusions = ClipboardExclusionStore(defaults: defaults)
         for bundleID in excludedBundleIDs {
             exclusions.exclude(bundleID: bundleID)
@@ -88,7 +90,8 @@ struct ClipboardCaptureServiceTests {
             service: service,
             store: store,
             observer: observer,
-            exclusions: exclusions
+            exclusions: exclusions,
+            isolatedDefaults: isolatedDefaults
         )
     }
 

@@ -28,33 +28,19 @@ struct SelectedResultActionPerformerTests {
 
     @Test func clipboardEntryActivationPastesOnlyAfterTheWriteAndTheDismissal() {
         let harness = makeHarness()
-        let clipboardText = "Multi-line\nClipboard\nSnippet\t123"
-        let item = SearchItem(
-            id: "clipboard:entry-1",
-            title: "Multi-line Clipboard Snippet 123",
-            subtitle: "Notes · 2m",
-            kind: .clipboard,
-            action: .copy(clipboardText),
-            score: 100
-        )
+        let text = "Multi-line\nClipboard\nSnippet\t123"
+        let item = clipboardItem(id: "clipboard:entry-1", action: .copy(text))
 
         harness.performer.activate(item, query: "Snippet")
 
-        #expect(harness.effects.clipboardValues == [clipboardText])
+        #expect(harness.effects.clipboardValues == [text])
         #expect(harness.presentation.events == [.dismiss])
-        #expect(harness.events.events == [.clipboard(clipboardText), .dismiss, .pasteDelivered])
+        #expect(harness.events.events == [.clipboard(text), .dismiss, .pasteDelivered])
     }
 
     @Test func clipboardEntryActivationFailureNeverPastes() {
         let harness = makeHarness(clipboardSucceeds: false)
-        let item = SearchItem(
-            id: "clipboard:entry-2",
-            title: "unwritable",
-            subtitle: "Notes · 2m",
-            kind: .clipboard,
-            action: .copy("unwritable"),
-            score: 100
-        )
+        let item = clipboardItem(id: "clipboard:entry-2", action: .copy("unwritable"))
 
         harness.performer.activate(item, query: "unwritable")
 
@@ -65,13 +51,10 @@ struct SelectedResultActionPerformerTests {
     @Test func clipboardFileActivationRestoresNativeFileReferencesAndDismisses() {
         let harness = makeHarness()
         let path = "/Users/f/Documents/Invoices/Invoice_2026.pdf"
-        let item = SearchItem(
+        let item = clipboardItem(
             id: "clipboard:file-1",
             title: "Invoice_2026.pdf",
-            subtitle: path,
-            kind: .clipboard,
             action: .copyFiles([path]),
-            score: 100,
             fileURL: URL(fileURLWithPath: path)
         )
 
@@ -86,13 +69,10 @@ struct SelectedResultActionPerformerTests {
     @Test func clipboardFileCopyWritesTheAbsolutePathWithoutDismissing() {
         let harness = makeHarness()
         let path = "/Users/f/Movies/ProductDemo_4K.mov"
-        let item = SearchItem(
+        let item = clipboardItem(
             id: "clipboard:file-2",
             title: "ProductDemo_4K.mov",
-            subtitle: path,
-            kind: .clipboard,
             action: .copyFiles([path]),
-            score: 100,
             fileURL: URL(fileURLWithPath: path)
         )
 
@@ -101,6 +81,22 @@ struct SelectedResultActionPerformerTests {
         #expect(harness.effects.clipboardValues == [path])
         #expect(harness.effects.clipboardFilePaths.isEmpty)
         #expect(harness.presentation.events.isEmpty)
+    }
+
+    @Test func nativeStringWritePutsOwnWriteMarkerAndTextOnPasteboard() {
+        let pasteboard = NSPasteboard(
+            name: NSPasteboard.Name("FloodlightTextClipboard-\(UUID().uuidString)")
+        )
+        defer { pasteboard.releaseGlobally() }
+
+        #expect(AppKitSelectedResultActionEffects.writeString(
+            "Floodlight own-write",
+            to: pasteboard
+        ))
+        let types = pasteboard.types ?? []
+        #expect(types.contains(.floodlightOwnWrite))
+        #expect(pasteboard.data(forType: .floodlightOwnWrite) == Data())
+        #expect(pasteboard.string(forType: .string) == "Floodlight own-write")
     }
 
     @Test func nativeFileWritePutsFilenamesOwnWriteMarkerAndFileURLsOnPasteboard() {
@@ -129,14 +125,7 @@ struct SelectedResultActionPerformerTests {
         harness.events.restorePayloads["image-1"] = .image(
             ClipboardImagePayload(png: png, tiff: tiff)
         )
-        let item = SearchItem(
-            id: "clipboard:image-1",
-            title: "CleanShot 2026-09-01 at 15.30.png",
-            subtitle: "2880×1800 · 2m",
-            kind: .clipboard,
-            action: .copyImage(id: "image-1"),
-            score: 100
-        )
+        let item = clipboardItem(id: "clipboard:image-1", action: .copyImage(id: "image-1"))
 
         harness.performer.activate(item, query: "screenshot")
 
@@ -150,13 +139,10 @@ struct SelectedResultActionPerformerTests {
 
     @Test func clipboardImageCopyWritesTheDisplayNameWithoutDismissing() {
         let harness = makeHarness()
-        let item = SearchItem(
+        let item = clipboardItem(
             id: "clipboard:image-2",
             title: "AppMockup_Dark_v2.png",
-            subtitle: "1440×900 · 1h",
-            kind: .clipboard,
-            action: .copyImage(id: "image-2"),
-            score: 100
+            action: .copyImage(id: "image-2")
         )
 
         harness.performer.copy(item)
@@ -514,6 +500,23 @@ struct SelectedResultActionPerformerTests {
         )
     }
 
+    private func clipboardItem(
+        id: String,
+        title: String = "Snippet",
+        action: SearchAction,
+        fileURL: URL? = nil
+    ) -> SearchItem {
+        SearchItem(
+            id: id,
+            title: title,
+            subtitle: "2m",
+            kind: .clipboard,
+            action: action,
+            score: 100,
+            fileURL: fileURL
+        )
+    }
+
     private func assistantItem() -> SearchItem {
         SearchItem(
             id: "keyword-engine:claude",
@@ -549,6 +552,8 @@ private final class Harness {
     let effects: ScriptedSelectedResultActionEffects
     let assistantRunSession: AssistantRunSession
     let activator: ScriptedRunningApplicationActivator
+    private let isolatedDefaults = IsolatedDefaults
+        .make(label: "SelectedResultActionPerformerTests")
     let recentStore: RecentStore
     let learning = LearningRecorder()
     let presentation = PresentationRecorder()
@@ -572,11 +577,7 @@ private final class Harness {
             activatesEverything: activatesRunningApplication,
             events: events
         )
-        let suiteName = "SelectedResultActionPerformerTests-\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            preconditionFailure("could not create isolated defaults")
-        }
-        recentStore = RecentStore(defaults: defaults)
+        recentStore = RecentStore(defaults: isolatedDefaults.defaults)
         let learning = learning
         let presentation = presentation
         let events = events

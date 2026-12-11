@@ -1,0 +1,11 @@
+id: shell-search-effects-seam
+valid:
+  - 'let icon = NSWorkspace.shared.icon(forFile: path)'
+  - 'let frontmost = NSWorkspace.shared.frontmostApplication'
+  - 'let type = NSPasteboard.PasteboardType.string'
+invalid:
+  - 'NSWorkspace.shared.open(url)'
+  - 'NSWorkspace.shared.openApplication(at: appURL, configuration: .init())'
+  - 'NSWorkspace.shared.activateFileViewerSelecting([url])'
+  - 'NSPasteboard.general.clearContents()'
+  - 'let pasteboard = NSPasteboard.general'

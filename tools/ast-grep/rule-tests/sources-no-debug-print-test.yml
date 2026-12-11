@@ -1,0 +1,13 @@
+id: sources-no-debug-print
+valid:
+  - 'logger.info("Indexed \(count) items")'
+  - 'printer.print(document)'
+  - 'inspector.dump()'
+invalid:
+  - 'print("query: \(query)")'
+  - 'print("a", "b", terminator: "")'
+  - 'debugPrint(error)'
+  - 'dump(results, name: "results")'
+  - 'Swift.print("trace")'
+  - 'Swift.debugPrint(state)'
+  - 'Swift.dump(item)'

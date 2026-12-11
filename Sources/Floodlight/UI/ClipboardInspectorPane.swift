@@ -14,21 +14,24 @@ struct ClipboardInspectorPane: View {
         Group {
             if let snapshot {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(
+                        alignment: .leading,
+                        spacing: FloodlightMetrics.clipboardInspectorPadding
+                    ) {
                         contentPreview(snapshot)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
 
-                        Divider().opacity(0.4)
+                        Divider().opacity(FloodlightMetrics.clipboardInspectorDividerOpacity)
 
                         informationSection(snapshot)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
-                    .padding(14)
+                    .padding(FloodlightMetrics.clipboardInspectorPadding)
                 }
             } else {
                 Text("Select an entry")
                     .font(FloodlightMetrics.Typography.emptyState)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(FloodlightMetrics.placeholderStyle)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -55,30 +58,37 @@ struct ClipboardInspectorPane: View {
     private func textPreview(_ detail: ClipboardInspector.TextDetail) -> some View {
         switch detail.contentType {
         case .link:
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardPreviewSpacing) {
+                HStack(spacing: FloodlightMetrics.clipboardCompactSpacing) {
                     Image(systemName: "link")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(FloodlightMetrics.Typography.inspectorLinkHeader)
                         .foregroundStyle(.blue)
                     if let domain = detail.domain {
                         Text(domain)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(FloodlightMetrics.Typography.inspectorLinkHeader)
                             .foregroundStyle(.primary)
                     }
                 }
                 Text(detail.body)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(FloodlightMetrics.Typography.inspectorMonospaced)
                     .foregroundStyle(.secondary)
                     .lineLimit(6)
                     .textSelection(.enabled)
-                    .padding(8)
+                    .padding(FloodlightMetrics.clipboardCardPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(
+                        Color.secondary.opacity(FloodlightMetrics.clipboardLinkCardFillOpacity)
+                    )
+                    .clipShape(
+                        RoundedRectangle(
+                            cornerRadius: FloodlightMetrics.clipboardCardCornerRadius,
+                            style: .continuous
+                        )
+                    )
             }
 
         case .color:
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardPreviewSpacing) {
                 if let components = detail.colorComponents {
                     RoundedRectangle(
                         cornerRadius: FloodlightMetrics.resultRowCornerRadius,
@@ -86,41 +96,47 @@ struct ClipboardInspectorPane: View {
                     )
                     .fill(Color(components: components))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 72)
+                    .frame(height: FloodlightMetrics.clipboardColorSwatchHeight)
                     .overlay(
                         RoundedRectangle(
                             cornerRadius: FloodlightMetrics.resultRowCornerRadius,
                             style: .continuous
                         )
-                        .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                        .strokeBorder(
+                            Color.white
+                                .opacity(FloodlightMetrics.clipboardColorSwatchStrokeOpacity),
+                            lineWidth: 1
+                        )
                     )
-                    HStack(spacing: 10) {
+                    HStack(spacing: FloodlightMetrics.clipboardSwatchLabelSpacing) {
                         Text(detail.body)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .font(FloodlightMetrics.Typography.inspectorColorValue)
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
                         Text(components.rgbDescription)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(FloodlightMetrics.Typography.inspectorMonospaced)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
                 } else {
                     Text(detail.body)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .font(FloodlightMetrics.Typography.inspectorColorValue)
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                 }
             }
 
         case .code:
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardCompactSpacing) {
                 if let lang = detail.codeLanguage {
                     Text(lang)
-                        .font(.system(size: 10, weight: .bold))
+                        .font(FloodlightMetrics.Typography.inspectorLanguageBadge)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.12))
+                        .padding(.horizontal, FloodlightMetrics.clipboardCompactSpacing)
+                        .padding(.vertical, FloodlightMetrics.clipboardHairlinePadding)
+                        .background(
+                            Color.secondary.opacity(FloodlightMetrics.footerChipFillOpacity)
+                        )
                         .clipShape(Capsule())
                 }
                 numberedCodeBlock(detail.body, lineCount: detail.lineCount)
@@ -128,9 +144,9 @@ struct ClipboardInspectorPane: View {
 
         case .text:
             Text(detail.body)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(FloodlightMetrics.Typography.inspectorBody)
                 .foregroundStyle(.primary)
-                .lineSpacing(3)
+                .lineSpacing(FloodlightMetrics.clipboardTextLineSpacing)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -145,7 +161,7 @@ struct ClipboardInspectorPane: View {
     }
 
     private func filePreview(_ detail: ClipboardInspector.FileDetail) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardPreviewSpacing) {
             if detail.isImage || detail.isVideo {
                 FileMediaPreview(url: detail.fileURL)
                     .id(detail.fileURL)
@@ -158,7 +174,7 @@ struct ClipboardInspectorPane: View {
     }
 
     private func imagePreview(_ detail: ClipboardInspector.ImageDetail) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardPreviewSpacing) {
             CapturedImagePreview(detail: detail, payloadProvider: imagePayloadProvider)
                 .id(detail.entryID)
             previewTitle(detail.name)
@@ -177,11 +193,11 @@ struct ClipboardInspectorPane: View {
     // MARK: - Information Section
 
     private func informationSection(_ snapshot: ClipboardInspector) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardInfoRowSpacing) {
             Text("Information")
                 .font(FloodlightMetrics.Typography.inspectorSectionLabel)
                 .foregroundStyle(.secondary)
-                .padding(.bottom, 2)
+                .padding(.bottom, FloodlightMetrics.clipboardHairlinePadding)
 
             switch snapshot {
             case let .text(detail):
@@ -239,9 +255,9 @@ struct ClipboardInspectorPane: View {
     private func pinnedRow(_ pinnedAt: Date?) -> some View {
         if let pinnedAt {
             infoRow(label: "Pinned") {
-                HStack(spacing: 5) {
+                HStack(spacing: FloodlightMetrics.clipboardInlineSpacing) {
                     Image(systemName: "pin.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(FloodlightMetrics.Typography.inspectorPinIcon)
                         .foregroundStyle(.orange)
                     Text(ClipboardInspector.formattedDetailedDate(pinnedAt))
                         .font(FloodlightMetrics.Typography.inspectorRow)
@@ -265,29 +281,38 @@ struct ClipboardInspectorPane: View {
     /// labels end — the Finder Get Info layout. A right-aligned value at
     /// the far edge of a 480 pt column left a gap the eye had to jump.
     private func infoRow(label: String, @ViewBuilder content: () -> some View) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(
+            alignment: .firstTextBaseline,
+            spacing: FloodlightMetrics.clipboardInfoColumnSpacing
+        ) {
             Text(label)
                 .font(FloodlightMetrics.Typography.inspectorRow)
                 .foregroundStyle(.secondary)
-                .frame(width: Self.infoLabelWidth, alignment: .trailing)
+                .frame(width: FloodlightMetrics.clipboardInfoLabelWidth, alignment: .trailing)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityElement(children: .combine)
     }
 
-    private static let infoLabelWidth: CGFloat = 84
-
     private func sourceAppValue(name: String, bundleID: String?) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: FloodlightMetrics.clipboardCompactSpacing) {
             if let icon = AppIconCache.shared.icon(for: bundleID) {
                 Image(nsImage: icon)
                     .resizable()
-                    .frame(width: 16, height: 16)
-                    .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                    .frame(
+                        width: FloodlightMetrics.clipboardSourceIconSize,
+                        height: FloodlightMetrics.clipboardSourceIconSize
+                    )
+                    .clipShape(
+                        RoundedRectangle(
+                            cornerRadius: FloodlightMetrics.clipboardSourceIconCornerRadius,
+                            style: .continuous
+                        )
+                    )
             } else {
                 Image(systemName: "app.dashed")
-                    .font(.system(size: 12))
+                    .font(FloodlightMetrics.Typography.inspectorRow)
                     .foregroundStyle(.secondary)
             }
             Text(name)
@@ -309,11 +334,18 @@ private struct MediaWell<Content: View>: View {
                 cornerRadius: FloodlightMetrics.resultRowCornerRadius,
                 style: .continuous
             )
-            .fill(Color.secondary.opacity(0.06))
-            .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 180)
+            .fill(Color.secondary.opacity(FloodlightMetrics.clipboardPreviewWellFillOpacity))
+            .frame(
+                maxWidth: .infinity,
+                minHeight: FloodlightMetrics.clipboardMediaWellMinHeight,
+                maxHeight: FloodlightMetrics.clipboardMediaWellMaxHeight
+            )
 
             content()
-                .frame(maxWidth: .infinity, maxHeight: 180)
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: FloodlightMetrics.clipboardMediaWellMaxHeight
+                )
                 .clipShape(
                     RoundedRectangle(
                         cornerRadius: FloodlightMetrics.resultRowCornerRadius,
@@ -372,9 +404,11 @@ private struct FileMediaPreview: View {
                         .scaledToFit()
                     if isVideo {
                         Image(systemName: "play.circle.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .shadow(radius: 4)
+                            .font(FloodlightMetrics.Typography.inspectorMediaPlayIcon)
+                            .foregroundStyle(
+                                .white.opacity(FloodlightMetrics.clipboardMediaPlayIconOpacity)
+                            )
+                            .shadow(radius: FloodlightMetrics.clipboardMediaPlayShadowRadius)
                     }
                 }
             } else {
@@ -447,9 +481,9 @@ private struct CapturedImagePreview: View {
 private struct TruncationFooter: View {
     var body: some View {
         Text("Preview truncated")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.tertiary)
-            .padding(.top, 2)
+            .font(FloodlightMetrics.Typography.inspectorFootnote)
+            .foregroundStyle(.secondary)
+            .padding(.top, FloodlightMetrics.clipboardHairlinePadding)
     }
 }
 
@@ -460,16 +494,21 @@ private struct NumberedCodeLines: View {
     let isTruncated: Bool
 
     var body: some View {
-        let gutterWidth = CGFloat(String(lines.count).count) * 7 + 6
-        return VStack(alignment: .leading, spacing: 3) {
+        let gutterWidth = CGFloat(String(lines.count).count)
+            * FloodlightMetrics.clipboardCodeDigitWidth
+            + FloodlightMetrics.clipboardCodeGutterPadding
+        return VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardCodeLineSpacing) {
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(
+                    alignment: .firstTextBaseline,
+                    spacing: FloodlightMetrics.clipboardPreviewSpacing
+                ) {
                     Text("\(index + 1)")
-                        .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+                        .font(FloodlightMetrics.Typography.inspectorCodeLineNumber)
+                        .foregroundStyle(.secondary)
                         .frame(width: gutterWidth, alignment: .trailing)
                     Text(line.isEmpty ? " " : line)
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .font(FloodlightMetrics.Typography.inspectorCodeLine)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -480,10 +519,15 @@ private struct NumberedCodeLines: View {
             }
         }
         .textSelection(.enabled)
-        .padding(8)
+        .padding(FloodlightMetrics.clipboardCardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(Color.secondary.opacity(FloodlightMetrics.clipboardPreviewWellFillOpacity))
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: FloodlightMetrics.clipboardCardCornerRadius,
+                style: .continuous
+            )
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(isTruncated ? "Code preview, truncated" : "Code preview")
     }
@@ -517,29 +561,42 @@ private struct FileTextPreviewContainer: View {
                 // A real placeholder, never `EmptyView`: SwiftUI does not run
                 // `.task` on a view with no node, so the earlier `if let` with
                 // nothing to show at first appearance never read the file.
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.secondary.opacity(0.06))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .overlay(ProgressView().controlSize(.small))
-                    .accessibilityLabel("Loading preview")
+                RoundedRectangle(
+                    cornerRadius: FloodlightMetrics.clipboardCardCornerRadius,
+                    style: .continuous
+                )
+                .fill(Color.secondary.opacity(FloodlightMetrics.clipboardPreviewWellFillOpacity))
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: FloodlightMetrics.clipboardLoadingPreviewMinHeight
+                )
+                .overlay(ProgressView().controlSize(.small))
+                .accessibilityLabel("Loading preview")
             case .unavailable:
                 // Only reachable after the task has run, so the missing host
                 // view no longer matters.
                 EmptyView()
             case let .loaded(preview):
                 if preview.isEmpty {
-                    HStack(spacing: 6) {
+                    HStack(spacing: FloodlightMetrics.clipboardCompactSpacing) {
                         Image(systemName: "doc.text")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
+                            .font(FloodlightMetrics.Typography.inspectorEmptyFile)
+                            .foregroundStyle(FloodlightMetrics.placeholderStyle)
                         Text("Empty file")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(.tertiary)
+                            .font(FloodlightMetrics.Typography.inspectorEmptyFile)
+                            .foregroundStyle(FloodlightMetrics.placeholderStyle)
                     }
-                    .padding(8)
+                    .padding(FloodlightMetrics.clipboardCardPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(
+                        Color.secondary.opacity(FloodlightMetrics.clipboardPreviewWellFillOpacity)
+                    )
+                    .clipShape(
+                        RoundedRectangle(
+                            cornerRadius: FloodlightMetrics.clipboardCardCornerRadius,
+                            style: .continuous
+                        )
+                    )
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Empty file")
                 } else if isCode {
@@ -558,10 +615,10 @@ private struct FileTextPreviewContainer: View {
     }
 
     private func readableTextPreview(_ lines: [String], isTruncated: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: FloodlightMetrics.clipboardTightSpacing) {
             Text(lines.joined(separator: "\n"))
-                .font(.system(size: 12))
-                .lineSpacing(3)
+                .font(FloodlightMetrics.Typography.inspectorRow)
+                .lineSpacing(FloodlightMetrics.clipboardTextLineSpacing)
                 .foregroundStyle(.primary)
                 .lineLimit(FileTextPreviewDecoder.maxPreviewLines)
                 .textSelection(.enabled)
@@ -570,10 +627,15 @@ private struct FileTextPreviewContainer: View {
                 TruncationFooter()
             }
         }
-        .padding(8)
+        .padding(FloodlightMetrics.clipboardCardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(Color.secondary.opacity(FloodlightMetrics.clipboardPreviewWellFillOpacity))
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: FloodlightMetrics.clipboardCardCornerRadius,
+                style: .continuous
+            )
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(isTruncated ? "Text preview, truncated" : "Text preview")
     }

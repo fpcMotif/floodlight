@@ -1,0 +1,26 @@
+id: sources-no-debug-print
+language: Swift
+severity: error
+message: >-
+  Unstructured stdout debug logging (`print`, `debugPrint`, or `dump`) in
+  `Sources/` — route diagnostics through `os.Logger` instead, or remove the
+  temporary trace.
+note: >-
+  Floodlight runs as a background menu-bar launcher with no attached terminal;
+  stdout writes discard severity and subsystem metadata while paying string
+  formatting unconditionally. Structured `os.Logger` calls redact sensitive
+  values by default and cost almost nothing when nobody is streaming logs.
+
+  Matches top-level or `Swift.`-qualified calls to `print`, `debugPrint`, and
+  `dump` across `Sources/**/*.swift`. Member methods on domain types (such as
+  `printer.print(job)`) and benchmark output in `Tests/` do not trip this rule.
+files:
+  - "Sources/**/*.swift"
+rule:
+  any:
+    - pattern: print($$$ARGS)
+    - pattern: debugPrint($$$ARGS)
+    - pattern: dump($$$ARGS)
+    - pattern: Swift.print($$$ARGS)
+    - pattern: Swift.debugPrint($$$ARGS)
+    - pattern: Swift.dump($$$ARGS)

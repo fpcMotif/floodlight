@@ -3,7 +3,8 @@ import os
 import SQLite3
 
 /// A persistent, privacy-respecting local clipboard store powered by SQLite3
-/// and an FTS5 trigram index.
+/// and an FTS5 trigram index. `.inMemory()` and on-disk SQLite already act as
+/// two real adapters behind one concrete type, avoiding a single-conformance protocol.
 package final class ClipboardHistoryStore: @unchecked Sendable {
     package static let maxTextByteCount = 32_000
     package static let maxImageByteCount = 15 * 1_024 * 1_024

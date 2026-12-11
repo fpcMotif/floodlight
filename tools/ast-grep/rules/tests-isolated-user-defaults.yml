@@ -1,0 +1,27 @@
+id: tests-isolated-user-defaults
+language: Swift
+severity: error
+message: >-
+  Direct `UserDefaults.standard` or `UserDefaults(suiteName:)` in tests — use
+  `IsolatedDefaults.make(label:)` (or `try IsolatedDefaults(label:)`) from
+  `FloodlightTestSupport` so persistent domains are always torn down cleanly.
+note: >-
+  Touching `UserDefaults.standard` leaks state across parallel test suites and
+  into the developer's real app preferences; open-coding
+  `UserDefaults(suiteName:)` invites force-unwraps (`!`) and forgotten
+  `removePersistentDomain(forName:)` teardowns that accumulate stale plist files
+  in `~/Library/Preferences`. `IsolatedDefaults` encapsulates unique suite
+  naming and automatic teardown in `deinit`.
+
+  Bans `UserDefaults.standard` and `UserDefaults(suiteName: ...)` across
+  `Tests/**/*.swift` outside `Tests/FloodlightTestSupport/**`. Passing
+  `isolated.defaults` as a `UserDefaults` value or annotating a parameter with
+  `: UserDefaults` does not trip this rule.
+files:
+  - "Tests/**/*.swift"
+ignores:
+  - "Tests/FloodlightTestSupport/**"
+rule:
+  any:
+    - pattern: UserDefaults.standard
+    - pattern: "UserDefaults(suiteName: $SUITE)"

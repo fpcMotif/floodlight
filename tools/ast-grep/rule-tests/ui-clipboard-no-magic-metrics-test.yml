@@ -1,0 +1,23 @@
+id: ui-clipboard-no-magic-metrics
+valid:
+  - 'VStack(spacing: 0) { Text("Row").lineLimit(6) }'
+  - 'HStack(spacing: FloodlightMetrics.clipboardPreviewSpacing) { EmptyView() }'
+  - 'Text("Title").font(FloodlightMetrics.Typography.inspectorTitle)'
+  - 'Text("Body").padding(FloodlightMetrics.clipboardCardPadding)'
+  - 'Text("Key").padding(.vertical, 1)'
+  - 'Text("Body").frame(maxWidth: .infinity, alignment: .leading)'
+  - 'Divider().opacity(FloodlightMetrics.clipboardDividerOpacity)'
+  - 'Button("Preview") {}.opacity(canPreview ? 1 : FloodlightMetrics.footerChipDisabledOpacity)'
+  - 'Text("Body").lineSpacing(FloodlightMetrics.clipboardTextLineSpacing)'
+  - 'RoundedRectangle(cornerRadius: FloodlightMetrics.clipboardCardCornerRadius, style: .continuous)'
+invalid:
+  - 'Text("Title").font(.system(size: 12, weight: .semibold))'
+  - 'Text("Title").font(Font.system(size: 11.5))'
+  - 'Text("Body").padding(14)'
+  - 'Text("Body").padding(.horizontal, 8)'
+  - 'Color.clear.frame(width: 16, height: 24)'
+  - 'Divider().opacity(0.4)'
+  - 'Text("Body").lineSpacing(3)'
+  - 'RoundedRectangle(cornerRadius: 6, style: .continuous)'
+  - 'VStack(alignment: .leading, spacing: 14) { EmptyView() }'
+  - 'HStack(spacing: 12) { EmptyView() }'

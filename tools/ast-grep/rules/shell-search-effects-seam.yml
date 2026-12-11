@@ -1,0 +1,32 @@
+id: shell-search-effects-seam
+language: Swift
+severity: error
+message: >-
+  Direct `NSWorkspace` launch/reveal or `NSPasteboard.general` access in Search
+  or UI — route result activation through `SelectedResultActionPerformer`
+  (ADR 0005) and pasteboard observation through `ClipboardCaptureService`.
+note: >-
+  Result execution and pasteboard I/O sit behind narrow seams so tests can drive
+  `SearchCoordinator` and SwiftUI views without launching real apps, mutating
+  the user's live clipboard, or racing own-write markers
+  (`NSPasteboard.PasteboardType.floodlightOwnWrite`).
+
+  Bans `NSWorkspace.shared.open`, `NSWorkspace.shared.openApplication`,
+  `NSWorkspace.shared.activateFileViewerSelecting`, and `NSPasteboard.general`
+  across `Sources/Floodlight/Search/**/*.swift` and
+  `Sources/Floodlight/UI/**/*.swift`, exempting
+  `SelectedResultActionPerformer.swift` and `ClipboardCaptureService.swift`.
+  Read-only workspace queries such as `NSWorkspace.shared.icon(forFile:)` do not
+  trip this rule.
+files:
+  - "Sources/Floodlight/Search/**/*.swift"
+  - "Sources/Floodlight/UI/**/*.swift"
+ignores:
+  - "Sources/Floodlight/Search/SelectedResultActionPerformer.swift"
+  - "Sources/Floodlight/Search/ClipboardCaptureService.swift"
+rule:
+  any:
+    - pattern: NSWorkspace.shared.open
+    - pattern: NSWorkspace.shared.openApplication
+    - pattern: NSWorkspace.shared.activateFileViewerSelecting
+    - pattern: NSPasteboard.general
