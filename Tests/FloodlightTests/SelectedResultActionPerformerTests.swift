@@ -503,7 +503,7 @@ struct SelectedResultActionPerformerTests {
     private func clipboardItem(
         id: String,
         title: String = "Snippet",
-        action: SearchAction,
+        action: SearchItemAction,
         fileURL: URL? = nil
     ) -> SearchItem {
         SearchItem(
