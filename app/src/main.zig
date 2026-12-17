@@ -710,9 +710,10 @@ fn openPanelWindow(
 pub fn main(init: std.process.Init) !void {
     const t_launch0 = latency_probe.nowNs();
     const home = init.environ_map.get("HOME") orelse return error.NoHome;
-    const support = try std.fs.path.join(gpa, &.{ home, "Library/Application Support/Nanospot" });
+    const support = try std.fs.path.joinZ(gpa, &.{ home, "Library/Application Support/Nanospot" });
     defer gpa.free(support);
     try std.Io.Dir.cwd().createDirPath(init.io, support);
+    _ = std.c.chmod(support, 0o700);
     const images_path = try std.fs.path.join(gpa, &.{ support, "clipboard-images" });
     defer gpa.free(images_path);
 
