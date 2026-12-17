@@ -47,7 +47,7 @@ bench-nanoui-latency:
 bench-nanoui-memory:
 	"$(ZIG)" run -lc scripts/bench_nanoui_memory.zig -- "$(ZIG)"
 
-BENCH_BASE ?= origin/main
+BENCH_BASE ?= origin/zig
 BENCH_BASE_DIR = .build/bench-base
 
 bench-regression:
