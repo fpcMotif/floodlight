@@ -99,15 +99,7 @@ package final class FFFIndex: @unchecked Sendable {
     }
 
     package func search(_ query: String, limit: UInt32 = 60) async throws -> [FFFSearchResult] {
-        let requestGeneration = reserveSearchGeneration()
-        return try await perform {
-            guard self.isLatestSearch(requestGeneration) else {
-                throw CancellationError()
-            }
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
-
+        try await performLatestSearch { handle in
             let resolvedQuery = Self.resolvePathQuery(
                 query,
                 rootURL: self.rootURL,
@@ -122,25 +114,14 @@ package final class FFFIndex: @unchecked Sendable {
                 return [exactItem]
             }
 
-            let envelope = resolvedQuery.fffQuery.withCString {
-                fff_search_mixed(
-                    handle,
-                    $0,
-                    nil,
-                    FFFEngineParameter.automaticThreadCount,
-                    FFFEngineParameter.firstPageIndex,
-                    limit,
-                    FFFEngineParameter.defaultComboBoostMultiplier,
-                    FFFEngineParameter.minimumComboCount
-                )
+            guard let raw = try Self.executeFilenameSearch(
+                handle: handle,
+                query: resolvedQuery.fffQuery,
+                limit: limit,
+                using: { fff_search_mixed($0, $1, $2, $3, $4, $5, $6, $7) }
+            ) else {
+                return []
             }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffMixedSearchResult.self)
             defer { fff_free_mixed_search_result(result) }
@@ -153,28 +134,12 @@ package final class FFFIndex: @unchecked Sendable {
                     return nil
                 }
 
-                let name = String(cString: namePointer)
-                let relativePath = String(cString: pathPointer)
-
-                // Application bundles are provided by ApplicationCatalog as one result.
-                if Self.hasApplicationBundleComponent(in: relativePath) {
-                    return nil
-                }
-
                 let scorePointer = fff_mixed_search_result_get_score(result, index)
-                let score = Int(scorePointer?.pointee.total ?? 0)
-                let isDirectory = item.pointee.item_type == 1
-                let url = self.rootURL.appendingPathComponent(
-                    relativePath,
-                    isDirectory: isDirectory
-                )
-
-                return FFFSearchResult(
-                    name: name,
-                    relativePath: relativePath,
-                    url: url,
-                    isDirectory: isDirectory,
-                    score: score,
+                return self.makeSearchResult(
+                    namePointer: namePointer,
+                    pathPointer: pathPointer,
+                    isDirectory: item.pointee.item_type == 1,
+                    score: Int(scorePointer?.pointee.total ?? 0),
                     modified: item.pointee.modified,
                     size: item.pointee.size
                 )
@@ -196,34 +161,15 @@ package final class FFFIndex: @unchecked Sendable {
         _ query: String,
         limit: UInt32 = 60
     ) async throws -> [FFFSearchResult] {
-        let requestGeneration = reserveSearchGeneration()
-        return try await perform {
-            guard self.isLatestSearch(requestGeneration) else {
-                throw CancellationError()
+        try await performLatestSearch { handle in
+            guard let raw = try Self.executeFilenameSearch(
+                handle: handle,
+                query: query,
+                limit: limit,
+                using: { fff_search($0, $1, $2, $3, $4, $5, $6, $7) }
+            ) else {
+                return []
             }
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
-
-            let envelope = query.withCString {
-                fff_search(
-                    handle,
-                    $0,
-                    nil,
-                    FFFEngineParameter.automaticThreadCount,
-                    FFFEngineParameter.firstPageIndex,
-                    limit,
-                    FFFEngineParameter.defaultComboBoostMultiplier,
-                    FFFEngineParameter.minimumComboCount
-                )
-            }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffSearchResult.self)
             defer { fff_free_search_result(result) }
@@ -236,24 +182,92 @@ package final class FFFIndex: @unchecked Sendable {
                     return nil
                 }
 
-                let relativePath = String(cString: pathPointer)
-                if Self.hasApplicationBundleComponent(in: relativePath) {
-                    return nil
-                }
-
                 let scorePointer = fff_search_result_get_score(result, index)
-                let url = self.rootURL.appendingPathComponent(relativePath)
-                return FFFSearchResult(
-                    name: String(cString: namePointer),
-                    relativePath: relativePath,
-                    url: url,
-                    isDirectory: false,
+                return self.makeSearchResult(
+                    namePointer: namePointer,
+                    pathPointer: pathPointer,
                     score: Int(scorePointer?.pointee.total ?? 0),
                     modified: item.pointee.modified,
                     size: item.pointee.size
                 )
             }
         }
+    }
+
+    private func performLatestSearch<T: Sendable>(
+        _ operation: @escaping @Sendable (UnsafeMutableRawPointer) throws -> T
+    ) async throws -> T {
+        let requestGeneration = reserveSearchGeneration()
+        return try await perform {
+            guard self.isLatestSearch(requestGeneration) else {
+                throw CancellationError()
+            }
+            let handle = try self.requireHandle()
+            return try operation(handle)
+        }
+    }
+
+    private func requireHandle() throws -> UnsafeMutableRawPointer {
+        guard let handle else {
+            throw FFFIndexError.message("The FFF index has not started.")
+        }
+        return handle
+    }
+
+    private func makeSearchResult(
+        namePointer: UnsafePointer<CChar>,
+        pathPointer: UnsafePointer<CChar>,
+        isDirectory: Bool = false,
+        score: Int,
+        modified: UInt64,
+        size: UInt64
+    ) -> FFFSearchResult? {
+        let relativePath = String(cString: pathPointer)
+        // Application bundles are provided by ApplicationCatalog as one result.
+        if Self.hasApplicationBundleComponent(in: relativePath) {
+            return nil
+        }
+
+        let url = rootURL.appendingPathComponent(relativePath, isDirectory: isDirectory)
+        return FFFSearchResult(
+            name: String(cString: namePointer),
+            relativePath: relativePath,
+            url: url,
+            isDirectory: isDirectory,
+            score: score,
+            modified: modified,
+            size: size
+        )
+    }
+
+    private static func executeFilenameSearch(
+        handle: UnsafeMutableRawPointer,
+        query: String,
+        limit: UInt32,
+        using search: (
+            UnsafeMutableRawPointer,
+            UnsafePointer<CChar>,
+            UnsafePointer<CChar>?,
+            UInt32,
+            UInt32,
+            UInt32,
+            Int32,
+            UInt32
+        ) -> UnsafeMutablePointer<FffResult>?
+    ) throws -> UnsafeMutableRawPointer? {
+        let envelope = query.withCString { queryPointer in
+            search(
+                handle,
+                queryPointer,
+                nil,
+                FFFEngineParameter.automaticThreadCount,
+                FFFEngineParameter.firstPageIndex,
+                limit,
+                FFFEngineParameter.defaultComboBoostMultiplier,
+                FFFEngineParameter.minimumComboCount
+            )
+        }
+        return try takeOptionalHandle(from: envelope)
     }
 
     private func reserveSearchGeneration() -> UInt64 {
@@ -289,9 +303,7 @@ package final class FFFIndex: @unchecked Sendable {
         while true {
             let slice = min(remaining, Self.scanWaitSliceMilliseconds)
             let progress = try await perform {
-                guard let handle = self.handle else {
-                    throw FFFIndexError.message("The FFF index has not started.")
-                }
+                let handle = try self.requireHandle()
                 try Self.requireSuccess(fff_wait_for_scan(handle, slice))
                 return try Self.scanProgress(handle)
             }
@@ -311,9 +323,7 @@ package final class FFFIndex: @unchecked Sendable {
         timeBudgetMilliseconds: UInt64 = 35
     ) async throws -> [FFFContentMatch] {
         try await perform {
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
             guard !query.isEmpty else { return [] }
 
             let envelope = query.withCString {
@@ -332,13 +342,7 @@ package final class FFFIndex: @unchecked Sendable {
                     FFFEngineParameter.classifyDefinitions
                 )
             }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
+            guard let raw = try Self.takeOptionalHandle(from: envelope) else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffGrepResult.self)
             defer { fff_free_grep_result(result) }
@@ -372,9 +376,7 @@ package final class FFFIndex: @unchecked Sendable {
 
     package func rescan() async throws {
         try await perform {
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
             try Self.requireSuccess(fff_scan_files(handle))
         }
     }
@@ -443,15 +445,7 @@ package final class FFFIndex: @unchecked Sendable {
     private static func scanProgress(
         _ handle: UnsafeMutableRawPointer
     ) throws -> FFFIndexProgress {
-        let envelope = fff_get_scan_progress(handle)
-        guard let envelope else { throw FFFIndexError.invalidResult }
-        defer { fff_free_result(envelope) }
-
-        guard envelope.pointee.success else {
-            throw FFFIndexError.message(errorMessage(from: envelope))
-        }
-        guard let raw = envelope.pointee.handle else { throw FFFIndexError.invalidResult }
-
+        let raw = try takeHandle(from: fff_get_scan_progress(handle))
         let progress = raw.assumingMemoryBound(to: FffScanProgress.self)
         defer { fff_free_scan_progress(progress) }
         return FFFIndexProgress(
@@ -462,11 +456,7 @@ package final class FFFIndex: @unchecked Sendable {
     }
 
     private static func requireSuccess(_ envelope: UnsafeMutablePointer<FffResult>?) throws {
-        guard let envelope else { throw FFFIndexError.invalidResult }
-        defer { fff_free_result(envelope) }
-        guard envelope.pointee.success else {
-            throw FFFIndexError.message(errorMessage(from: envelope))
-        }
+        _ = try takeOptionalHandle(from: envelope)
     }
 
     private static func withOptionalCString<Result>(
@@ -585,15 +575,23 @@ package final class FFFIndex: @unchecked Sendable {
         return String(candidatePath.dropFirst(prefix.count))
     }
 
-    private static func takeHandle(
+    private static func takeOptionalHandle(
         from envelope: UnsafeMutablePointer<FffResult>?
-    ) throws -> UnsafeMutableRawPointer {
+    ) throws -> UnsafeMutableRawPointer? {
         guard let envelope else { throw FFFIndexError.invalidResult }
         defer { fff_free_result(envelope) }
         guard envelope.pointee.success else {
             throw FFFIndexError.message(errorMessage(from: envelope))
         }
-        guard let handle = envelope.pointee.handle else { throw FFFIndexError.invalidResult }
+        return envelope.pointee.handle
+    }
+
+    private static func takeHandle(
+        from envelope: UnsafeMutablePointer<FffResult>?
+    ) throws -> UnsafeMutableRawPointer {
+        guard let handle = try takeOptionalHandle(from: envelope) else {
+            throw FFFIndexError.invalidResult
+        }
         return handle
     }
 
