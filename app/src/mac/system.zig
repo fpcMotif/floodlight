@@ -419,6 +419,15 @@ extern "c" fn CGContextSetInterpolationQuality(context: *anyopaque, quality: c_i
 const bgra_premultiplied: u32 = 2 | (2 << 12);
 const cg_interpolation_high: c_int = 3;
 
+threadlocal var srgb_color_space: ?*anyopaque = null;
+
+fn srgbColorSpace() ?*anyopaque {
+    if (srgb_color_space) |space| return space;
+    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse return null;
+    srgb_color_space = space;
+    return space;
+}
+
 pub const Icon = struct {
     bgra: []u8,
     width: u32,
@@ -452,11 +461,10 @@ pub fn iconPixels(gpa: std.mem.Allocator, path: []const u8, px: f64) ?Icon {
     const out = gpa.alloc(u8, @as(usize, side) * side * 4) catch return null;
     @memset(out, 0);
 
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
+    const space = srgbColorSpace() orelse {
         gpa.free(out);
         return null;
     };
-    defer pasteboard.CFRelease(space);
 
     const ctx = pasteboard.CGBitmapContextCreate(out.ptr, side, side, 8, @as(usize, side) * 4, space, bgra_premultiplied) orelse {
         gpa.free(out);
@@ -498,11 +506,10 @@ pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h
     const out = gpa.alloc(u8, @as(usize, dw) * dh * 4) catch return null;
     @memset(out, 0);
 
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
+    const space = srgbColorSpace() orelse {
         gpa.free(out);
         return null;
     };
-    defer pasteboard.CFRelease(space);
 
     const ctx = pasteboard.CGBitmapContextCreate(out.ptr, dw, dh, 8, @as(usize, dw) * 4, space, bgra_premultiplied) orelse {
         gpa.free(out);

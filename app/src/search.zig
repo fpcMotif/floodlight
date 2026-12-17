@@ -1,6 +1,7 @@
 //! What the panel searches: the installed apps, scored in memory, and the
 //! home folder's name index, mapped from disk by the Zig core.
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("nanospot_core");
 const clipboard = @import("clipboard.zig");
 const fsevents = @import("mac/fsevents.zig");
@@ -700,6 +701,8 @@ fn searchFiles(view: *const core.live.Layers, text: []const u8, out: []core.sear
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
 const qos_class_user_interactive: c_uint = 0x21;
+const qos_class_user_initiated: c_uint = 0x19;
+const worker_qos_class: c_uint = qos_class_user_initiated;
 
 const FileSearcher = struct {
     const max_query_bytes = 256;
@@ -849,7 +852,7 @@ const FileSearcher = struct {
     }
 
     fn run(fs: *FileSearcher) void {
-        _ = pthread_set_qos_class_self_np(qos_class_user_interactive, 0);
+        if (builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(worker_qos_class, 0);
         var query_buf: [max_query_bytes]u8 = undefined;
         var hits_buf: [max_file_hits]core.search.Hit = undefined;
         while (!fs.stopped) {
@@ -1138,4 +1141,9 @@ test "a file created under the root after launch is found within 2 s, and gone w
     try tmp.dir.deleteFile(t.io, "Documents/quarterly-report.pdf");
     const gone_ms = try waitForRow(&cat, "quarterly", "Documents/quarterly-report.pdf", false, 2000);
     try t.expect(gone_ms != null);
+}
+
+test "FileSearcher worker runs below user-interactive QoS" {
+    try t.expectEqual(qos_class_user_initiated, worker_qos_class);
+    try t.expect(worker_qos_class != qos_class_user_interactive);
 }

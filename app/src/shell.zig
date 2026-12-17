@@ -359,6 +359,7 @@ pub const Shell = struct {
         s.display_scale = @max(1, c.scale);
         panel_mod.Panel.view(&s.panel, c);
         if (s.panel.mode == .clipboard) s.syncBoardFirstPage();
+        s.icons.flush();
     }
 
     pub fn isHidden(s: *const Shell) bool {
@@ -547,7 +548,8 @@ pub const Shell = struct {
     }
 
     pub fn prefetchFrequentIcons(s: *Shell) void {
-        for (s.panel.frequentApps()) |row| s.icons.prefetch(row.path, .app);
+        for (s.panel.frequentApps()) |row| _ = s.icons.lookupOrEnqueue(row.path, .app);
+        s.icons.flush();
     }
 
     /// Runs the host's one-time cold calls (the accessibility check and the
