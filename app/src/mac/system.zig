@@ -439,6 +439,29 @@ fn iconCgImage(path: []const u8, px: f64) ?*anyopaque {
     return objc.msg(?*anyopaque, img, "CGImageForProposedRect:context:hints:", .{ &rect, @as(?objc.Object, null), @as(?objc.Object, null) });
 }
 
+fn renderCgImageToBgra(gpa: std.mem.Allocator, cg: *anyopaque, width: u32, height: u32, draw_rect: objc.CGRect) ?Icon {
+    std.debug.assert(width > 0 and height > 0);
+    const out = gpa.alloc(u8, @as(usize, width) * height * 4) catch return null;
+    @memset(out, 0);
+
+    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
+        gpa.free(out);
+        return null;
+    };
+    defer pasteboard.CFRelease(space);
+
+    const ctx = pasteboard.CGBitmapContextCreate(out.ptr, width, height, 8, @as(usize, width) * 4, space, bgra_premultiplied) orelse {
+        gpa.free(out);
+        return null;
+    };
+    defer pasteboard.CFRelease(ctx);
+
+    CGContextSetInterpolationQuality(ctx, cg_interpolation_high);
+    pasteboard.CGContextDrawImage(ctx, draw_rect, cg);
+    std.debug.assert(out.len == @as(usize, width) * height * 4);
+    return .{ .bgra = out, .width = width, .height = height };
+}
+
 pub fn iconPixels(gpa: std.mem.Allocator, path: []const u8, px: f64) ?Icon {
     const pool = objc.Pool.push();
     defer pool.pop();
@@ -449,29 +472,15 @@ pub fn iconPixels(gpa: std.mem.Allocator, path: []const u8, px: f64) ?Icon {
     const ih = pasteboard.CGImageGetHeight(cg);
     if (iw == 0 or ih == 0) return null;
 
-    const out = gpa.alloc(u8, @as(usize, side) * side * 4) catch return null;
-    @memset(out, 0);
-
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
-        gpa.free(out);
-        return null;
-    };
-    defer pasteboard.CFRelease(space);
-
-    const ctx = pasteboard.CGBitmapContextCreate(out.ptr, side, side, 8, @as(usize, side) * 4, space, bgra_premultiplied) orelse {
-        gpa.free(out);
-        return null;
-    };
-    defer pasteboard.CFRelease(ctx);
-
-    CGContextSetInterpolationQuality(ctx, cg_interpolation_high);
     const s_f: f64 = @floatFromInt(side);
     const scale = s_f / @as(f64, @floatFromInt(@max(iw, ih)));
     const dw = @as(f64, @floatFromInt(iw)) * scale;
     const dh = @as(f64, @floatFromInt(ih)) * scale;
-    pasteboard.CGContextDrawImage(ctx, .{ .origin = .{ .x = (s_f - dw) * 0.5, .y = (s_f - dh) * 0.5 }, .size = .{ .width = dw, .height = dh } }, cg);
-    std.debug.assert(out.len == @as(usize, side) * side * 4);
-    return .{ .bgra = out, .width = side, .height = side };
+    const draw_rect: objc.CGRect = .{
+        .origin = .{ .x = (s_f - dw) * 0.5, .y = (s_f - dh) * 0.5 },
+        .size = .{ .width = dw, .height = dh },
+    };
+    return renderCgImageToBgra(gpa, cg, side, side, draw_rect);
 }
 
 pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h: u32) ?Icon {
@@ -494,26 +503,11 @@ pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h
     ));
     const dw: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(iw)) * scale))));
     const dh: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(ih)) * scale))));
-
-    const out = gpa.alloc(u8, @as(usize, dw) * dh * 4) catch return null;
-    @memset(out, 0);
-
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
-        gpa.free(out);
-        return null;
+    const draw_rect: objc.CGRect = .{
+        .origin = .{ .x = 0, .y = 0 },
+        .size = .{ .width = @floatFromInt(dw), .height = @floatFromInt(dh) },
     };
-    defer pasteboard.CFRelease(space);
-
-    const ctx = pasteboard.CGBitmapContextCreate(out.ptr, dw, dh, 8, @as(usize, dw) * 4, space, bgra_premultiplied) orelse {
-        gpa.free(out);
-        return null;
-    };
-    defer pasteboard.CFRelease(ctx);
-
-    CGContextSetInterpolationQuality(ctx, cg_interpolation_high);
-    pasteboard.CGContextDrawImage(ctx, .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(dw), .height = @floatFromInt(dh) } }, cg);
-    std.debug.assert(out.len == @as(usize, dw) * dh * 4);
-    return .{ .bgra = out, .width = dw, .height = dh };
+    return renderCgImageToBgra(gpa, cg, dw, dh, draw_rect);
 }
 
 /// An app's icon as PNG at `px` pixels square, in `gpa`'s memory.
