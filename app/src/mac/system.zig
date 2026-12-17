@@ -385,19 +385,30 @@ pub fn loginItem() settings.LoginItem {
     return settings.LoginItem.fromServiceStatus(objc.msg(objc.NSInteger, service, "status", .{}));
 }
 
-pub fn setOpenAtLogin(on: bool) settings.LoginItem {
+pub fn setOpenAtLogin(on: bool) settings.LoginUpdate {
+    var failure: ?settings.LoginError = null;
     {
         const pool = objc.Pool.push();
         defer pool.pop();
-        const service = mainAppService() orelse return .unavailable;
+        const service = mainAppService() orelse return .{
+            .status = .unavailable,
+            .err = settings.LoginError.fromSlice("Install Nanospot in /Applications to change Open at login."),
+        };
         var err: ?objc.Object = null;
         const sel = if (on) "registerAndReturnError:" else "unregisterAndReturnError:";
         if (!objc.msg(objc.BOOL, service, sel, .{&err})) {
             const reason = if (err) |e| objc.fromNSString(objc.msg(?objc.Object, e, "localizedDescription", .{})) else "";
             std.log.err("open at login: {s} failed: {s}", .{ sel, reason });
+            const msg = if (reason.len > 0)
+                reason
+            else if (on)
+                "macOS could not enable Open at login."
+            else
+                "macOS could not disable Open at login.";
+            failure = settings.LoginError.fromSlice(msg);
         }
     }
-    return loginItem();
+    return .{ .status = loginItem(), .err = failure };
 }
 
 pub fn openLoginItemsSettings() void {
