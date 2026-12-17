@@ -302,7 +302,7 @@ struct SourceSearchEngineTests {
         let scopeChange = Task {
             try await engine.changeScope(to: URL(fileURLWithPath: "/new-scope"))
         }
-        try await scopeChangeIsInFlight(files)
+        try await mutationIsInFlight(files, named: "scope")
         let newStream = Task { await engine.search("new", immediate: true) }
 
         try await scopeChange.value
@@ -332,7 +332,7 @@ struct SourceSearchEngineTests {
         let scopeChange = Task {
             try await engine.changeScope(to: URL(fileURLWithPath: "/new-scope"))
         }
-        try await scopeChangeIsInFlight(files)
+        try await mutationIsInFlight(files, named: "scope")
         let firstQuery = Task { await engine.search("first", immediate: true) }
         try await Task.sleep(for: TestBudget.duration(.milliseconds(10)))
         let secondQuery = Task { await engine.search("second", immediate: true) }
@@ -360,7 +360,7 @@ struct SourceSearchEngineTests {
         let scopeChange = Task {
             try await engine.changeScope(to: URL(fileURLWithPath: "/new-scope"))
         }
-        try await scopeChangeIsInFlight(files)
+        try await mutationIsInFlight(files, named: "scope")
         let cancelled = Task { await engine.search("cancelled", immediate: true) }
         try await Task.sleep(for: TestBudget.duration(.milliseconds(10)))
         cancelled.cancel()
@@ -407,6 +407,108 @@ struct SourceSearchEngineTests {
         #expect(files.lifecycle == ["start", "rebuild"])
     }
 
+    @Test func failedRebuildResumesActiveQueryOnSameStream() async throws {
+        let file = SearchFixtures.file(name: "report.txt")
+        let files = ScriptedFileSource(indexed: [file], rebuildError: Failure.expected)
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var iterator = await engine.search("report", immediate: true).makeAsyncIterator()
+        _ = await iterator.next()
+
+        do {
+            try await engine.rebuild()
+            Issue.record("Expected rebuild to fail")
+        } catch Failure.expected {}
+
+        let next = await iterator.next()
+        let invalidated = try #require(next)
+        #expect(invalidated.candidates.isEmpty)
+        let resumed = try await nextSettled(&iterator)
+        #expect(resumed.candidates == [file])
+    }
+
+    @Test func newQueryDuringRebuildRemainsCurrent() async throws {
+        let file = SearchFixtures.file(name: "result.txt")
+        let files = ScriptedFileSource(
+            indexed: [file],
+            rebuildDelay: TestBudget.duration(.milliseconds(50))
+        )
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var old = await engine.search("old", immediate: true).makeAsyncIterator()
+        _ = await old.next()
+        let rebuild = Task { try await engine.rebuild() }
+        try await mutationIsInFlight(files, named: "rebuild")
+        let newStream = Task { await engine.search("new", immediate: true) }
+
+        try await rebuild.value
+        var current = await newStream.value.makeAsyncIterator()
+        let settled = try await nextSettled(&current)
+
+        #expect(settled.candidates == [file])
+        var oldEnd = await old.next()
+        while oldEnd != nil {
+            oldEnd = await old.next()
+        }
+        #expect(oldEnd == nil)
+    }
+
+    @Test func cancelledQueryWaitingOnRebuildDoesNotSuppressActiveQuery() async throws {
+        let original = SearchFixtures.application(name: "Original")
+        let files = ScriptedFileSource(rebuildDelay: TestBudget.duration(.milliseconds(100)))
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(immediate: [original]),
+            settings: ScriptedCatalog()
+        )
+        var active = await engine.search("original", immediate: true).makeAsyncIterator()
+        _ = try await nextSettled(&active)
+        let rebuild = Task { try await engine.rebuild() }
+        try await mutationIsInFlight(files, named: "rebuild")
+        let cancelled = Task { await engine.search("cancelled", immediate: true) }
+        try await Task.sleep(for: TestBudget.duration(.milliseconds(10)))
+        cancelled.cancel()
+
+        try await rebuild.value
+        _ = await cancelled.value
+        let resumed = try await nextSettled(&active)
+
+        #expect(resumed.candidates == [original])
+    }
+
+    @Test func concurrentScopeChangeAndRebuildSerializeInArrivalOrder() async throws {
+        let file = SearchFixtures.file(name: "serial.txt")
+        let files = ScriptedFileSource(
+            indexed: [file],
+            changeScopeDelay: TestBudget.duration(.milliseconds(50))
+        )
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var active = await engine.search("serial", immediate: true).makeAsyncIterator()
+        _ = try await nextSettled(&active)
+        let scopeChange = Task {
+            try await engine.changeScope(to: URL(fileURLWithPath: "/new-scope"))
+        }
+        try await mutationIsInFlight(files, named: "scope")
+        let rebuild = Task { try await engine.rebuild() }
+
+        try await scopeChange.value
+        try await rebuild.value
+        let resumed = try await nextSettled(&active)
+
+        #expect(files.lifecycle == ["start", "scope", "rebuild"])
+        #expect(resumed.candidates == [file])
+    }
+
     @Test func concurrentStartupFailureAndRetryRemainSingleFlight() async {
         let applications = ScriptedCatalog(.init(
             startDelay: TestBudget.duration(.milliseconds(30)),
@@ -440,8 +542,8 @@ struct SourceSearchEngineTests {
         return try await nextSettled(&iterator)
     }
 
-    /// Blocks until the engine is genuinely holding queries behind a scope
-    /// change.
+    /// Blocks until the engine is genuinely holding queries behind a file
+    /// mutation (`"scope"` or `"rebuild"`).
     ///
     /// The tests above depend on a query arriving *while* the mutation is in
     /// flight — arrive before it and the query simply becomes the current
@@ -449,16 +551,17 @@ struct SourceSearchEngineTests {
     /// fixed 10ms only guesses that the mutation's task got scheduled, and on
     /// a loaded runner it has not; the file source records the call itself, so
     /// that is the precondition to wait on.
-    private func scopeChangeIsInFlight(
+    private func mutationIsInFlight(
         _ files: ScriptedFileSource,
+        named event: String,
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
         let deadline = Date().addingTimeInterval(TestBudget.seconds(5))
         while Date() < deadline {
-            if files.lifecycle.contains("scope") { return }
+            if files.lifecycle.contains(event) { return }
             try await Task.sleep(for: .milliseconds(1))
         }
-        Issue.record("the scope change never started", sourceLocation: sourceLocation)
+        Issue.record("the \(event) mutation never started", sourceLocation: sourceLocation)
     }
 
     @concurrent

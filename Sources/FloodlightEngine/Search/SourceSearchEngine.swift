@@ -47,9 +47,108 @@ package protocol FileSource: Sendable {
     func track(query: String, selectedURL: URL)
 }
 
-package actor SourceSearchEngine: SourceSearching {
-    private enum Provenance: Sendable { case files, applications, settings }
+private enum Provenance: Hashable, Sendable {
+    case files
+    case applications
+    case settings
 
+    var startupLogSource: String {
+        switch self {
+        case .files: "files startup"
+        case .applications: "applications startup"
+        case .settings: "settings startup"
+        }
+    }
+}
+
+private struct OperationTicket {
+    let token: UInt64
+    let task: Task<Result<Void, any Error>, Never>
+}
+
+private func captureResult(
+    _ operation: @escaping @Sendable () async throws -> Void
+) async -> Result<Void, any Error> {
+    do {
+        try await operation()
+        return .success(())
+    } catch {
+        return .failure(error)
+    }
+}
+
+private struct StartupRegistry {
+    private var ready: Set<Provenance> = []
+    private var inFlight: [Provenance: OperationTicket] = [:]
+    private var nextToken: UInt64 = 0
+
+    func isReady(_ source: Provenance) -> Bool {
+        ready.contains(source)
+    }
+
+    func readinessSnapshot() -> Set<Provenance> {
+        ready
+    }
+
+    mutating func begin(
+        _ source: Provenance,
+        operation: @escaping @Sendable () async throws -> Void
+    ) -> OperationTicket? {
+        guard !ready.contains(source) else { return nil }
+        if let existing = inFlight[source] { return existing }
+        nextToken &+= 1
+        let ticket = OperationTicket(
+            token: nextToken,
+            task: Task { await captureResult(operation) }
+        )
+        inFlight[source] = ticket
+        return ticket
+    }
+
+    mutating func finish(
+        _ source: Provenance,
+        ticket: OperationTicket,
+        result: Result<Void, any Error>
+    ) -> Bool {
+        guard inFlight[source]?.token == ticket.token else { return false }
+        inFlight[source] = nil
+        if case .success = result { ready.insert(source) }
+        return true
+    }
+}
+
+private struct MutationQueue {
+    private var active: OperationTicket?
+    private var nextToken: UInt64 = 0
+
+    var pending: Task<Result<Void, any Error>, Never>? {
+        active?.task
+    }
+
+    mutating func enqueue(
+        _ operation: @escaping @Sendable () async throws -> Void
+    ) -> OperationTicket {
+        let predecessor = active?.task
+        nextToken &+= 1
+        let ticket = OperationTicket(
+            token: nextToken,
+            task: Task {
+                if let predecessor { _ = await predecessor.value }
+                return await captureResult(operation)
+            }
+        )
+        active = ticket
+        return ticket
+    }
+
+    mutating func finish(_ ticket: OperationTicket) -> Bool {
+        guard active?.token == ticket.token else { return false }
+        active = nil
+        return true
+    }
+}
+
+package actor SourceSearchEngine: SourceSearching {
     private struct Execution {
         let token: UInt64
         let query: String
@@ -58,33 +157,16 @@ package actor SourceSearchEngine: SourceSearching {
         var task: Task<Void, Never>?
     }
 
-    private struct SourceMutation {
-        let token: UInt64
-        let task: Task<Result<Void, any Error>, Never>
-    }
-
-    private struct Startup {
-        let token: UInt64
-        let task: Task<Result<Void, any Error>, Never>
-    }
-
     private let files: any FileSource
     private let applications: any Catalog
     private let settings: any Catalog
-    private var filesReady = false
-    private var applicationsReady = false
-    private var settingsReady = false
-    private var filesStartup: Startup?
-    private var applicationsStartup: Startup?
-    private var settingsStartup: Startup?
-    private var sourceMutation: SourceMutation?
+    private var startups = StartupRegistry()
+    private var mutations = MutationQueue()
     private var execution: Execution?
     private var selectionProvenance: [String: [SearchItem.ID: Provenance]] = [:]
     private var provenanceQueries: [String] = []
     private var pendingSearchToken: UInt64?
     private var nextToken: UInt64 = 0
-    private var nextMutationToken: UInt64 = 0
-    private var nextStartupToken: UInt64 = 0
 
     package init(
         files: any FileSource,
@@ -97,19 +179,17 @@ package actor SourceSearchEngine: SourceSearching {
     }
 
     package func warmUp() async {
-        let readinessBefore = (filesReady, applicationsReady, settingsReady)
+        let readinessBefore = startups.readinessSnapshot()
         _ = await ensureStarted()
-        async let applicationRefresh = isolatedRefresh("applications") {
+        async let applicationRefresh = isolated(false, source: "applications refresh") {
             try await self.applications.refreshIfNeeded()
         }
-        async let settingsRefresh = isolatedRefresh("settings") {
+        async let settingsRefresh = isolated(false, source: "settings refresh") {
             try await self.settings.refreshIfNeeded()
         }
         let refreshes = await (applicationRefresh, settingsRefresh)
-        let readinessChanged = readinessBefore.0 != filesReady
-            || readinessBefore.1 != applicationsReady
-            || readinessBefore.2 != settingsReady
-        let refreshesMovedOrFailed = refreshes.0.changed || refreshes.1.changed
+        let readinessChanged = readinessBefore != startups.readinessSnapshot()
+        let refreshesMovedOrFailed = refreshes.0.value || refreshes.1.value
             || refreshes.0.failed || refreshes.1.failed
         guard readinessChanged || refreshesMovedOrFailed,
               let active = invalidateActiveExecution()
@@ -126,8 +206,8 @@ package actor SourceSearchEngine: SourceSearching {
         nextToken &+= 1
         let token = nextToken
         pendingSearchToken = token
-        if let sourceMutation {
-            _ = await sourceMutation.task.value
+        if let mutation = mutations.pending {
+            _ = await mutation.value
         }
         guard !Task.isCancelled else {
             if pendingSearchToken == token {
@@ -170,53 +250,25 @@ package actor SourceSearchEngine: SourceSearching {
     }
 
     package func changeScope(to url: URL) async throws {
-        let active = invalidateActiveExecution()
-        let files = files
-        let predecessor = sourceMutation?.task
-        nextMutationToken &+= 1
-        let token = nextMutationToken
-        let mutation = Task<Result<Void, any Error>, Never> { [weak self] in
-            guard let self else { return .failure(CancellationError()) }
-            if let predecessor { _ = await predecessor.value }
-            do {
-                try await ensureFilesReady()
-                try await files.changeScope(to: url)
-                return .success(())
-            } catch {
-                return .failure(error)
-            }
-        }
-        sourceMutation = SourceMutation(token: token, task: mutation)
-        let result = await mutation.value
-        if sourceMutation?.token == token {
-            sourceMutation = nil
-            if let active { restart(active) }
-        }
-        try result.get()
+        try await performFileMutation { [files] in try await files.changeScope(to: url) }
     }
 
     package func rebuild() async throws {
+        try await performFileMutation { [files] in try await files.rebuild() }
+    }
+
+    private func performFileMutation(
+        _ operation: @escaping @Sendable () async throws -> Void
+    ) async throws {
         let active = invalidateActiveExecution()
-        let files = files
-        let predecessor = sourceMutation?.task
-        nextMutationToken &+= 1
-        let token = nextMutationToken
-        let mutation = Task<Result<Void, any Error>, Never> { [weak self] in
-            guard let self else { return .failure(CancellationError()) }
-            if let predecessor { _ = await predecessor.value }
-            do {
-                try await ensureFilesReady()
-                try await files.rebuild()
-                return .success(())
-            } catch {
-                return .failure(error)
-            }
+        let ticket = mutations.enqueue { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await ensureFilesReady()
+            try await operation()
         }
-        sourceMutation = SourceMutation(token: token, task: mutation)
-        let result = await mutation.value
-        if sourceMutation?.token == token {
-            sourceMutation = nil
-            if let active { restart(active) }
+        let result = await ticket.task.value
+        if mutations.finish(ticket), let active {
+            restart(active)
         }
         try result.get()
     }
@@ -239,7 +291,7 @@ package actor SourceSearchEngine: SourceSearching {
         let searchSignpost = FloodlightPerformance.begin("SourceSearch")
         defer { FloodlightPerformance.end("SourceSearch", id: searchSignpost) }
 
-        if let sourceMutation { _ = await sourceMutation.task.value }
+        if let mutation = mutations.pending { _ = await mutation.value }
         guard isCurrent(token), !Task.isCancelled else { return }
         let appPage = applications.immediatePage(for: query, limit: 12)
         let settingsPage = settings.immediatePage(for: query, limit: 24)
@@ -248,7 +300,7 @@ package actor SourceSearchEngine: SourceSearching {
             (settingsPage.items, Provenance.settings),
         ])
         var initialPending: Set<SearchItemKind> = [.application, .file, .folder]
-        if !settingsReady { initialPending.insert(.systemSetting) }
+        if !startups.isReady(.settings) { initialPending.insert(.systemSetting) }
         publish(
             token: token,
             snapshot: SearchSnapshot(
@@ -270,10 +322,10 @@ package actor SourceSearchEngine: SourceSearching {
         var degraded = await ensureStarted()
         guard isCurrent(token), !Task.isCancelled else { return }
 
-        async let applicationRefresh = isolatedRefresh("applications") {
+        async let applicationRefresh = isolated(false, source: "applications refresh") {
             try await self.applications.refreshIfNeeded()
         }
-        async let settingsRefresh = isolatedRefresh("settings") {
+        async let settingsRefresh = isolated(false, source: "settings refresh") {
             try await self.settings.refreshIfNeeded()
         }
         let refreshes = await (applicationRefresh, settingsRefresh)
@@ -287,12 +339,12 @@ package actor SourceSearchEngine: SourceSearching {
         let currentSettingsPage = settings.immediatePage(for: query, limit: 24)
 
         let indexedSignpost = FloodlightPerformance.begin("IndexedSourceSearch")
-        async let fileResult = isolated { try await self.files.indexedItems(for: query, limit: 12) }
-        async let appResult = isolated { try await self.applications.indexedItems(
+        async let file = isolated([]) { try await self.files.indexedItems(for: query, limit: 12) }
+        async let app = isolated([]) { try await self.applications.indexedItems(
             for: query,
             limit: 12
         ) }
-        let (indexedFiles, indexedApps) = await (fileResult, appResult)
+        let (indexedFiles, indexedApps) = await (file, app)
         FloodlightPerformance.end("IndexedSourceSearch", id: indexedSignpost)
         degraded = degraded || indexedFiles.failed || indexedApps.failed
         guard isCurrent(token), !Task.isCancelled else { return }
@@ -321,7 +373,7 @@ package actor SourceSearchEngine: SourceSearching {
         try? await Task.sleep(for: .milliseconds(30))
         guard isCurrent(token), !Task.isCancelled else { return }
         let contentSignpost = FloodlightPerformance.begin("ContentSourceSearch")
-        let content = await isolated { try await self.files.contentItems(for: query) }
+        let content = await isolated([]) { try await self.files.contentItems(for: query) }
         FloodlightPerformance.end("ContentSourceSearch", id: contentSignpost)
         degraded = degraded || content.failed
         guard isCurrent(token), !Task.isCancelled else { return }
@@ -347,103 +399,50 @@ package actor SourceSearchEngine: SourceSearching {
         )
     }
 
-    private func isolated(_ operation: @escaping @Sendable () async throws -> [SearchItem]) async
-        -> (value: [SearchItem], failed: Bool)
-    {
+    private func isolated<Value: Sendable>(
+        _ fallback: Value,
+        source: String = "search source",
+        _ operation: @escaping @Sendable () async throws -> Value
+    ) async -> (value: Value, failed: Bool) {
         do {
             return try await (operation(), false)
         } catch is CancellationError {
-            return ([], false)
+            return (fallback, false)
         } catch {
-            log(error, source: "search source")
-            return ([], true)
-        }
-    }
-
-    private func isolatedRefresh(
-        _ source: String,
-        _ operation: @escaping @Sendable () async throws -> Bool
-    ) async -> (changed: Bool, failed: Bool) {
-        do {
-            return try await (operation(), false)
-        } catch is CancellationError {
-            return (false, false)
-        } catch {
-            log(error, source: "\(source) refresh")
-            return (false, true)
+            log(error, source: source)
+            return (fallback, true)
         }
     }
 
     private func ensureStarted() async -> Bool {
-        async let fileResult = startFiles()
-        async let applicationResult = startApplications()
-        async let settingsResult = startSettings()
+        async let fileResult = start(.files)
+        async let applicationResult = start(.applications)
+        async let settingsResult = start(.settings)
         let results = await (fileResult, applicationResult, settingsResult)
         if case (.success, .success, .success) = results { return false }
         return true
     }
 
     private func ensureFilesReady() async throws {
-        try await startFiles().get()
+        try await start(.files).get()
     }
 
-    private func startFiles() async -> Result<Void, any Error> {
-        guard !filesReady else { return .success(()) }
-        let startup = filesStartup ?? makeStartup { try await self.files.start() }
-        if filesStartup == nil { filesStartup = startup }
-        let result = await startup.task.value
-        if filesStartup?.token == startup.token {
-            filesStartup = nil
-            if case .success = result { filesReady = true }
-            if case let .failure(error) = result { log(error, source: "files startup") }
+    private func start(_ source: Provenance) async -> Result<Void, any Error> {
+        let operation: @Sendable () async throws -> Void = switch source {
+        case .files: { [files] in try await files.start() }
+        case .applications: { [applications] in try await applications.start() }
+        case .settings: { [settings] in try await settings.start() }
+        }
+        guard let ticket = startups.begin(source, operation: operation) else {
+            return .success(())
+        }
+        let result = await ticket.task.value
+        if startups.finish(source, ticket: ticket, result: result),
+           case let .failure(error) = result
+        {
+            log(error, source: source.startupLogSource)
         }
         return result
-    }
-
-    private func startApplications() async -> Result<Void, any Error> {
-        guard !applicationsReady else { return .success(()) }
-        let startup = applicationsStartup ?? makeStartup {
-            try await self.applications.start()
-        }
-        if applicationsStartup == nil { applicationsStartup = startup }
-        let result = await startup.task.value
-        if applicationsStartup?.token == startup.token {
-            applicationsStartup = nil
-            if case .success = result { applicationsReady = true }
-            if case let .failure(error) = result { log(error, source: "applications startup") }
-        }
-        return result
-    }
-
-    private func startSettings() async -> Result<Void, any Error> {
-        guard !settingsReady else { return .success(()) }
-        let startup = settingsStartup ?? makeStartup { try await self.settings.start() }
-        if settingsStartup == nil { settingsStartup = startup }
-        let result = await startup.task.value
-        if settingsStartup?.token == startup.token {
-            settingsStartup = nil
-            if case .success = result { settingsReady = true }
-            if case let .failure(error) = result { log(error, source: "settings startup") }
-        }
-        return result
-    }
-
-    private func makeStartup(
-        _ operation: @escaping @Sendable () async throws -> Void
-    ) -> Startup {
-        nextStartupToken &+= 1
-        let token = nextStartupToken
-        return Startup(
-            token: token,
-            task: Task {
-                do {
-                    try await operation()
-                    return .success(())
-                } catch {
-                    return .failure(error)
-                }
-            }
-        )
     }
 
     private nonisolated func log(_ error: any Error, source: String) {
