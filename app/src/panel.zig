@@ -10,6 +10,7 @@ const chrome = @import("chrome.zig");
 const icons = @import("icons.zig");
 const list = @import("list.zig");
 const mac = @import("mac.zig");
+const row_meta_mod = @import("row_meta.zig");
 const stage_clock = @import("stage_clock.zig");
 const panel_completion = @import("panel/completion.zig");
 const panel_suggestions = @import("panel/suggestions.zig");
@@ -110,10 +111,16 @@ pub const Hooks = struct {
     describe_date: *const fn (?*anyopaque, i64, std.mem.Allocator) []const u8,
     /// "Today at 3:03 PM": the board inspector's Copied and Pinned.
     detailed_date: *const fn (?*anyopaque, f64, std.mem.Allocator) []const u8,
+    /// Cached file/folder size and mtime, or null while stat runs off the UI thread.
+    row_meta: *const fn (?*anyopaque, []const u8, search.Kind) ?row_meta_mod.Meta = noRowMeta,
     suggest: *const fn (?*anyopaque, u64, []const u8) void = noSuggest,
 };
 
 fn noSuggest(_: ?*anyopaque, _: u64, _: []const u8) void {}
+
+fn noRowMeta(_: ?*anyopaque, _: []const u8, _: search.Kind) ?row_meta_mod.Meta {
+    return null;
+}
 
 pub const min_suggest_bytes = panel_suggestions.min_bytes;
 
@@ -171,8 +178,9 @@ pub const Panel = struct {
     board: board_mod.Board,
     field: ui.TextBuffer = .{},
     list: Results,
-    /// The catalog's rows for the answered query, before web suggestions.
-    base_rows: []const search.Row = &.{},
+    /// The catalog's rows for the answered query, before web suggestions,
+    /// with trailing capacity reserved for suggestions and web engines.
+    base_rows: search.RowBuffer = .{},
     /// The apps listed on an empty query, ready before the hot key lands;
     /// rebuilt only when a count or the app catalog changes.
     frequent_rows: []const search.Row = &.{},
@@ -233,7 +241,7 @@ pub const Panel = struct {
         p.list.reset();
         p.catalog.cancel();
         p.pending_select_key = null;
-        p.base_rows = &.{};
+        p.base_rows = .{};
         p.web.clear();
         p.completer.invalidateHistory();
         p.completer.reset();
@@ -625,7 +633,7 @@ pub const Panel = struct {
         const text = p.field.text();
         const trimmed = std.mem.trim(u8, text, " ");
         const session: search.Session = if (!p.hidden and p.mode == .search and trimmed.len > 0 and !p.list.needsQuery(text))
-            .{ .live = .{ .arena = p.list.allocator(), .query = text } }
+            .{ .live = .{ .arena = p.list.allocator(), .query = text, .trailing = search.max_trailing_rows } }
         else if ((!p.hidden and p.mode == .search and trimmed.len > 0) or p.retained_search.hidden_at != null)
             .retained
         else
@@ -676,7 +684,7 @@ pub const Panel = struct {
 
     fn failSearch(p: *Panel, err: anyerror) void {
         std.log.err("search: {s}", .{@errorName(err)});
-        p.base_rows = &.{};
+        p.base_rows = .{};
         p.web.clear();
         p.pending_select_key = null;
         p.completer.clearCurrent();
@@ -693,9 +701,10 @@ pub const Panel = struct {
         const a = p.list.beginQuery(text);
         if (text.len == 0) {
             p.catalog.cancel();
-            p.base_rows = try copyRows(a, p.frequentApps());
+            const copied = try copyRows(a, p.frequentApps());
+            p.base_rows = .{ .buf = copied, .len = copied.len };
         } else {
-            p.base_rows = try p.catalog.query(a, text);
+            p.base_rows = try p.catalog.queryBuffer(a, text, search.max_trailing_rows);
         }
         const need_fetch = p.web.lookupOrNeedFetch(p.list.arena.child_allocator, a, text, p.shouldSuggest(text), p.clock.now());
         try p.list.setRows(text, p.composeRows());
@@ -724,7 +733,7 @@ pub const Panel = struct {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len < min_suggest_bytes) return false;
         if (isPathLike(trimmed)) return false;
-        return !hasLinkRow(p.base_rows);
+        return !hasLinkRow(p.base_rows.items());
     }
 
     pub fn pendingSuggestSeq(p: *const Panel) u64 {
@@ -748,16 +757,23 @@ pub const Panel = struct {
     /// The catalog's rows, a Google row per suggestion, then one row per
     /// other web engine. Links and paths are not web queries, so they get no
     /// engine rows.
-    fn composeRows(p: *Panel) []const search.Row {
-        if (p.base_rows.len == 0) return p.base_rows;
+    fn composeRows(p: *Panel) []search.Row {
+        const base = p.base_rows.items();
+        if (base.len == 0) return base;
         const query = std.mem.trim(u8, p.field.text(), " \t\r\n");
-        const engines = p.mode == .search and query.len > 0 and !isPathLike(query) and !hasLinkRow(p.base_rows);
+        const engines = p.mode == .search and query.len > 0 and !isPathLike(query) and !hasLinkRow(base);
         const engine_count = if (engines) search.web_engines.len else 0;
-        if (p.web.items.len == 0 and engine_count == 0) return p.base_rows;
+        if (p.web.items.len == 0 and engine_count == 0) return base;
+        const total = base.len + p.web.items.len + engine_count;
         const a = p.list.allocator();
-        const out = a.alloc(search.Row, p.base_rows.len + p.web.items.len + engine_count) catch return p.base_rows;
-        @memcpy(out[0..p.base_rows.len], p.base_rows);
-        var n: usize = p.base_rows.len;
+        const out: []search.Row = if (total <= p.base_rows.buf.len)
+            p.base_rows.buf[0..total]
+        else blk: {
+            const allocated = a.alloc(search.Row, total) catch return base;
+            @memcpy(allocated[0..base.len], base);
+            break :blk allocated;
+        };
+        var n: usize = base.len;
         for (p.web.items) |s| {
             const url = search.webSearchUrl(a, s) catch continue;
             out[n] = .{

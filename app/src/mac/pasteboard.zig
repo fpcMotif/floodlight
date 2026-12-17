@@ -3,6 +3,7 @@ const std = @import("std");
 const nanoui = @import("nanoui");
 const objc = nanoui.objc;
 const clipboard = @import("../clipboard.zig");
+const date_format = @import("../date_format.zig");
 
 pub extern "c" fn objc_getClass(name: [*:0]const u8) ?objc.Object;
 pub extern "c" fn CFRelease(obj: *anyopaque) void;
@@ -357,8 +358,6 @@ pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8
 
 const DateFormatters = struct {
     threadlocal var time_fmt: ?objc.Object = null;
-    threadlocal var weekday_fmt: ?objc.Object = null;
-    threadlocal var date_fmt: ?objc.Object = null;
     threadlocal var detailed_fmt: ?objc.Object = null;
 
     fn timeOnly() objc.Object {
@@ -367,23 +366,6 @@ const DateFormatters = struct {
         objc.msg(void, f, "setDateStyle:", .{@as(objc.NSUInteger, 0)});
         objc.msg(void, f, "setTimeStyle:", .{@as(objc.NSUInteger, 1)});
         time_fmt = f;
-        return f;
-    }
-
-    fn weekdayOnly() objc.Object {
-        if (weekday_fmt) |f| return f;
-        const f = objc.msg(objc.Object, objc.class("NSDateFormatter"), "new", .{});
-        objc.msg(void, f, "setLocalizedDateFormatFromTemplate:", .{objc.nsString("EEEE")});
-        weekday_fmt = f;
-        return f;
-    }
-
-    fn dateOnly() objc.Object {
-        if (date_fmt) |f| return f;
-        const f = objc.msg(objc.Object, objc.class("NSDateFormatter"), "new", .{});
-        objc.msg(void, f, "setDateStyle:", .{@as(objc.NSUInteger, 2)});
-        objc.msg(void, f, "setTimeStyle:", .{@as(objc.NSUInteger, 0)});
-        date_fmt = f;
         return f;
     }
 
@@ -398,28 +380,7 @@ const DateFormatters = struct {
 };
 
 pub fn relativeDate(secs: i64, arena: std.mem.Allocator) []const u8 {
-    const pool = objc.Pool.push();
-    defer pool.pop();
-    const date = objc.msg(objc.Object, objc.class("NSDate"), "dateWithTimeIntervalSince1970:", .{@as(f64, @floatFromInt(secs))});
-    const now = objc.msg(objc.Object, objc.class("NSDate"), "date", .{});
-    const calendar = objc.msg(objc.Object, objc.class("NSCalendar"), "currentCalendar", .{});
-    const from = objc.msg(objc.Object, calendar, "startOfDayForDate:", .{date});
-    const to = objc.msg(objc.Object, calendar, "startOfDayForDate:", .{now});
-    const unit_day: objc.NSUInteger = 1 << 4;
-    const parts = objc.msg(objc.Object, calendar, "components:fromDate:toDate:options:", .{ unit_day, from, to, @as(objc.NSUInteger, 0) });
-    const days = objc.msg(objc.NSInteger, parts, "day", .{});
-    if (days == 1) return "Yesterday";
-    if (days == 0) {
-        const s = objc.fromNSString(objc.msg(?objc.Object, DateFormatters.timeOnly(), "stringFromDate:", .{date}));
-        return std.fmt.allocPrint(arena, "Today at {s}", .{s}) catch "";
-    }
-    if (days >= 2 and days <= 6) {
-        const w = objc.fromNSString(objc.msg(?objc.Object, DateFormatters.weekdayOnly(), "stringFromDate:", .{date}));
-        const weekday = arena.dupe(u8, w) catch return "";
-        const s = objc.fromNSString(objc.msg(?objc.Object, DateFormatters.timeOnly(), "stringFromDate:", .{date}));
-        return std.fmt.allocPrint(arena, "{s} at {s}", .{ weekday, s }) catch "";
-    }
-    return arena.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, DateFormatters.dateOnly(), "stringFromDate:", .{date}))) catch "";
+    return date_format.relativeDate(secs, arena);
 }
 
 /// "Today at 3:03 PM", "Yesterday at 3:03 PM", else the date and time.

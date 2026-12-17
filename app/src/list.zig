@@ -11,8 +11,9 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         const Self = @This();
 
         arena: std.heap.ArenaAllocator,
-        rows: []const Item = &.{},
+        rows: []Item = &.{},
         visible: []Item = &.{},
+        counts: std.enums.EnumArray(Filter, usize) = .initFill(0),
         filter: Filter = .all,
         selected: usize = 0,
         /// The selection moved or the rows changed: scroll it into view.
@@ -39,6 +40,7 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         pub fn reset(l: *Self) void {
             l.rows = &.{};
             l.visible = &.{};
+            l.counts = .initFill(0);
             l.query.clearRetainingCapacity();
             l.filter = .all;
             l.selected = 0;
@@ -69,11 +71,12 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
             _ = l.arena.reset(.retain_capacity);
             l.rows = &.{};
             l.visible = &.{};
+            l.counts = .initFill(0);
             return l.arena.allocator();
         }
 
         /// On error nothing is answered: the next refresh asks again.
-        pub fn setRows(l: *Self, query: []const u8, rows: []const Item) !void {
+        pub fn setRows(l: *Self, query: []const u8, rows: []Item) !void {
             if (!std.mem.eql(u8, query, l.query.items)) {
                 try l.query.ensureTotalCapacity(l.arena.child_allocator, query.len);
                 l.query.clearRetainingCapacity();
@@ -82,6 +85,7 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
             l.rows = rows;
             l.stale = false;
             l.failed = false;
+            l.recomputeCounts();
             l.applyFilter();
             const key = l.kept orelse return;
             l.kept = null;
@@ -94,11 +98,12 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         /// Rows for the query already answered, allocated from `allocator()`:
         /// more arrived late. The selection keeps its row, or its place when
         /// that row is gone.
-        pub fn replaceRows(l: *Self, rows: []const Item) void {
+        pub fn replaceRows(l: *Self, rows: []Item) void {
             const at = l.selected;
             const key: ?Key = if (at < l.visible.len) keyOf(l.visible[at]) else null;
             const reveal = l.reveal;
             l.rows = rows;
+            l.recomputeCounts();
             l.applyFilter();
             if (l.visible.len > 0) l.selected = @min(at, l.visible.len - 1);
             if (key) |k| for (l.visible, 0..) |x, i| if (std.meta.eql(keyOf(x), k)) {
@@ -117,16 +122,14 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         pub fn fail(l: *Self) void {
             l.rows = &.{};
             l.visible = &.{};
+            l.counts = .initFill(0);
             l.selected = 0;
             l.kept = null;
             l.failed = true;
         }
 
         pub fn count(l: *const Self, f: Filter) usize {
-            if (f == .all) return l.rows.len;
-            var n: usize = 0;
-            for (l.rows) |x| n += @intFromBool(f.includes(x));
-            return n;
+            return l.counts.get(f);
         }
 
         pub fn selectFilter(l: *Self, f: Filter) void {
@@ -134,25 +137,45 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
             l.applyFilter();
         }
 
+        fn recomputeCounts(l: *Self) void {
+            l.counts = .initFill(0);
+            l.counts.set(.all, l.rows.len);
+            const filters = comptime std.enums.values(Filter);
+            for (l.rows) |x| {
+                inline for (filters) |f| {
+                    if (f != .all and f.includes(x)) {
+                        l.counts.getPtr(f).* += 1;
+                    }
+                }
+            }
+        }
+
         fn applyFilter(l: *Self) void {
-            const out = l.arena.allocator().alloc(Item, l.rows.len) catch {
+            if (l.filter == .all) {
+                l.visible = l.rows;
+                l.selected = 0;
+                l.reveal = true;
+                return;
+            }
+            const wanted = l.counts.get(l.filter);
+            if (wanted == 0) {
+                l.visible = &.{};
+                l.selected = 0;
+                l.reveal = true;
+                return;
+            }
+            const out = l.arena.allocator().alloc(Item, wanted) catch {
                 l.visible = &.{};
                 l.selected = 0;
                 l.failed = true;
                 return;
             };
-            if (l.filter == .all) {
-                @memcpy(out, l.rows);
-                l.visible = out;
-                l.selected = 0;
-                l.reveal = true;
-                return;
-            }
             var n: usize = 0;
             for (l.rows) |x| if (l.filter.includes(x)) {
                 out[n] = x;
                 n += 1;
             };
+            std.debug.assert(n == wanted);
             l.visible = out[0..n];
             l.selected = 0;
             l.reveal = true;

@@ -8,6 +8,7 @@ const clipboard = @import("../clipboard.zig");
 const board_mod = @import("../board.zig");
 const chrome = @import("../chrome.zig");
 const icons = @import("../icons.zig");
+const row_meta = @import("../row_meta.zig");
 const h = @import("helpers.zig");
 const t = std.testing;
 
@@ -1465,12 +1466,42 @@ fn manyFilesCatalog(tmp: *std.testing.TmpDir, count: usize) !search.Catalog {
     return cat;
 }
 
+const AsyncMetaHooks = struct {
+    stub: StubHooks = .{},
+    cache: row_meta.Cache,
+
+    fn rowMeta(ctx: ?*anyopaque, path: []const u8, kind: search.Kind) ?row_meta.Meta {
+        const self: *AsyncMetaHooks = @ptrCast(@alignCast(ctx));
+        return self.cache.lookupOrEnqueue(path, kind == .file);
+    }
+
+    fn request(ctx: ?*anyopaque) void {
+        const self: *AsyncMetaHooks = @ptrCast(@alignCast(ctx));
+        self.stub.requests += 1;
+    }
+
+    fn hooks(self: *AsyncMetaHooks) panel_mod.Hooks {
+        return .{
+            .ctx = self,
+            .clock = self.stub.clock.binding(),
+            .request = request,
+            .app_icon = StubHooks.icon,
+            .describe_date = StubHooks.date(i64),
+            .detailed_date = StubHooks.date(f64),
+            .row_meta = rowMeta,
+        };
+    }
+};
+
 test "a keystroke stats only the rows in view" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var cat = try manyFilesCatalog(&tmp, 40);
     defer cat.deinit();
-    var hooks: StubHooks = .{};
+    var wake: WakeSignal = .{};
+    var hooks: AsyncMetaHooks = .{ .cache = .init(t.allocator) };
+    defer hooks.cache.deinit();
+    hooks.cache.startWorker(t.io, wake.rowMetaBinding());
     var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
     defer p.deinit();
 
@@ -1479,6 +1510,14 @@ test "a keystroke stats only the rows in view" {
     defer tester.deinit();
 
     tester.typeText("item");
+    // No synchronous stat on the UI thread during the initial frame.
+    var initial_stamped: usize = 0;
+    for (p.list.visible) |r| initial_stamped += @intFromBool(r.stamped);
+    try t.expectEqual(@as(usize, 0), initial_stamped);
+
+    wake.wait();
+    try t.expect(hooks.cache.poll());
+    tester.frame();
     var stamped_count: usize = 0;
     for (p.list.visible) |r| stamped_count += @intFromBool(r.stamped);
     try t.expect(stamped_count > 0);
@@ -1490,7 +1529,10 @@ test "a row scrolled into view shows its size and date" {
     defer tmp.cleanup();
     var cat = try manyFilesCatalog(&tmp, 40);
     defer cat.deinit();
-    var hooks: StubHooks = .{};
+    var wake: WakeSignal = .{};
+    var hooks: AsyncMetaHooks = .{ .cache = .init(t.allocator) };
+    defer hooks.cache.deinit();
+    hooks.cache.startWorker(t.io, wake.rowMetaBinding());
     var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
     defer p.deinit();
 
@@ -1502,6 +1544,13 @@ test "a row scrolled into view shows its size and date" {
     try t.expect(!p.list.visible[30].stamped);
     for (0..30) |_| _ = tester.shortcut(.{ .key = ui.Shortcut.down });
     tester.frame();
+    // Wait until the worker finishes statting the newly visible row 30.
+    var tries: usize = 0;
+    while (!p.list.visible[30].stamped and tries < 16) : (tries += 1) {
+        wake.wait();
+        _ = hooks.cache.poll();
+        tester.frame();
+    }
     try t.expect(p.list.visible[30].stamped);
     try t.expect(p.list.visible[30].modified != null);
     try t.expect(p.list.visible[30].modified_label.len > 0);

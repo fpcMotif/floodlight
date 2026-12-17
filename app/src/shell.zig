@@ -10,6 +10,7 @@ const clipboard = @import("clipboard.zig");
 const presence = @import("presence.zig");
 const chrome = @import("chrome.zig");
 const icons_mod = @import("icons.zig");
+const row_meta_mod = @import("row_meta.zig");
 const mac = @import("mac.zig");
 
 const metrics = chrome.metrics;
@@ -291,6 +292,7 @@ pub const Shell = struct {
     panel: panel_mod.Panel,
     presence: presence.Presence,
     icons: icons_mod.Cache,
+    row_meta: row_meta_mod.Cache,
     paste_target: mac.RunningApp = .{},
     paste: PasteDelivery = .{},
     host_warmed: bool = false,
@@ -322,6 +324,7 @@ pub const Shell = struct {
                 },
             },
             .icons = undefined,
+            .row_meta = undefined,
             .menu_arena = .init(gpa),
             .scratch_arena = .init(gpa),
         };
@@ -334,15 +337,18 @@ pub const Shell = struct {
             .decode_image = decodeImage,
             .describe_date = describeDate,
             .detailed_date = detailedDate,
+            .row_meta = rowMeta,
             .suggest = suggestHook,
         });
         s.icons.initInPlace(gpa, metrics.top_hit_icon_size * default_display_scale);
+        s.row_meta.initInPlace(gpa);
         std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
     }
 
     pub fn deinit(s: *Shell) void {
         s.endSubmit();
+        s.row_meta.deinit();
         s.icons.deinit();
         s.freePasteTarget();
         s.scratch_arena.deinit();
@@ -542,6 +548,16 @@ pub const Shell = struct {
 
     pub fn pollIcons(s: *Shell) Outcome {
         const changed = s.icons.poll();
+        if (changed) s.panel.forgetPresented();
+        return .{ .redraw = changed and !s.isHidden() };
+    }
+
+    pub fn startRowMetaWorker(s: *Shell, io: std.Io, wake: row_meta_mod.Wake) void {
+        s.row_meta.startWorker(io, wake);
+    }
+
+    pub fn pollRowMeta(s: *Shell) Outcome {
+        const changed = s.row_meta.poll();
         if (changed) s.panel.forgetPresented();
         return .{ .redraw = changed and !s.isHidden() };
     }
@@ -795,6 +811,7 @@ pub const Shell = struct {
     fn evictIdleSession(s: *Shell, release_ephemeral: bool, release_caches: bool) void {
         s.panel.forgetPresented();
         s.clearIcons();
+        if (release_caches) s.row_meta.clear();
         s.panel.releaseIdle(release_ephemeral, release_caches);
         _ = s.scratch_arena.reset(.free_all);
         if (release_ephemeral) s.freePasteTarget();
@@ -854,6 +871,11 @@ pub const Shell = struct {
     fn describeDate(ctx: ?*anyopaque, secs: i64, arena: std.mem.Allocator) []const u8 {
         const s: *Shell = @ptrCast(@alignCast(ctx));
         return s.host.relative_date(s.host.ctx, secs, arena);
+    }
+
+    fn rowMeta(ctx: ?*anyopaque, path: []const u8, kind: search.Kind) ?row_meta_mod.Meta {
+        const s: *Shell = @ptrCast(@alignCast(ctx));
+        return s.row_meta.lookupOrEnqueue(path, kind == .file);
     }
 
     fn appIcon(ctx: ?*anyopaque, path: []const u8, kind: icons_mod.Kind) ?icons_mod.Image {

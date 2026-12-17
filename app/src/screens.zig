@@ -13,6 +13,7 @@ const settings = @import("settings.zig");
 const mac = @import("mac.zig");
 const chrome = @import("chrome.zig");
 const icons_mod = @import("icons.zig");
+const row_meta_mod = @import("row_meta.zig");
 
 const gpa = std.heap.c_allocator;
 const metrics = chrome.metrics;
@@ -44,7 +45,7 @@ const Stage = struct {
     icons: std.StringHashMapUnmanaged(mac.Icon) = .empty,
 
     fn hooks(s: *Stage) panel_mod.Hooks {
-        return .{ .ctx = s, .request = ignoreRequest, .app_icon = appIcon, .lookup_image = lookupImage, .decode_image = decodeImage, .describe_date = describeDate, .detailed_date = detailedDate };
+        return .{ .ctx = s, .request = ignoreRequest, .app_icon = appIcon, .lookup_image = lookupImage, .decode_image = decodeImage, .describe_date = describeDate, .detailed_date = detailedDate, .row_meta = rowMeta };
     }
 
     fn ignoreRequest(_: ?*anyopaque) void {}
@@ -102,6 +103,10 @@ const Stage = struct {
 
     fn detailedDate(_: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []const u8 {
         return mac.detailedDate(secs, arena);
+    }
+
+    fn rowMeta(_: ?*anyopaque, path: []const u8, kind: search.Kind) ?row_meta_mod.Meta {
+        return row_meta_mod.defaultStat(null, path, kind == .file);
     }
 
     fn write(s: *Stage, t: *ui.Tester, name: []const u8, dark: bool) !void {

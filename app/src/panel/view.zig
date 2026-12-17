@@ -153,9 +153,12 @@ fn footer(p: anytype, c: *ui.Context) void {
 fn rowView(p: anytype, c: *ui.Context, i: usize) void {
     const r = &p.list.visible[i];
     if ((r.kind == .file or r.kind == .folder) and !r.stamped) {
-        const a = p.list.allocator();
-        search.stamp(a, r);
-        if (r.modified) |secs| r.modified_label = p.hooks.describe_date(p.hooks.ctx, secs, a);
+        if (p.hooks.row_meta(p.hooks.ctx, r.path, r.kind)) |meta| {
+            r.stamped = true;
+            r.size = meta.size;
+            r.modified = meta.modified;
+            if (r.modified) |secs| r.modified_label = p.hooks.describe_date(p.hooks.ctx, secs, p.list.allocator());
+        }
     }
     const row: *const search.Row = r;
     ui.keyInt(c, i);

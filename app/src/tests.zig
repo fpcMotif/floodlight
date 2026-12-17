@@ -14,6 +14,8 @@ comptime {
     _ = @import("tests/settings_test.zig");
     _ = @import("tests/properties_test.zig");
     _ = @import("icons.zig");
+    _ = @import("row_meta.zig");
+    _ = @import("date_format.zig");
     _ = @import("stage_clock.zig");
     _ = @import("latency_probe.zig");
     _ = @import("mac/system.zig");
