@@ -413,7 +413,9 @@ pub const Board = struct {
         const S = ui.Shortcut;
         if (b.hasPartialRows()) {
             if (c.input.shortcut) |sc| {
-                if (sc.key == S.down and !sc.cmd and !sc.alt and !sc.ctrl and !sc.shift and b.list.selected + 1 >= b.list.visible.len) {
+                const down = sc.key == S.down and !sc.cmd and !sc.alt and !sc.ctrl and !sc.shift;
+                const ctrl_n = sc.key == 'n' and sc.ctrl and !sc.cmd and !sc.alt and !sc.shift;
+                if ((down or ctrl_n) and b.list.selected + 1 >= b.list.visible.len) {
                     b.ensureFullRows();
                 }
             }
@@ -483,7 +485,7 @@ pub const Board = struct {
             break :blk out;
         };
         for (Filter.options, 0..) |f, i| {
-            if (chrome.filterChip(c, bar, f.title(), b.list.filter == f, .{ .count = counts[i] })) {
+            if (chrome.filterChip(c, bar, f.title(), b.list.filter == f, .{ .count = counts[i] }, &b.list.reveal_filter)) {
                 if (f != .all) b.ensureFullRows();
                 b.list.selectFilter(f);
             }

@@ -17,6 +17,8 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
         selected: usize = 0,
         /// The selection moved or the rows changed: scroll it into view.
         reveal: bool = false,
+        /// The filter changed: scroll its chip into view.
+        reveal_filter: bool = false,
         /// The rows' source changed under an unchanged query.
         stale: bool = false,
         /// The last fetch failed: no rows, whatever the query matches.
@@ -43,6 +45,7 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
             l.filter = .all;
             l.selected = 0;
             l.reveal = false;
+            l.reveal_filter = false;
             l.stale = false;
             l.failed = false;
             l.kept = null;
@@ -131,6 +134,7 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
 
         pub fn selectFilter(l: *Self, f: Filter) void {
             l.filter = f;
+            l.reveal_filter = true;
             l.applyFilter();
         }
 

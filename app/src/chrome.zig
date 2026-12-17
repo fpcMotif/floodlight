@@ -189,7 +189,7 @@ pub fn pointerAlpha(rest: f32, it: ui.Interaction) f32 {
     return rest;
 }
 
-/// ⌘1… picks a filter from `options`, ↑↓ move the selection. Returns
+/// ⌘1… picks a filter from `options`, ↑↓ / ^P^N move the selection. Returns
 /// whether a filter was picked.
 pub fn listKeys(c: *ui.Context, l: anytype, options: anytype) bool {
     const S = ui.Shortcut;
@@ -201,8 +201,8 @@ pub fn listKeys(c: *ui.Context, l: anytype, options: anytype) bool {
         }
     }
     if (l.visible.len == 0) return picked;
-    if (c.shortcut(.{ .key = S.down })) l.move(true);
-    if (c.shortcut(.{ .key = S.up })) l.move(false);
+    if (c.shortcut(.{ .key = S.down }) or c.shortcut(.{ .key = 'n', .ctrl = true })) l.move(true);
+    if (c.shortcut(.{ .key = S.up }) or c.shortcut(.{ .key = 'p', .ctrl = true })) l.move(false);
     return picked;
 }
 
@@ -288,7 +288,7 @@ pub fn rowLead(c: *ui.Context, top_hit: bool) ui.Div {
 pub const ChipSlot = union(enum) { count: usize, loading };
 
 /// A filter chip with its count; returns whether it was clicked.
-pub fn filterChip(c: *ui.Context, bar: ui.Div, title: []const u8, selected: bool, slot: ChipSlot) bool {
+pub fn filterChip(c: *ui.Context, bar: ui.Div, title: []const u8, selected: bool, slot: ChipSlot, reveal: *bool) bool {
     const th = c.theme;
     ui.key(c, title);
     const empty = !selected and slot == .count and slot.count == 0;
@@ -299,9 +299,12 @@ pub fn filterChip(c: *ui.Context, bar: ui.Div, title: []const u8, selected: bool
     const it = c.interact(chip.index, .{});
     _ = chip.bg(th.text.alpha(pointerAlpha(if (selected) fill.chip_selected else 0, it)));
     const clicked = it.clicked;
-    if (clicked) {
-        c.changed = true;
-        revealChipInBar(c, bar, it.rect);
+    if (clicked) c.changed = true;
+    if (selected and reveal.*) {
+        if (it.rect != null and c.rects.get(bar.id()) != null) {
+            revealChipInBar(c, bar, it.rect);
+            reveal.* = false;
+        }
     }
     ui.text(c, title, .{ .size = type_size.chip, .weight = .semibold, .color = if (selected) th.text else quiet });
     const box = ui.div(c).w(metrics.chip_count_width).h(metrics.chip_count_height).center();

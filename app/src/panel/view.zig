@@ -91,7 +91,7 @@ fn filterBar(p: anytype, c: *ui.Context) void {
     var buf: [Filter.primary.len + Filter.dynamic.len]Filter = undefined;
     for (p.filterOptions(&buf)) |f| {
         const slot: chrome.ChipSlot = if (p.catalog.indexing() and f != .apps) .loading else .{ .count = p.list.count(f) };
-        if (chrome.filterChip(c, bar, f.title(), p.list.filter == f, slot)) p.selectFilter(f);
+        if (chrome.filterChip(c, bar, f.title(), p.list.filter == f, slot, &p.list.reveal_filter)) p.selectFilter(f);
     }
 }
 
@@ -167,6 +167,8 @@ fn rowView(p: anytype, c: *ui.Context, i: usize) void {
     if (it.clicked) {
         p.list.selected = i;
         p.pending_select_key = null;
+        p.field.focus();
+        c.changed = true;
     }
     if (it.double_clicked) p.ask(.{ .open = row.path });
     {
@@ -186,7 +188,7 @@ fn rowView(p: anytype, c: *ui.Context, i: usize) void {
     }
     chrome.rowKey(c, if (selected)
         .enter
-    else if (p.field.text().len == 0 and i > 0 and i < search.max_suggested_apps)
+    else if (p.field.text().len == 0 and i < search.max_suggested_apps)
         .{ .label = c.print("\u{2318}{d}", .{i + 1}) }
     else
         .none);
