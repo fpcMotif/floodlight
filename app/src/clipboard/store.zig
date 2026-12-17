@@ -417,6 +417,7 @@ pub const Store = struct {
     }
 
     fn addEntry(s: *Store, cap: Capture, source: []const u8, source_name: []const u8, now: f64, defer_release: bool) !bool {
+        if (model.isSensitiveSource(source, source_name)) return false;
         var hash: [32]u8 = undefined;
         const kind: Kind, const text: []const u8 = switch (cap) {
             .text => |t| .{ .text, t },
@@ -431,11 +432,10 @@ pub const Store = struct {
         if (cap == .image) try s.writeImage(&hash, "png", img.png);
         const content: Content = if (cap == .text) model.classify(text) else .plain;
         var detail_buf: [9]u8 = undefined;
-        const sensitive: i64 = @intFromBool(model.isSensitiveSource(source, source_name));
         try s.run("INSERT INTO entries(kind, text, created_at, source, source_name, width, height, byte_count, hash, thumbnail, image_format, stored_bytes, content_kind, content_detail, sensitive) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", .{
             @tagName(kind),                   text,                            now,                             source,                                              source_name,
             @as(i64, img.width),              @as(i64, img.height),            @as(i64, @intCast(img.png.len)), Blob{ .bytes = if (cap == .image) &hash else null }, Blob{ .bytes = img.thumbnail },
-            if (cap == .image) "png" else "", @as(i64, @intCast(img.png.len)), @tagName(content),               model.storedDetail(&detail_buf, content),            sensitive,
+            if (cap == .image) "png" else "", @as(i64, @intCast(img.png.len)), @tagName(content),               model.storedDetail(&detail_buf, content),            @as(i64, 0),
         });
         try s.keepWithinBudget(defer_release);
         s.bumpGeneration();
@@ -445,7 +445,8 @@ pub const Store = struct {
     /// Records what `board` holds, as copied from `app`. True when any of it
     /// was stored; a repeat of the newest entry is not.
     pub fn capture(s: *Store, arena: std.mem.Allocator, board: Pasteboard, app: App, now: f64) !bool {
-        const items = model.captures(arena, board, app.bundle_id);
+        if (model.isSensitiveSource(app.bundle_id, app.name)) return false;
+        const items = model.captures(arena, board, app);
         if (items.len == 0) return false;
         try s.run("BEGIN IMMEDIATE", .{});
         errdefer s.run("ROLLBACK", .{}) catch {};

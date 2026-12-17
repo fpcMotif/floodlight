@@ -729,15 +729,33 @@ test "Query History ranks by recency and frequency, evicts lowest-ranked entries
     try t.expectEqual(panel_mod.CompletionSource.top_hit, fx.p.currentCompletion().?.source);
 }
 
-test "the board field completes from past board queries and skips queries matching a sensitive entry" {
+const raw_sqlite = struct {
+    extern "c" fn sqlite3_open(path: [*:0]const u8, db: *?*anyopaque) c_int;
+    extern "c" fn sqlite3_close(db: *anyopaque) c_int;
+    extern "c" fn sqlite3_exec(db: *anyopaque, sql: [*:0]const u8, cb: ?*anyopaque, arg: ?*anyopaque, err: ?*anyopaque) c_int;
+
+    fn run(path: [:0]const u8, sql: [:0]const u8) !void {
+        var db: ?*anyopaque = null;
+        if (sqlite3_open(path, &db) != 0) return error.Sqlite;
+        defer _ = sqlite3_close(db.?);
+        if (sqlite3_exec(db.?, sql, null, null, null) != 0) return error.Sqlite;
+    }
+};
+
+test "the board field completes from past board queries, masks legacy sensitive rows, and skips queries matching them" {
     var cat: search.Catalog = .{ .gpa = t.allocator };
     defer cat.deinit();
     var mem = try TmpStore.init();
     defer mem.deinit();
-    var store = try openMemory(&mem);
+    {
+        var init_store = try clipboard.Store.open(mem.db, mem.images);
+        init_store.close();
+    }
+    try raw_sqlite.run(mem.db, "INSERT INTO entries(kind, text, created_at, source, source_name, content_kind, content_detail, sensitive) VALUES('text', 'vault-recovery-phrase-99', 200, 'com.1password.1password', '1Password', 'plain', '', 1);");
+    var store = try clipboard.Store.open(mem.db, mem.images);
     defer store.close();
     _ = try store.add(.{ .text = "quarterly invoice summary" }, "com.apple.Notes", "Notes", 100);
-    _ = try store.add(.{ .text = "vault-recovery-phrase-99" }, "com.1password.1password", "1Password", 200);
+    try t.expect(!try store.add(.{ .text = "new-secret-not-stored" }, "com.1password.1password", "1Password", 250));
 
     var hooks: StubHooks = .{};
     hooks.clock.advance(300);
@@ -749,6 +767,9 @@ test "the board field completes from past board queries and skips queries matchi
     try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
     defer tester.deinit();
     tester.settle(0.2);
+
+    try t.expect(tester.hasText(board_mod.sensitive_placeholder));
+    try t.expect(!tester.hasText("vault-recovery-phrase-99"));
 
     tester.typeText("quarterly invoice");
     tester.key(.enter);
@@ -770,6 +791,8 @@ test "the board field completes from past board queries and skips queries matchi
     p.showClipboard();
     tester.frame();
     tester.typeText("vault-recovery");
+    try t.expect(tester.hasText(board_mod.sensitive_placeholder));
+    try t.expect(!tester.hasText("vault-recovery-phrase-99"));
     tester.key(.enter);
     try t.expectEqualStrings("vault-recovery-phrase-99", p.pending.?.clipboard.paste.text);
     p.pending = null;

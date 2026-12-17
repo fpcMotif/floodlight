@@ -76,6 +76,7 @@ pub const board_metrics = struct {
 };
 
 pub const summon_label = "⌥⇧ C";
+pub const sensitive_placeholder = "Sensitive item";
 
 const held_key_gap_seconds = 0.15;
 const detail_kept_bytes = 1 << 20;
@@ -397,7 +398,9 @@ pub const Board = struct {
         const wait = held_key_gap_seconds - (c.time - b.detail_at);
         if (b.detail_passing and wait > 0) return c.frameIn(@floatCast(wait));
         b.detail_loaded = true;
-        if (b.store) |s| b.payload = s.load(b.detail_arena.allocator(), e, b.factsOf(e));
+        if (!e.isSensitive()) if (b.store) |s| {
+            b.payload = s.load(b.detail_arena.allocator(), e, b.factsOf(e));
+        };
     }
 
     /// One `stat` per entry the selection lands on, never one per frame.
@@ -527,14 +530,21 @@ pub const Board = struct {
         if (it.clicked) b.list.selected = i;
         b.iconView(c, host, e, i);
         {
+            const a = c.arena.allocator();
             const text = ui.div(c).column().grow().gap(space.text);
             defer text.end();
-            ui.text(c, e.title(c.arena.allocator()), .{ .size = type_size.row_title, .weight = .medium, .truncate = .ellipsis });
+            const sensitive = e.isSensitive();
+            const title = if (sensitive) sensitive_placeholder else e.title(a);
+            ui.text(c, title, .{ .size = type_size.row_title, .weight = .medium, .truncate = .ellipsis });
             {
                 const line = ui.div(c).row().gap(space.snug).itemsCenter();
                 defer line.end();
                 if (e.pinned_at != null) ui.icon(c, "pin.fill", .{ .size = board_metrics.pin_size, .weight = .semibold, .color = quiet });
-                ui.text(c, e.subtitle(c.arena.allocator(), b.clock.now()), .{ .size = type_size.chip, .weight = .medium, .color = quiet, .truncate = .middle });
+                const subtitle = if (sensitive) blk: {
+                    const when = clipboard.age(a, b.clock.now() - e.created_at);
+                    break :blk if (e.source_name.len > 0) c.print("{s} \u{00B7} {s}", .{ e.source_name, when }) else when;
+                } else e.subtitle(a, b.clock.now());
+                ui.text(c, subtitle, .{ .size = type_size.chip, .weight = .medium, .color = quiet, .truncate = .middle });
             }
         }
         chrome.rowKey(c, if (selected) .enter else .none);
@@ -548,6 +558,14 @@ pub const Board = struct {
         const amber = chrome.hue(th, .amber);
         const cyan = chrome.hue(th, .cyan);
         const gray = chrome.tone(th).secondary;
+        const tile = struct {
+            fn draw(cx: *ui.Context, symbol: []const u8, color: ui.Color) void {
+                const t = ui.div(cx).w(size).h(size).center().rounded(metrics.icon_tile_radius).bg(color.alpha(fill.tile));
+                defer t.end();
+                ui.icon(cx, symbol, .{ .size = size * board_metrics.tile_symbol_scale, .color = color });
+            }
+        }.draw;
+        if (e.isSensitive()) return tile(c, "lock.fill", gray);
         if (e.kind == .image) {
             const keep = b.list.filter == .all and host.query.len == 0 and i < board_metrics.first_page_rows;
             if (b.rowThumbnail(c, host, e, size, keep)) |img| {
@@ -557,13 +575,6 @@ pub const Board = struct {
                 return;
             }
         }
-        const tile = struct {
-            fn draw(cx: *ui.Context, symbol: []const u8, color: ui.Color) void {
-                const t = ui.div(cx).w(size).h(size).center().rounded(metrics.icon_tile_radius).bg(color.alpha(fill.tile));
-                defer t.end();
-                ui.icon(cx, symbol, .{ .size = size * board_metrics.tile_symbol_scale, .color = color });
-            }
-        }.draw;
         switch (e.kind) {
             .image => return tile(c, "photo", gray),
             .text => switch (e.content) {
@@ -629,6 +640,13 @@ pub const Board = struct {
         const max_h: u32 = @intFromFloat(@max(1, @ceil(board_metrics.media_height * c.scale)));
         const col = ui.div(c).column().wFull().gap(space.pad);
         defer col.end();
+        if (e.isSensitive()) {
+            const head = ui.div(c).row().gap(space.snug).itemsCenter();
+            defer head.end();
+            ui.icon(c, "lock.fill", .{ .size = type_size.inspector_row, .weight = .semibold, .color = quiet });
+            ui.text(c, sensitive_placeholder, .{ .size = type_size.row_title, .weight = .semibold, .color = quiet });
+            return;
+        }
         if (e.kind == .image) {
             const full_img: ?icons.Image = switch (b.payload) {
                 .picture => |full| blk: {
@@ -696,6 +714,12 @@ pub const Board = struct {
             ui.text(c, "Information", .{ .size = type_size.chip, .weight = .semibold, .color = chrome.tone(c.theme).secondary });
         }
         infoRow(c, "Source", e.source_name);
+        if (e.isSensitive()) {
+            infoRow(c, "Type", sensitive_placeholder);
+            infoRow(c, "Copied", host.detailed_date(host.ctx, e.created_at, a));
+            if (e.pinned_at) |at| infoRow(c, "Pinned", host.detailed_date(host.ctx, at, a));
+            return;
+        }
         if (e.kind == .image) {
             infoRow(c, "Type", "Image");
             infoRow(c, "Dimensions", c.print("{d} \u{00D7} {d}", .{ e.width, e.height }));
