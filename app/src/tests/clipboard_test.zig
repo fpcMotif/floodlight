@@ -942,3 +942,49 @@ test "changeToken is per Store and ignores failed compaction" {
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
 }
+
+fn readFileIfPresent(tmp: *std.testing.TmpDir, arena: std.mem.Allocator, sub: []const u8) ![]const u8 {
+    return tmp.dir.readFileAlloc(t.io, sub, arena, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+}
+
+test "deleted entries, queries, and app opens leave no plaintext in the database or WAL" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const entry_sentinel = "SENTINEL_DELETED_CLIPBOARD_SECRET_98765";
+    const query_sentinel = "SENTINEL_DELETED_QUERY_SECRET_98765";
+    const app_sentinel = "/Applications/SENTINEL_DELETED_APP_98765.app";
+    const sentinels = [_][]const u8{ entry_sentinel, query_sentinel, app_sentinel };
+
+    {
+        var store = try clipboard.Store.open(ts.db, ts.images);
+        defer store.close();
+
+        try t.expect(try store.add(.{ .text = entry_sentinel }, "com.apple.Notes", "Notes", 100));
+        try store.recordQuery(.search, query_sentinel, 100);
+        try store.recordAppOpen(app_sentinel, 100);
+
+        const rows = try store.list(a, "");
+        try t.expectEqual(@as(usize, 1), rows.len);
+
+        try store.delete(rows[0].id);
+        try store.clearQueries();
+        try store.clearAppOpens();
+
+        for ([_][]const u8{ "clipboard.sqlite3", "clipboard.sqlite3-wal" }) |sub| {
+            const raw = try readFileIfPresent(&ts.tmp, a, sub);
+            for (sentinels) |needle| try t.expect(std.mem.indexOf(u8, raw, needle) == null);
+        }
+    }
+
+    for ([_][]const u8{ "clipboard.sqlite3", "clipboard.sqlite3-wal" }) |sub| {
+        const raw = try readFileIfPresent(&ts.tmp, a, sub);
+        for (sentinels) |needle| try t.expect(std.mem.indexOf(u8, raw, needle) == null);
+    }
+}
