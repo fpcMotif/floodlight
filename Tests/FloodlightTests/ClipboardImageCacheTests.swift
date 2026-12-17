@@ -1,4 +1,5 @@
 import AppKit
+import FloodlightTestSupport
 import Foundation
 import Testing
 @testable import Floodlight
@@ -13,6 +14,18 @@ struct ClipboardImageCacheTests {
     /// the store is happy to treat as opaque but `NSImage(data:)` cannot
     /// decode — every assertion here would pass vacuously on nil.
     private static func png(width: Int = 8, height: Int = 8) -> Data {
+        imageData(width: width, height: height, type: .png)
+    }
+
+    private static func tiff(width: Int = 8, height: Int = 8) -> Data {
+        imageData(width: width, height: height, type: .tiff)
+    }
+
+    private static func imageData(
+        width: Int,
+        height: Int,
+        type: NSBitmapImageRep.FileType
+    ) -> Data {
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: width,
@@ -25,7 +38,7 @@ struct ClipboardImageCacheTests {
             bytesPerRow: 0,
             bitsPerPixel: 0
         )!
-        return rep.representation(using: .png, properties: [:])!
+        return rep.representation(using: type, properties: [:])!
     }
 
     @Test func thumbnailDecodesOnceAndReturnsTheSameInstance() throws {
@@ -88,6 +101,28 @@ struct ClipboardImageCacheTests {
 
         #expect(await cache.fullImage(entryID: "empty") { Data() } == nil)
         #expect(await cache.fullImage(entryID: "missing") { nil } == nil)
+    }
+
+    @Test func fullImageRejectsOversizedPixelDimensionsAndDecodesTIFF() async throws {
+        let cache = ClipboardImageCache()
+        let oversizedDimension = ClipboardImageTestData.oversizedPNG(
+            width: 32_768,
+            height: 32_768
+        )
+        let oversizedTotalPixels = ClipboardImageTestData.oversizedPNG(
+            width: 10_000,
+            height: 10_000
+        )
+
+        #expect(await cache.fullImage(entryID: "huge-axis") { oversizedDimension } == nil)
+        #expect(await cache.fullImage(entryID: "huge-total") { oversizedTotalPixels } == nil)
+        #expect(cache.cachedFullImage(entryID: "huge-axis") == nil)
+        #expect(cache.cachedFullImage(entryID: "huge-total") == nil)
+
+        let tiffData = Self.tiff(width: 24, height: 12)
+        let decodedTIFF = try #require(await cache.fullImage(entryID: "tiff") { tiffData })
+        #expect(decodedTIFF.size.width == 24)
+        #expect(decodedTIFF.size.height == 12)
     }
 
     @Test func removeFullImagesDropsFullImagesAndKeepsThumbnails() async throws {
