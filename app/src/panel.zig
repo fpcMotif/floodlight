@@ -190,6 +190,8 @@ pub const Panel = struct {
     expiry_armed: bool = false,
     keystroke_open: bool = false,
     presented_key: ?u64 = null,
+    dark_appearance: bool = false,
+    display_scale: f32 = 2,
     board_presence_ns: u64 = 0,
     height: f32 = metrics.search_height,
     width: f32 = metrics.width,
@@ -521,6 +523,11 @@ pub const Panel = struct {
         p.presented_key = null;
     }
 
+    pub fn syncDisplay(p: *Panel, dark: bool, scale: f32) void {
+        p.dark_appearance = dark;
+        p.display_scale = if (std.math.isFinite(scale) and scale >= 1) scale else 1;
+    }
+
     pub fn lastFrameValid(p: *const Panel) bool {
         const key = p.presented_key orelse return false;
         return key == p.frameKey();
@@ -529,6 +536,8 @@ pub const Panel = struct {
     fn frameKey(p: *const Panel) u64 {
         var h: std.hash.Wyhash = .init(0);
         hashEnum(&h, p.mode);
+        hashBool(&h, p.dark_appearance);
+        hashFloat32(&h, p.display_scale);
         hashBool(&h, p.catalog.indexing());
         hashBool(&h, p.catalog.hasFileIndex());
         hashFloat32(&h, p.panelWidth());
@@ -547,6 +556,7 @@ pub const Panel = struct {
                 const l = &p.board.list;
                 hashEnum(&h, l.filter);
                 hashInt(&h, @as(u64, l.selected));
+                hashBytes(&h, p.board.paste_target);
                 if (p.board.totalCounts()) |tc| {
                     hashBool(&h, true);
                     for (tc) |n| hashInt(&h, @as(u64, n));
@@ -1003,6 +1013,7 @@ pub const Panel = struct {
     }
 
     pub fn view(p: *Panel, c: *ui.Context) void {
+        p.syncDisplay(c.theme.dark, c.scale);
         p.keys(c);
         panel_view.render(p, c);
     }

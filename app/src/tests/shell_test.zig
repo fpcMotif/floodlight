@@ -24,6 +24,8 @@ const HostSpy = struct {
     front_bundle: []const u8 = "com.apple.Safari",
     front_name: []const u8 = "Safari",
     own_pid_val: i32 = 42,
+    dark: bool = false,
+    scale: f32 = 2,
     opened: std.ArrayList([]u8) = .empty,
     revealed: std.ArrayList([]u8) = .empty,
     clipboard_writes: usize = 0,
@@ -169,6 +171,16 @@ const HostSpy = struct {
         return .{ .bgra = bgra, .width = 2, .height = 2 };
     }
 
+    fn darkAppearance(ctx: ?*anyopaque) bool {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        return spy.dark;
+    }
+
+    fn displayScale(ctx: ?*anyopaque) f32 {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        return spy.scale;
+    }
+
     fn host(spy: *HostSpy) shell_mod.Host {
         return .{
             .ctx = spy,
@@ -183,6 +195,8 @@ const HostSpy = struct {
             .read_pasteboard = readBoard,
             .icon_pixels = iconPixels,
             .decode_pixels = decodePixels,
+            .dark_appearance = darkAppearance,
+            .display_scale = displayScale,
         };
     }
 };
@@ -1249,4 +1263,79 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "summoning after an appearance, display scale, or paste target change uses place_unseen while unchanged summons keep place_seen" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "hello world" }, "com.apple.Notes", "Notes", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calculator.app"));
+
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    // First summon enters unseen; retain a search query so the frame stays cached across hide.
+    try t.expect(sh.hotKey(.search, false).window == .place_unseen);
+    sh.panel.field.set("cal");
+    sh.panel.refresh();
+    _ = sh.framePresented(true);
+    try t.expect(sh.panel.lastFrameValid());
+
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.search, true).window);
+    try t.expect(sh.hotKey(.search, false).window == .place_seen);
+
+    // Appearance change while hidden invalidates the cached frame and routes through place_unseen.
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.search, true).window);
+    spy.dark = true;
+    try t.expect(sh.hotKey(.search, false).window == .place_unseen);
+    try t.expect(!sh.panel.lastFrameValid());
+    _ = sh.framePresented(true);
+    try t.expect(sh.panel.lastFrameValid());
+
+    // Unchanged dark summon keeps the fast path.
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.search, true).window);
+    try t.expect(sh.hotKey(.search, false).window == .place_seen);
+
+    // Display scale change while hidden invalidates the cached frame and routes through place_unseen.
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.search, true).window);
+    spy.scale = 1;
+    try t.expect(sh.hotKey(.search, false).window == .place_unseen);
+    try t.expectEqual(@as(f32, 1), sh.display_scale);
+    try t.expect(!sh.panel.lastFrameValid());
+    _ = sh.framePresented(true);
+    try t.expect(sh.panel.lastFrameValid());
+
+    // Clipboard board: unchanged summon keeps place_seen; paste target or trust change routes through place_unseen.
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.search, true).window);
+    try t.expect(sh.hotKey(.clipboard, false).window == .place_unseen);
+    sh.panel.field.set("hello");
+    sh.panel.refresh();
+    _ = sh.framePresented(true);
+    try t.expectEqualStrings("Safari", sh.panel.board.paste_target);
+
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.clipboard, true).window);
+    try t.expect(sh.hotKey(.clipboard, false).window == .place_seen);
+
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.clipboard, true).window);
+    spy.front_pid = 88;
+    spy.front_bundle = "com.apple.Notes";
+    spy.front_name = "Notes";
+    try t.expect(sh.hotKey(.clipboard, false).window == .place_unseen);
+    try t.expectEqualStrings("Notes", sh.panel.board.paste_target);
+    try t.expect(!sh.panel.lastFrameValid());
+    _ = sh.framePresented(true);
+
+    try t.expectEqual(shell_mod.WindowOp.hide, sh.hotKey(.clipboard, true).window);
+    spy.trusted = false;
+    try t.expect(sh.hotKey(.clipboard, false).window == .place_unseen);
+    try t.expectEqualStrings("", sh.panel.board.paste_target);
+    try t.expect(!sh.panel.lastFrameValid());
 }

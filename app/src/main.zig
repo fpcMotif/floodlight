@@ -392,6 +392,31 @@ const AppShell = struct {
         latency_probe.Runner(AppShell).actionHanded(s, t0, latency_probe.nowNs());
     }
 
+    fn accessibilityChanged(ctx: ?*anyopaque) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        _ = mac.updateSlab(s.panel_window, metrics.corner_radius, .clear);
+        if (s.guide_window) |gw| _ = mac.updateSlab(gw, permission.metrics.radius, .regular);
+        s.shell.panel.forgetPresented();
+        if (!s.shell.isHidden()) s.panel_window.redraw();
+        if (s.guide_window) |gw| if (gw.isVisible()) gw.redraw();
+    }
+
+    fn currentDarkAppearance(ctx: ?*anyopaque) bool {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (s.panel_window.surface) |surface| {
+            surface.refreshAppearance();
+            if (surface.theme_override) |th| return th.dark;
+            return surface.cached_theme.dark;
+        }
+        return mac.systemDarkAppearance();
+    }
+
+    fn targetDisplayScale(ctx: ?*anyopaque) f32 {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        const bench = if (s.bench_screen) |i| mac.screenScale(i) else null;
+        return bench orelse mac.pointerScreenScale();
+    }
+
     fn positionOnPointerScreen(s: *AppShell, sz: shell_mod.Size) void {
         const bench = if (s.bench_screen) |i| mac.screenVisibleFrame(i) else null;
         const screen = bench orelse mac.pointerScreenVisibleFrame();
@@ -701,7 +726,8 @@ fn openPanelWindow(
     if (shell.panel_window.surface) |surface| {
         surface.after_frame = AppShell.afterFrame;
         surface.after_frame_ctx = shell;
-        shell.shell.display_scale = @max(1, surface.scale);
+        const dark = if (surface.theme_override) |th| th.dark else surface.cached_theme.dark;
+        shell.shell.syncDisplay(dark, surface.scale);
         if (shell.latency) |lat| latency_probe.configureDisplayLink(lat, surface, frame_latency_override);
     }
     return latency_probe.nowNs() -| t_panel0;
@@ -758,6 +784,8 @@ pub fn main(init: std.process.Init) !void {
     if (memory_seed) return memory_probe.seedMemoryHistory(gpa, &shell.store);
 
     var host = shell_mod.macHost(shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
+    host.dark_appearance = AppShell.currentDarkAppearance;
+    host.display_scale = AppShell.targetDisplayScale;
     if (latency_session) {
         host.open = AppShell.timedOpen;
         host.reveal = AppShell.timedReveal;
@@ -846,6 +874,7 @@ fn recordLaunchTimings(
 
 fn startInteractiveSession(shell: *AppShell, headless: bool, memory_session: bool, latency_session: bool) !u64 {
     if (headless) return 0;
+    mac.observeAccessibilityDisplayOptions(shell, AppShell.accessibilityChanged);
     const t_hotkeys0 = latency_probe.nowNs();
     try mac.registerHotKeys(shell, AppShell.hotKey);
     const hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;

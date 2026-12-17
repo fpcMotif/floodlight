@@ -114,18 +114,58 @@ pub fn setAlpha(window: *nanoui.Window, alpha: f64) void {
     objc.msg(void, window.nswindow, "setAlphaValue:", .{alpha});
 }
 
-fn reduceTransparency() bool {
+const fallback_material: objc.NSInteger = 6; // NSVisualEffectMaterialPopover
+
+pub fn reduceTransparency() bool {
     const ws = objc.msg(objc.Object, objc.class("NSWorkspace"), "sharedWorkspace", .{});
     return objc.msg(objc.BOOL, ws, "accessibilityDisplayShouldReduceTransparency", .{});
+}
+
+fn useGlass() bool {
+    return objc_getClass("NSGlassEffectView") != null and !reduceTransparency();
 }
 
 fn hostIsFlipped(_: objc.Object, _: objc.SEL) callconv(.c) objc.BOOL {
     return objc.YES;
 }
 
+fn hostClass() objc.Class {
+    return objc.defineClass(.{ .name = "NanospotHostView", .superclass = "NSView", .methods = &.{
+        .{ .name = "isFlipped", .imp = &hostIsFlipped, .types = "c@:" },
+    } });
+}
+
+fn attachSlabBacking(w: objc.Object, host: objc.Object, frame: objc.CGRect, radius: f64, style: GlassStyle, use_glass: bool) void {
+    std.debug.assert(std.math.isFinite(radius) and radius >= 0);
+    const local_frame: objc.CGRect = .{ .size = frame.size };
+    objc.msg(void, host, "setFrame:", .{local_frame});
+    objc.msg(void, host, "setAutoresizingMask:", .{@as(objc.NSUInteger, 2 | 16)});
+    if (use_glass) {
+        const glass = objc.msg(objc.Object, objc.alloc("NSGlassEffectView"), "initWithFrame:", .{local_frame});
+        defer objc.release(glass);
+        objc.msg(void, glass, "setStyle:", .{@backingInt(style)});
+        objc.msg(void, glass, "setCornerRadius:", .{radius});
+        objc.msg(void, w, "setContentView:", .{glass});
+        objc.msg(void, glass, "setContentView:", .{host});
+    } else {
+        const fx = objc.msg(objc.Object, objc.alloc("NSVisualEffectView"), "initWithFrame:", .{local_frame});
+        defer objc.release(fx);
+        objc.msg(void, fx, "setMaterial:", .{fallback_material});
+        objc.msg(void, fx, "setBlendingMode:", .{@as(objc.NSInteger, 0)}); // behindWindow
+        objc.msg(void, fx, "setState:", .{@as(objc.NSInteger, 1)}); // active
+        objc.msg(void, fx, "setWantsLayer:", .{objc.YES});
+        if (objc.msg(?objc.Object, fx, "layer", .{})) |layer| {
+            objc.msg(void, layer, "setCornerRadius:", .{radius});
+            objc.msg(void, layer, "setMasksToBounds:", .{objc.YES});
+        }
+        objc.msg(void, w, "setContentView:", .{fx});
+        objc.msg(void, fx, "addSubview:", .{host});
+    }
+}
+
 /// Puts the panel's content on a clear Liquid Glass slab (NSGlassEffectView,
-/// macOS 26) that refracts the desktop behind it; a HUD material where glass
-/// isn't available or transparency is reduced.
+/// macOS 26) that refracts the desktop behind it; an appearance-adaptive
+/// NSVisualEffectView where glass isn't available or transparency is reduced.
 /// Returns the flipped view the surface fills: native views go in it, over
 /// the surface, because nanoui's surface takes every click inside it.
 pub fn installSlab(window: *nanoui.Window, radius: f64, level: Level, style: GlassStyle) ?objc.Object {
@@ -144,45 +184,118 @@ pub fn installSlab(window: *nanoui.Window, radius: f64, level: Level, style: Gla
 
     const content = surface.nsview;
     objc.msg(void, objc.msg(objc.Object, content, "layer", .{}), "setContentsGravity:", .{objc.nsString("bottom")});
+    const host_cls = hostClass();
+    if (objc.msg(?objc.Object, content, "superview", .{})) |existing_host| {
+        if (objc.msg(objc.BOOL, existing_host, "isKindOfClass:", .{host_cls})) {
+            _ = updateSlab(window, radius, style);
+            return existing_host;
+        }
+    }
+
     objc.msg(void, content, "retain", .{});
     defer objc.msg(void, content, "release", .{});
     const frame = objc.msg(objc.CGRect, content, "frame", .{});
-    const host_class = objc.defineClass(.{ .name = "NanospotHostView", .superclass = "NSView", .methods = &.{
-        .{ .name = "isFlipped", .imp = &hostIsFlipped, .types = "c@:" },
-    } });
-    const host = objc.msg(objc.Object, objc.msg(objc.Object, host_class, "alloc", .{}), "initWithFrame:", .{frame});
+    const host = objc.msg(objc.Object, objc.msg(objc.Object, host_cls, "alloc", .{}), "initWithFrame:", .{frame});
     objc.msg(void, content, "setFrame:", .{objc.CGRect{ .size = frame.size }});
     objc.msg(void, content, "setAutoresizingMask:", .{@as(objc.NSUInteger, 2 | 16)});
     objc.msg(void, host, "addSubview:", .{content});
-    if (objc_getClass("NSGlassEffectView") != null and !reduceTransparency()) {
-        const glass = objc.msg(objc.Object, objc.alloc("NSGlassEffectView"), "initWithFrame:", .{frame});
-        defer objc.release(glass);
-        objc.msg(void, glass, "setStyle:", .{@backingInt(style)});
-        objc.msg(void, glass, "setCornerRadius:", .{radius});
-        objc.msg(void, w, "setContentView:", .{glass});
-        objc.msg(void, glass, "setContentView:", .{host});
-    } else {
-        const fx = objc.msg(objc.Object, objc.alloc("NSVisualEffectView"), "initWithFrame:", .{frame});
-        defer objc.release(fx);
-        objc.msg(void, fx, "setMaterial:", .{@as(objc.NSInteger, 13)}); // hudWindow
-        objc.msg(void, fx, "setBlendingMode:", .{@as(objc.NSInteger, 0)}); // behindWindow
-        objc.msg(void, fx, "setState:", .{@as(objc.NSInteger, 1)}); // active
-        objc.msg(void, fx, "setWantsLayer:", .{objc.YES});
-        if (objc.msg(?objc.Object, fx, "layer", .{})) |layer| {
-            objc.msg(void, layer, "setCornerRadius:", .{radius});
-            objc.msg(void, layer, "setMasksToBounds:", .{objc.YES});
-        }
-        objc.msg(void, w, "setContentView:", .{fx});
-        objc.msg(void, host, "setAutoresizingMask:", .{@as(objc.NSUInteger, 2 | 16)});
-        objc.msg(void, fx, "addSubview:", .{host});
-    }
+    attachSlabBacking(w, host, frame, radius, style, useGlass());
     objc.release(host);
     _ = objc.msg(objc.BOOL, w, "makeFirstResponder:", .{content});
     return host;
 }
 
+/// Swaps the window's backing slab in place when Reduce Transparency changes,
+/// preserving NanospotHostView, the nanoui surface, and native child views.
+/// Returns true if the backing view changed.
+pub fn updateSlab(window: *nanoui.Window, radius: f64, style: GlassStyle) bool {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const w = window.nswindow;
+    const surface = window.surface orelse return false;
+    const content = surface.nsview;
+    const host = objc.msg(?objc.Object, content, "superview", .{}) orelse return false;
+    if (!objc.msg(objc.BOOL, host, "isKindOfClass:", .{hostClass()})) return false;
+    const current_backing = objc.msg(?objc.Object, w, "contentView", .{}) orelse return false;
+    const glass_cls = objc_getClass("NSGlassEffectView");
+    const has_glass = if (glass_cls) |cls| objc.msg(objc.BOOL, current_backing, "isKindOfClass:", .{cls}) else false;
+    const want_glass = glass_cls != null and !reduceTransparency();
+    if (has_glass == want_glass) return false;
+
+    const frame = objc.msg(objc.CGRect, current_backing, "bounds", .{});
+    const first = objc.msg(?objc.Object, w, "firstResponder", .{});
+    const keep_focus = first != null and first.? == content;
+
+    objc.msg(void, host, "retain", .{});
+    defer objc.msg(void, host, "release", .{});
+    if (has_glass) objc.msg(void, current_backing, "setContentView:", .{@as(?objc.Object, null)});
+    objc.msg(void, host, "removeFromSuperview", .{});
+    attachSlabBacking(w, host, frame, radius, style, want_glass);
+    if (keep_focus) _ = objc.msg(objc.BOOL, w, "makeFirstResponder:", .{content});
+    return true;
+}
+
+var a11y_fn: ?*const fn (?*anyopaque) void = null;
+var a11y_ctx: ?*anyopaque = null;
+var a11y_observer: ?objc.Object = null;
+
+fn onAccessibilityDisplayOptionsChanged(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+    if (a11y_fn) |f| f(a11y_ctx);
+}
+
+/// Observes NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification on the
+/// shared workspace notification center and calls `f` when display options change.
+pub fn observeAccessibilityDisplayOptions(ctx: ?*anyopaque, f: *const fn (?*anyopaque) void) void {
+    a11y_fn = f;
+    a11y_ctx = ctx;
+    if (a11y_observer != null) return;
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const cls = objc.defineClass(.{ .name = "NanospotAccessibilityObserver", .methods = &.{
+        .{ .name = "accessibilityDisplayOptionsDidChange:", .imp = &onAccessibilityDisplayOptionsChanged, .types = "v@:@" },
+    } });
+    const observer = objc.msg(objc.Object, cls, "new", .{});
+    const ws = objc.msg(objc.Object, objc.class("NSWorkspace"), "sharedWorkspace", .{});
+    const center = objc.msg(objc.Object, ws, "notificationCenter", .{});
+    objc.msg(void, center, "addObserver:selector:name:object:", .{
+        observer,
+        objc.sel("accessibilityDisplayOptionsDidChange:"),
+        objc.nsString("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"),
+        @as(?objc.Object, null),
+    });
+    a11y_observer = observer;
+}
+
+pub fn systemDarkAppearance() bool {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const app = objc.msg(?objc.Object, objc.class("NSApplication"), "sharedApplication", .{}) orelse return false;
+    const appearance = objc.msg(?objc.Object, app, "effectiveAppearance", .{}) orelse return false;
+    const name = objc.fromNSString(objc.msg(?objc.Object, appearance, "name", .{}));
+    return std.mem.indexOf(u8, name, "Dark") != null;
+}
+
 fn toRect(r: objc.CGRect) permission.Rect {
     return .{ .x = r.origin.x, .y = r.origin.y, .w = r.size.width, .h = r.size.height };
+}
+
+fn screenForPointer() ?objc.Object {
+    const mouse = objc.msg(objc.CGPoint, objc.class("NSEvent"), "mouseLocation", .{});
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    const n = @min(objc.msg(objc.NSUInteger, screens, "count", .{}), 32);
+    var i: objc.NSUInteger = 0;
+    while (i < n) : (i += 1) {
+        const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{i});
+        const f = objc.msg(objc.CGRect, s, "frame", .{});
+        const inside = mouse.x >= f.origin.x and mouse.x < f.origin.x + f.size.width and mouse.y >= f.origin.y and mouse.y < f.origin.y + f.size.height;
+        if (inside) return s;
+    }
+    return objc.msg(?objc.Object, objc.class("NSScreen"), "mainScreen", .{});
+}
+
+fn backingScaleOf(screen: objc.Object) f32 {
+    const scale: f32 = @floatCast(objc.msg(f64, screen, "backingScaleFactor", .{}));
+    return if (std.math.isFinite(scale) and scale >= 1) scale else 2;
 }
 
 pub fn mainScreenVisibleFrame() permission.Rect {
@@ -192,17 +305,13 @@ pub fn mainScreenVisibleFrame() permission.Rect {
 }
 
 pub fn pointerScreenVisibleFrame() permission.Rect {
-    const mouse = objc.msg(objc.CGPoint, objc.class("NSEvent"), "mouseLocation", .{});
-    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
-    const n = @min(objc.msg(objc.NSUInteger, screens, "count", .{}), 32);
-    var i: objc.NSUInteger = 0;
-    while (i < n) : (i += 1) {
-        const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{i});
-        const f = objc.msg(objc.CGRect, s, "frame", .{});
-        const inside = mouse.x >= f.origin.x and mouse.x < f.origin.x + f.size.width and mouse.y >= f.origin.y and mouse.y < f.origin.y + f.size.height;
-        if (inside) return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
-    }
-    return mainScreenVisibleFrame();
+    const screen = screenForPointer() orelse return .{ .x = 0, .y = 0, .w = 1440, .h = 900 };
+    return toRect(objc.msg(objc.CGRect, screen, "visibleFrame", .{}));
+}
+
+pub fn pointerScreenScale() f32 {
+    const screen = screenForPointer() orelse return 2;
+    return backingScaleOf(screen);
 }
 
 /// The visible frame of `NSScreen.screens[index]`, or null when that display
@@ -212,6 +321,15 @@ pub fn screenVisibleFrame(index: usize) ?permission.Rect {
     if (index >= objc.msg(objc.NSUInteger, screens, "count", .{})) return null;
     const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{@as(objc.NSUInteger, index)});
     return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
+}
+
+/// The backing scale factor of `NSScreen.screens[index]`, or null when that
+/// display is not connected.
+pub fn screenScale(index: usize) ?f32 {
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    if (index >= objc.msg(objc.NSUInteger, screens, "count", .{})) return null;
+    const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{@as(objc.NSUInteger, index)});
+    return backingScaleOf(s);
 }
 
 /// Orders the window in without making it key, so the user's active window
