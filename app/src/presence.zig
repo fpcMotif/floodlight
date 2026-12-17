@@ -29,8 +29,6 @@ pub const Phase = enum {
 pub const Effect = enum {
     /// Remember the frontmost app: Return pastes there.
     note_paste_target,
-    /// Size the panel and centre it on the pointer's screen.
-    place,
     /// Switch the panel to search, restoring a retained session.
     open_search,
     /// Switch the panel to the clipboard board.
@@ -144,7 +142,6 @@ pub const Presence = struct {
         const from_hidden = p.phase == .hidden;
         if (from_hidden) p.run(.note_paste_target);
         p.run(if (on_board) .open_board else .open_search);
-        p.run(.place);
         if (!from_hidden) return p.run(.order_front);
         mac.signpostBegin(.summon);
         p.summon_open = true;
