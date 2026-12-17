@@ -120,7 +120,7 @@ const stored_bytes_sql =
     "SELECT coalesce((SELECT sum(length(CAST(text AS BLOB)) + coalesce(length(thumbnail), 0) + coalesce(length(png), 0)) FROM entries), 0)" ++
     " + coalesce((SELECT sum(b) FROM (SELECT max(stored_bytes) AS b FROM entries WHERE image_format != '' GROUP BY hash, image_format)), 0)";
 
-const columns = "id, kind, text, created_at, source, source_name, pinned_at, width, height, byte_count, content_kind, content_detail, sensitive";
+const columns = "id, kind, text, created_at, source, source_name, pinned_at, width, height, byte_count, content_kind, content_detail, sensitive, image_format";
 const active_where = " FROM entries WHERE pinned_at IS NOT NULL OR id IN (SELECT id FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{window}) ++ ")";
 const board_order = " ORDER BY pinned_at IS NULL, pinned_at, created_at DESC";
 
@@ -458,17 +458,40 @@ pub const Store = struct {
 
     /// The selection's preview, read once its facts say there is one.
     pub fn load(s: *const Store, arena: std.mem.Allocator, e: *const Entry, f: Facts) Payload {
-        if (e.kind == .image) return if (s.image(arena, e.id)) |bytes| .{ .picture = bytes } else .none;
-        const path = e.filePath() orelse return .none;
-        const size = f.size orelse return .none;
-        const ext = model.extension(path);
-        const z = arena.dupeSentinel(u8, path, 0) catch return .none;
-        if (model.inSet(ext, &model.board_image_extensions) and size <= model.max_image_bytes) {
-            if (model.readFile(arena, z, @intCast(size))) |bytes| return .{ .picture = bytes };
-        } else if (model.inSet(ext, &model.text_extensions)) {
-            if (model.readFile(arena, z, @intCast(@min(size, model.text_preview_bytes)))) |bytes| return .{ .text = bytes };
+        if (e.kind == .image) {
+            const bytes = s.image(arena, e.id) orelse return .broken_image;
+            return if (bytes.len > 0) .{ .picture = bytes } else .broken_image;
         }
-        return .none;
+        const path = e.filePath() orelse return .unsupported_file;
+        switch (f.status) {
+            .none => return .unsupported_file,
+            .missing => return .missing_file,
+            .unreadable => return .unreadable_file,
+            .directory => return .unsupported_file,
+            .file => {},
+        }
+        const size = f.size orelse return .missing_file;
+        const z = arena.dupeSentinel(u8, path, 0) catch return .unreadable_file;
+        switch (model.probeReadable(z)) {
+            .ok => {},
+            .missing => return .missing_file,
+            .unreadable => return .unreadable_file,
+        }
+        if (size == 0) return .empty_file;
+        const ext = model.extension(path);
+        if (model.inSet(ext, &model.board_image_extensions)) {
+            if (size > model.max_image_bytes) return .unsupported_file;
+            if (model.readFile(arena, z, @intCast(size))) |bytes| return .{ .picture = bytes };
+            return if (model.probeReadable(z) == .missing) .missing_file else .unreadable_file;
+        }
+        if (model.inSet(ext, &model.text_extensions)) {
+            const to_read: usize = @intCast(@min(size, model.text_preview_bytes));
+            if (model.readFile(arena, z, to_read)) |bytes| {
+                return .{ .text = .{ .bytes = bytes, .truncated = size > model.text_preview_bytes } };
+            }
+            return if (model.probeReadable(z) == .missing) .missing_file else .unreadable_file;
+        }
+        return .unsupported_file;
     }
 
     fn repeatsQuery(s: *const Store, sql: []const u8, kind: Kind, text: []const u8, hash: ?*const [32]u8) ?bool {
@@ -678,6 +701,7 @@ fn readEntry(stmt: *lite.Stmt, arena: std.mem.Allocator) !Entry {
         .byte_count = std.math.cast(u64, @max(0, lite.sqlite3_column_int64(stmt, 9))) orelse 0,
         .content = model.storedContent(columnText(stmt, 10), try arena.dupe(u8, columnText(stmt, 11))),
         .sensitive = lite.sqlite3_column_int64(stmt, 12) != 0,
+        .image_format = try arena.dupe(u8, columnText(stmt, 13)),
     };
 }
 

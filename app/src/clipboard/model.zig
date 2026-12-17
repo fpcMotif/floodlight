@@ -30,6 +30,7 @@ pub const Entry = struct {
     width: u32 = 0,
     height: u32 = 0,
     byte_count: u64 = 0,
+    image_format: []const u8 = "",
     thumbnail: []const u8 = "",
     /// Decided when the entry was recorded; never parsed again.
     content: Content = .plain,
@@ -85,6 +86,7 @@ pub const Entry = struct {
         out.text = try arena.dupe(u8, e.text);
         out.source = try arena.dupe(u8, e.source);
         out.source_name = try arena.dupe(u8, e.source_name);
+        out.image_format = try arena.dupe(u8, e.image_format);
         out.thumbnail = try arena.dupe(u8, e.thumbnail);
         out.content = switch (e.content) {
             .plain, .color => e.content,
@@ -352,6 +354,19 @@ pub const Filter = enum {
     }
 };
 
+/// The inspector's Format label for an image entry from its stored format.
+pub fn imageFormatLabel(arena: std.mem.Allocator, image_format: []const u8, fallback_name: []const u8) []const u8 {
+    if (image_format.len > 0) {
+        if (std.ascii.eqlIgnoreCase(image_format, "png")) return "PNG Image";
+        if (std.ascii.eqlIgnoreCase(image_format, "avif")) return "AVIF Image";
+        if (std.ascii.eqlIgnoreCase(image_format, "tiff") or std.ascii.eqlIgnoreCase(image_format, "tif")) return "TIFF Image";
+        const upper = std.ascii.allocUpperString(arena, image_format) catch return image_format;
+        return std.fmt.allocPrint(arena, "{s} Image", .{upper}) catch upper;
+    }
+    if (std.mem.endsWith(u8, fallback_name, " Image")) return fallback_name;
+    return "Image";
+}
+
 /// The inspector's Type for a file, from its extension.
 pub fn fileType(arena: std.mem.Allocator, path: []const u8, is_dir: bool) []const u8 {
     const ext = extension(path);
@@ -485,12 +500,21 @@ pub fn captures(arena: std.mem.Allocator, board: Pasteboard, source: []const u8)
     return arena.dupe(Capture, &.{.{ .text = text }}) catch &.{};
 }
 
+pub const FileStatus = enum {
+    none,
+    file,
+    directory,
+    missing,
+    unreadable,
+};
+
 /// What the inspector knows of an entry without reading its payload.
 pub const Facts = struct {
+    status: FileStatus = .none,
     /// A file that exists, or an image with bytes to show.
     previewable: bool = false,
     is_dir: bool = false,
-    /// A non-empty file's size.
+    /// A regular file's byte length, including 0 for an existing empty file.
     size: ?u64 = null,
 };
 
@@ -498,30 +522,71 @@ pub const Facts = struct {
 pub fn facts(e: *const Entry) Facts {
     if (e.kind == .image) return .{ .previewable = e.thumbnail.len > 0 or e.byte_count > 0 };
     const path = e.filePath() orelse return .{};
-    const st = stat(path) orelse return .{};
-    return .{ .previewable = true, .is_dir = st.dir, .size = if (!st.dir and st.size > 0) st.size else null };
+    return switch (stat(path)) {
+        .ok => |st| .{
+            .status = if (st.dir) .directory else .file,
+            .previewable = true,
+            .is_dir = st.dir,
+            .size = if (st.dir) null else st.size,
+        },
+        .missing => .{ .status = .missing },
+        .unreadable => .{ .status = .unreadable },
+    };
 }
 
-/// What the inspector previews: a full picture, or a readable file's head.
+pub const TextPayload = struct {
+    bytes: []const u8,
+    truncated: bool = false,
+};
+
+/// What the inspector previews: a full picture, a readable file's head,
+/// a loading placeholder, or an explicit error/empty state.
 pub const Payload = union(enum) {
-    none,
+    loading,
+    missing_file,
+    unreadable_file,
+    empty_file,
+    unsupported_file,
+    broken_image,
     picture: []const u8,
-    text: []const u8,
+    text: TextPayload,
 };
 
 pub const text_preview_bytes = 16 * 1024;
 
 const Stat = struct { dir: bool, size: u64 };
+const StatResult = union(enum) { ok: Stat, missing, unreadable };
 
-fn stat(path: []const u8) ?Stat {
+fn stat(path: []const u8) StatResult {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= buf.len) return null;
+    if (path.len >= buf.len) return .missing;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     var st: std.c.Stat = undefined;
-    if (std.c.stat(buf[0..path.len :0], &st) != 0) return null;
-    const size = std.math.cast(u64, st.size) orelse return null;
-    return .{ .dir = (st.mode & std.c.S.IFMT) == std.c.S.IFDIR, .size = size };
+    const rc = std.c.stat(buf[0..path.len :0], &st);
+    if (rc != 0) {
+        return switch (std.c.errno(rc)) {
+            .ACCES, .PERM, .IO, .LOOP => .unreadable,
+            else => .missing,
+        };
+    }
+    const size = std.math.cast(u64, st.size) orelse return .unreadable;
+    return .{ .ok = .{ .dir = (st.mode & std.c.S.IFMT) == std.c.S.IFDIR, .size = size } };
+}
+
+pub const ReadProbe = enum { ok, missing, unreadable };
+
+/// Checks whether `path` can be opened for reading without reading its contents.
+pub fn probeReadable(path: [:0]const u8) ReadProbe {
+    const fd = std.c.open(path, .{});
+    if (fd < 0) {
+        return switch (std.c.errno(fd)) {
+            .NOENT, .NOTDIR => .missing,
+            else => .unreadable,
+        };
+    }
+    _ = std.c.close(fd);
+    return .ok;
 }
 
 /// The first `len` bytes of `path`, in `a`'s memory. Null when it does not

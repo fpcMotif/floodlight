@@ -220,6 +220,12 @@ pub const Cache = struct {
         return null;
     }
 
+    pub fn imageFailed(c: *const Cache, key: []const u8) bool {
+        if (c.transient_seen.get(key)) |st| if (st == .failed) return true;
+        if (c.kept_seen.get(key)) |st| if (st == .failed) return true;
+        return false;
+    }
+
     pub fn decodeOrEnqueue(c: *Cache, key: []const u8, bytes: []const u8, max_w: u32, max_h: u32, keep_across_hide: bool) ?Image {
         if (c.lookupImage(key)) |img| return img;
         if (!c.worker_started or bytes.len == 0 or key.len == 0) return null;

@@ -29,6 +29,7 @@ pub const Context = struct {
     app_icon: *const fn (?*anyopaque, []const u8, icons.Kind) ?icons.Image,
     lookup_image: *const fn (?*anyopaque, []const u8) ?icons.Image = noLookupImage,
     decode_image: *const fn (?*anyopaque, []const u8, []const u8, u32, u32, bool) ?icons.Image = noDecodeImage,
+    image_failed: *const fn (?*anyopaque, []const u8) bool = noImageFailed,
     /// "Today at 3:03 PM": the inspector's Copied and Pinned.
     detailed_date: *const fn (?*anyopaque, f64, std.mem.Allocator) []const u8,
     /// The text in the search field, filtering history.
@@ -41,6 +42,10 @@ pub fn noLookupImage(_: ?*anyopaque, _: []const u8) ?icons.Image {
 
 pub fn noDecodeImage(_: ?*anyopaque, _: []const u8, _: []const u8, _: u32, _: u32, _: bool) ?icons.Image {
     return null;
+}
+
+pub fn noImageFailed(_: ?*anyopaque, _: []const u8) bool {
+    return false;
 }
 
 pub fn thumbKey(buf: *[32]u8, id: i64) ?[]const u8 {
@@ -65,6 +70,9 @@ pub const board_metrics = struct {
     pub const media_height: f32 = 180;
     pub const swatch_height: f32 = 72;
     pub const media_placeholder_size: f32 = 32;
+    pub const status_icon_size: f32 = 24;
+    pub const icon_checker_cell: f32 = 6;
+    pub const swatch_checker_cell: f32 = 8;
     pub const pin_size: f32 = 9;
     /// A tile's symbol, as a share of the tile.
     pub const tile_symbol_scale: f32 = 0.5;
@@ -115,10 +123,12 @@ pub const Board = struct {
     detail_at: f64 = 0,
     detail_passing: bool = false,
     detail_loaded: bool = false,
-    payload: clipboard.Payload = .none,
+    payload: clipboard.Payload = .loading,
     /// What the inspector found for the entry `facts_id` names.
     facts: clipboard.Facts = .{},
     facts_id: ?i64 = null,
+    copy_error_id: ?i64 = null,
+    copy_error_message: []const u8 = "",
     thumbnails: std.AutoHashMapUnmanaged(i64, []const u8) = .empty,
     thumb_arena: std.heap.ArenaAllocator,
     warm_arena: std.heap.ArenaAllocator,
@@ -173,7 +183,20 @@ pub const Board = struct {
     pub fn releaseDetail(b: *Board) void {
         b.detail_id = null;
         b.facts_id = null;
+        b.detail_loaded = false;
+        b.payload = .loading;
+        b.clearCopyFailure();
         _ = b.detail_arena.reset(.free_all);
+    }
+
+    pub fn noteCopyFailure(b: *Board, id: i64, message: []const u8) void {
+        b.copy_error_id = id;
+        b.copy_error_message = message;
+    }
+
+    pub fn clearCopyFailure(b: *Board) void {
+        b.copy_error_id = null;
+        b.copy_error_message = "";
     }
 
     /// Asks the store again when the query changed or history did.
@@ -321,6 +344,7 @@ pub const Board = struct {
     }
 
     pub fn previewable(b: *Board, e: *const Entry) bool {
+        if (e.kind == .image and b.detail_id == e.id and b.detail_loaded and b.payload == .broken_image) return false;
         return b.factsOf(e).previewable;
     }
 
@@ -391,13 +415,20 @@ pub const Board = struct {
             b.detail_at = c.time;
             b.detail_loaded = false;
             _ = b.detail_arena.reset(.{ .retain_with_limit = detail_kept_bytes });
-            b.payload = .none;
+            b.payload = .loading;
+            if (b.copy_error_id != e.id) b.clearCopyFailure();
         }
         if (b.detail_loaded) return;
         const wait = held_key_gap_seconds - (c.time - b.detail_at);
         if (b.detail_passing and wait > 0) return c.frameIn(@floatCast(wait));
         b.detail_loaded = true;
-        if (b.store) |s| b.payload = s.load(b.detail_arena.allocator(), e, b.factsOf(e));
+        if (b.store) |s| {
+            b.payload = s.load(b.detail_arena.allocator(), e, b.factsOf(e));
+        } else if (e.kind == .image) {
+            b.payload = .broken_image;
+        } else {
+            b.payload = .unsupported_file;
+        }
     }
 
     /// One `stat` per entry the selection lands on, never one per frame.
@@ -569,7 +600,7 @@ pub const Board = struct {
             .text => switch (e.content) {
                 .link => return tile(c, "link", blue),
                 .color => |rgba| {
-                    ui.div(c).w(size).h(size).rounded(metrics.icon_tile_radius).bg(swatchColor(rgba)).border(chrome.outline(th)).borderW(metrics.hairline).end();
+                    colorSwatch(c, rgba, size, size, metrics.icon_tile_radius, board_metrics.icon_checker_cell);
                     return;
                 },
                 .code => return tile(c, "curlybraces", cyan),
@@ -629,28 +660,57 @@ pub const Board = struct {
         const max_h: u32 = @intFromFloat(@max(1, @ceil(board_metrics.media_height * c.scale)));
         const col = ui.div(c).column().wFull().gap(space.pad);
         defer col.end();
+        if (b.copy_error_id == e.id and b.copy_error_message.len > 0) {
+            copyErrorBanner(c, b.copy_error_message);
+        }
         if (e.kind == .image) {
-            const full_img: ?icons.Image = switch (b.payload) {
-                .picture => |full| blk: {
-                    if (full.len == 0) break :blk null;
+            if (!b.detail_loaded or b.payload == .loading) {
+                statusBox(c, "photo", "Loading preview\u{2026}", null, .neutral);
+            } else switch (b.payload) {
+                .picture => |full| {
                     var full_buf: [40]u8 = undefined;
-                    const key = fullImageKey(&full_buf, e.id) orelse break :blk null;
-                    break :blk host.lookup_image(host.ctx, key) orelse host.decode_image(host.ctx, key, full, max_w, max_h, false);
+                    const key = fullImageKey(&full_buf, e.id);
+                    const full_img: ?icons.Image = if (full.len > 0 and key != null)
+                        host.lookup_image(host.ctx, key.?) orelse host.decode_image(host.ctx, key.?, full, max_w, max_h, false)
+                    else
+                        null;
+                    if (full_img) |img| {
+                        if (!mediaBox(c, img, width)) {
+                            statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image data could not be rendered.", .err);
+                        }
+                    } else if (full.len == 0 or key == null or host.image_failed(host.ctx, key.?)) {
+                        statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image data is corrupt or unsupported.", .err);
+                    } else {
+                        statusBox(c, "photo", "Loading preview\u{2026}", null, .neutral);
+                    }
                 },
-                else => null,
-            };
-            const keep = b.list.filter == .all and host.query.len == 0 and b.list.selected < board_metrics.first_page_rows;
-            mediaBox(c, full_img orelse b.rowThumbnail(c, host, e, metrics.icon_size, keep), width);
+                else => statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image file is missing or cannot be read.", .err),
+            }
             return ui.text(c, e.title(c.arena.allocator()), title_style);
         }
         if (e.filePath()) |path| {
-            switch (b.payload) {
+            if (!b.detail_loaded or b.payload == .loading) {
+                statusBox(c, "doc", "Loading preview\u{2026}", null, .neutral);
+            } else switch (b.payload) {
+                .loading => statusBox(c, "doc", "Loading preview\u{2026}", null, .neutral),
+                .missing_file => statusBox(c, "exclamationmark.triangle", "File not found", "This file was moved or deleted.", .err),
+                .unreadable_file => statusBox(c, "lock.fill", "File cannot be read", "Check file permissions or try again.", .err),
+                .empty_file => statusBox(c, "doc", "Empty file", "This file is 0 B and has no content to preview.", .neutral),
+                .broken_image => statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image file is missing or cannot be read.", .err),
                 .picture => |bytes| {
                     const img = if (bytes.len > 0) (host.lookup_image(host.ctx, path) orelse host.decode_image(host.ctx, path, bytes, max_w, max_h, false)) else null;
-                    mediaBox(c, img, width);
+                    if (img) |decoded| {
+                        if (!mediaBox(c, decoded, width)) {
+                            statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image data could not be rendered.", .err);
+                        }
+                    } else if (bytes.len == 0 or host.image_failed(host.ctx, path)) {
+                        statusBox(c, "exclamationmark.triangle", "Image unavailable", "The image data is corrupt or unsupported.", .err);
+                    } else {
+                        statusBox(c, "photo", "Loading preview\u{2026}", null, .neutral);
+                    }
                 },
-                .text => |bytes| codeLines(c, bytes),
-                .none => {},
+                .text => |txt| codeLines(c, txt.bytes, txt.truncated),
+                .unsupported_file => {},
             }
             return ui.text(c, e.title(c.arena.allocator()), title_style);
         }
@@ -667,7 +727,7 @@ pub const Board = struct {
                 ui.text(c, shownHead(e.text, max_link_lines), .{ .size = type_size.inspector_row, .mono = true, .color = quiet, .wrap = true, .max_lines = max_link_lines });
             },
             .color => |rgba| {
-                ui.div(c).wFull().h(board_metrics.swatch_height).rounded(metrics.row_radius).bg(swatchColor(rgba)).border(chrome.outline(th)).borderW(metrics.hairline).end();
+                colorSwatch(c, rgba, null, board_metrics.swatch_height, metrics.row_radius, board_metrics.swatch_checker_cell);
                 const line = ui.div(c).row().gap(space.gap).itemsCenter();
                 defer line.end();
                 ui.text(c, std.mem.trim(u8, e.text, " \t\r\n"), .{ .size = type_size.value, .weight = .medium, .mono = true });
@@ -679,7 +739,7 @@ pub const Board = struct {
                     defer tag.end();
                     ui.text(c, lang, .{ .size = type_size.micro, .weight = .bold, .color = quiet });
                 }
-                codeLines(c, e.text);
+                codeLines(c, e.text, false);
             },
             .plain => ui.text(c, shownHead(e.text, max_plain_lines), .{ .size = type_size.body, .wrap = true, .line_height = board_metrics.body_line_height, .max_lines = max_plain_lines }),
             .path => unreachable,
@@ -700,11 +760,11 @@ pub const Board = struct {
             infoRow(c, "Type", "Image");
             infoRow(c, "Dimensions", c.print("{d} \u{00D7} {d}", .{ e.width, e.height }));
             infoRow(c, "Size", chrome.formatSize(c, e.byte_count));
-            infoRow(c, "Format", "PNG Image");
+            infoRow(c, "Format", clipboard.imageFormatLabel(a, e.image_format, e.text));
         } else if (e.filePath()) |path| {
             const f = b.factsOf(e);
             infoRow(c, "Type", clipboard.fileType(a, path, f.is_dir));
-            if (f.size) |size| infoRow(c, "Size", chrome.formatSize(c, size));
+            if (f.size) |size| infoRow(c, "Size", if (size == 0) "0 B" else chrome.formatSize(c, size));
         } else {
             infoRow(c, "Type", switch (e.content) {
                 .link => "Link",
@@ -715,7 +775,6 @@ pub const Board = struct {
             });
             switch (e.content) {
                 .link => |d| infoRow(c, "Domain", d),
-                .color => |rgba| infoRow(c, "RGB", clipboard.rgbDescription(a, rgba)),
                 else => {},
             }
             const n = clipboard.counts(e.text);
@@ -753,6 +812,90 @@ fn swatchColor(rgba: anytype) ui.Color {
     };
 }
 
+fn colorSwatch(c: *ui.Context, rgba: clipboard.Rgba, width: ?f32, height: f32, radius: f32, cell: f32) void {
+    const th = c.theme;
+    const translucent = rgba.a != null and rgba.a.? < 255;
+    if (!translucent) {
+        const box = if (width) |w| ui.div(c).w(w).h(height) else ui.div(c).wFull().h(height);
+        box.rounded(radius).bg(swatchColor(rgba)).border(chrome.outline(th)).borderW(metrics.hairline).end();
+        return;
+    }
+    const chk = chrome.checker(th);
+    const frame = (if (width) |w| ui.div(c).w(w).h(height) else ui.div(c).wFull().h(height))
+        .p(metrics.hairline)
+        .rounded(radius)
+        .border(chrome.outline(th))
+        .borderW(metrics.hairline)
+        .clip();
+    defer frame.end();
+    const cv = ui.canvas(c, .{ .width = .fill, .height = .fill });
+    const fallback_w = width orelse (board_metrics.inspector_width - 2 * space.edge);
+    const w = if (cv.size.w > 0) cv.size.w else @max(1, fallback_w - 2 * metrics.hairline);
+    const h = if (cv.size.h > 0) cv.size.h else @max(1, height - 2 * metrics.hairline);
+    const inner_r = @max(0, radius - metrics.hairline);
+    cv.rect(.{ .x = 0, .y = 0, .w = w, .h = h }, chk.light, inner_r);
+    const cols: usize = @intFromFloat(@ceil(w / cell));
+    const rows: usize = @intFromFloat(@ceil(h / cell));
+    for (0..rows) |row_idx| {
+        const y0 = @as(f32, @floatFromInt(row_idx)) * cell;
+        const y1 = @min(y0 + cell, h);
+        const inset = roundedInset(y0, y1, h, inner_r);
+        for (0..cols) |col_idx| {
+            if ((row_idx + col_idx) % 2 == 0) continue;
+            const x0 = @as(f32, @floatFromInt(col_idx)) * cell;
+            const x1 = @min(x0 + cell, w);
+            const cx0 = @max(x0, inset);
+            const cx1 = @min(x1, w - inset);
+            if (cx1 > cx0) {
+                cv.rect(.{ .x = cx0, .y = y0, .w = cx1 - cx0, .h = y1 - y0 }, chk.dark, 0);
+            }
+        }
+    }
+    cv.rect(.{ .x = 0, .y = 0, .w = w, .h = h }, swatchColor(rgba), inner_r);
+}
+
+fn roundedInset(y0: f32, y1: f32, h: f32, r: f32) f32 {
+    if (r <= 0) return 0;
+    var inset: f32 = 0;
+    if (y0 < r) {
+        const dy = r - y0;
+        inset = @max(inset, r - @sqrt(@max(0, r * r - dy * dy)));
+    }
+    if (y1 > h - r) {
+        const dy = y1 - (h - r);
+        inset = @max(inset, r - @sqrt(@max(0, r * r - dy * dy)));
+    }
+    return inset;
+}
+
+const StatusTone = enum { neutral, err };
+
+fn statusBox(c: *ui.Context, symbol: []const u8, title: []const u8, detail: ?[]const u8, status_tone: StatusTone) void {
+    const th = c.theme;
+    const t = chrome.tone(th);
+    const icon_color = if (status_tone == .err) chrome.hue(th, .red) else t.tertiary;
+    const box = ui.div(c).column().wFull().h(board_metrics.media_height).center().px(space.edge).gap(space.snug)
+        .rounded(metrics.row_radius).bg(th.muted.alpha(fill.badge)).border(chrome.outline(th)).borderW(metrics.hairline).clip();
+    defer box.end();
+    ui.icon(c, symbol, .{ .size = board_metrics.status_icon_size, .weight = .medium, .color = icon_color });
+    ui.text(c, title, .{ .size = type_size.value, .weight = .semibold, .color = if (status_tone == .err) th.text else t.secondary });
+    if (detail) |msg| {
+        ui.text(c, msg, .{ .size = type_size.inspector_row, .color = t.secondary, .wrap = true, .max_lines = 2 });
+    }
+}
+
+fn copyErrorBanner(c: *ui.Context, message: []const u8) void {
+    const th = c.theme;
+    const red = chrome.hue(th, .red);
+    const banner = ui.div(c).row().wFull().p(space.pad).gap(space.snug).itemsCenter()
+        .rounded(metrics.media_radius).bg(red.alpha(fill.tile)).border(red.alpha(fill.divider)).borderW(metrics.hairline);
+    defer banner.end();
+    ui.icon(c, "exclamationmark.triangle.fill", .{ .size = type_size.inspector_row, .weight = .semibold, .color = red });
+    const text_box = ui.div(c).grow();
+    defer text_box.end();
+    ui.text(c, message, .{ .size = type_size.inspector_row, .weight = .medium, .color = th.text, .wrap = true, .max_lines = 2 });
+}
+
 const margin_rows = 1 + @as(usize, @intFromFloat(@ceil(metrics.max_overscroll / metrics.row_height)));
 
 fn infoRow(c: *ui.Context, label: []const u8, value: []const u8) void {
@@ -768,16 +911,15 @@ fn infoRow(c: *ui.Context, label: []const u8, value: []const u8) void {
     ui.text(c, value, .{ .size = type_size.inspector_row, .wrap = true });
 }
 
-fn mediaBox(c: *ui.Context, img: ?icons.Image, width: f32) void {
+fn mediaBox(c: *ui.Context, img: icons.Image, width: f32) bool {
     const th = c.theme;
     const h = board_metrics.media_height;
     const box = ui.div(c).wFull().h(h).center().rounded(metrics.row_radius).bg(th.muted.alpha(fill.badge)).border(chrome.outline(th)).borderW(metrics.hairline).clip();
     defer box.end();
-    if (img == null or !ui.image(c, .{ .key = img.?.key, .source = .{ .pixels = img.?.pixels }, .max_width = width, .max_height = h, .radius = 0 }))
-        ui.icon(c, "photo", .{ .size = board_metrics.media_placeholder_size, .color = chrome.tone(th).tertiary });
+    return ui.image(c, .{ .key = img.key, .source = .{ .pixels = img.pixels }, .max_width = width, .max_height = h, .radius = 0 });
 }
 
-fn codeLines(c: *ui.Context, text: []const u8) void {
+fn codeLines(c: *ui.Context, text: []const u8, file_truncated: bool) void {
     const th = c.theme;
     const quiet = chrome.tone(th).secondary;
     var lines: [max_code_lines][]const u8 = undefined;
@@ -787,20 +929,25 @@ fn codeLines(c: *ui.Context, text: []const u8) void {
         lines[shown] = it.next() orelse break;
         shown += 1;
     }
-    const truncated = it.peek() != null;
+    var truncated = file_truncated or it.peek() != null;
     const gutter = board_metrics.gutter_widths[@min(board_metrics.gutter_widths.len - 1, std.math.log10_int(@max(1, shown)))];
     const box = ui.div(c).column().wFull().p(space.pad).gap(space.text).rounded(metrics.media_radius).bg(th.muted.alpha(fill.code));
     defer box.end();
     for (lines[0..shown], 0..) |line, i| {
         ui.keyInt(c, i);
-        const row = ui.div(c).row().gap(space.pad).itemsStart();
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        const head = shownHead(trimmed, 1);
+        if (head.len < trimmed.len) truncated = true;
+        const row = ui.div(c).row().wFull().gap(space.pad).itemsCenter();
         defer row.end();
         {
             const g = ui.div(c).w(gutter).row().justifyEnd();
             defer g.end();
             ui.text(c, c.print("{d}", .{i + 1}), .{ .size = type_size.caption, .mono = true, .color = quiet });
         }
-        ui.text(c, if (line.len == 0) " " else std.mem.trimEnd(u8, shownHead(line, 1), "\r"), .{ .size = type_size.chip, .mono = true, .truncate = .ellipsis });
+        const code = ui.div(c).grow();
+        defer code.end();
+        ui.text(c, if (head.len == 0) " " else head, .{ .size = type_size.chip, .mono = true, .truncate = .ellipsis });
     }
     if (truncated) ui.text(c, "Preview truncated", .{ .size = type_size.caption, .weight = .medium, .color = quiet });
 }

@@ -147,7 +147,7 @@ pub const Host = struct {
     open: *const fn (ctx: ?*anyopaque, target: []const u8) void = noTarget,
     reveal: *const fn (ctx: ?*anyopaque, path: []const u8) void = noTarget,
     copy: *const fn (ctx: ?*anyopaque, target: []const u8) void = noTarget,
-    write_clipboard: *const fn (ctx: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) void = noWriteClipboard,
+    write_clipboard: *const fn (ctx: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) bool = noWriteClipboard,
     /// Returned strings live in `arena`; `Shell` dupes into its own allocator when kept.
     frontmost_app: *const fn (ctx: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp = noFrontmostApp,
     own_pid: *const fn (ctx: ?*anyopaque) i32 = noPid,
@@ -166,7 +166,9 @@ pub const Host = struct {
 pub fn noOp(_: ?*anyopaque) void {}
 pub fn noSuggest(_: ?*anyopaque, _: u64, _: []const u8) void {}
 fn noTarget(_: ?*anyopaque, _: []const u8) void {}
-fn noWriteClipboard(_: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) void {}
+fn noWriteClipboard(_: ?*anyopaque, kind: clipboard.Kind, _: []const u8, png: ?[]const u8) bool {
+    return kind != .image or (png != null and png.?.len > 0);
+}
 fn noFrontmostApp(_: ?*anyopaque, _: std.mem.Allocator) mac.RunningApp {
     return .{};
 }
@@ -205,8 +207,8 @@ fn macHostReveal(_: ?*anyopaque, path: []const u8) void {
 fn macHostCopy(_: ?*anyopaque, target: []const u8) void {
     mac.copy(target);
 }
-fn macHostWriteClipboard(_: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) void {
-    mac.writeClipboard(kind, text, png);
+fn macHostWriteClipboard(_: ?*anyopaque, kind: clipboard.Kind, text: []const u8, png: ?[]const u8) bool {
+    return mac.writeClipboard(kind, text, png);
 }
 fn macHostFrontmostApp(_: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
     return mac.frontmostApp(arena);
@@ -332,6 +334,7 @@ pub const Shell = struct {
             .app_icon = appIcon,
             .lookup_image = lookupImage,
             .decode_image = decodeImage,
+            .image_failed = imageFailed,
             .describe_date = describeDate,
             .detailed_date = detailedDate,
             .suggest = suggestHook,
@@ -457,15 +460,16 @@ pub const Shell = struct {
 
         if (s.panel.pending) |a| {
             s.panel.pending = null;
+            var should_settle = true;
             switch (a) {
                 .open => |path| out.action = .{ .open = path },
                 .reveal => |path| out.action = .{ .reveal = path },
                 .copy => |row| s.host.copy(s.host.ctx, row.path),
                 .hide, .show_search => {},
                 .settings => out.open_settings = true,
-                .clipboard => |b| s.applyBoardAction(b, &out),
+                .clipboard => |b| should_settle = s.applyBoardAction(b, &out),
             }
-            s.presence.settle(a);
+            if (should_settle) s.presence.settle(a);
             if (out.action == .none) s.endSubmit();
             if (!s.isHidden() and out.actions_menu == null) out.redraw = true;
             return out;
@@ -494,10 +498,11 @@ pub const Shell = struct {
 
         switch (choice) {
             .paste => {
-                s.writeEntry(e);
-                s.presence.settle(.{ .clipboard = .{ .paste = e } });
+                if (s.writeEntry(e)) {
+                    s.presence.settle(.{ .clipboard = .{ .paste = e } });
+                }
             },
-            .copy => s.writeEntry(e),
+            .copy => _ = s.writeEntry(e),
             .preview => s.previewEntry(e),
             .reveal => if (e.filePath()) |path| {
                 out.action = .{ .reveal = path };
@@ -664,9 +669,9 @@ pub const Shell = struct {
         }
     };
 
-    fn applyBoardAction(s: *Shell, a: board_mod.Action, out: *Outcome) void {
+    fn applyBoardAction(s: *Shell, a: board_mod.Action, out: *Outcome) bool {
         switch (a) {
-            .paste, .copy => |e| s.writeEntry(e),
+            .paste, .copy => |e| return s.writeEntry(e),
             .open => |url| out.action = .{ .open = url },
             .reveal => |path| out.action = .{ .reveal = path },
             .preview => |e| s.previewEntry(e),
@@ -675,15 +680,38 @@ pub const Shell = struct {
                 out.actions_menu = e.dupe(s.menu_arena.allocator()) catch null;
             },
         }
+        return true;
     }
 
-    fn writeEntry(s: *Shell, e: clipboard.Entry) void {
+    fn writeEntry(s: *Shell, e: clipboard.Entry) bool {
         _ = s.scratch_arena.reset(.retain_capacity);
         defer _ = s.scratch_arena.reset(.retain_capacity);
-        const png = if (e.kind == .image) if (s.store) |st| st.image(s.scratch_arena.allocator(), e.id) else null else null;
-        s.host.write_clipboard(s.host.ctx, e.kind, e.filePath() orelse e.text, png);
+        const png: ?[]const u8 = if (e.kind == .image) blk: {
+            const st = s.store orelse {
+                s.panel.board.noteCopyFailure(e.id, "Image cannot be copied because clipboard storage is unavailable.");
+                return false;
+            };
+            const bytes = st.image(s.scratch_arena.allocator(), e.id) orelse {
+                s.panel.board.noteCopyFailure(e.id, "Image file is missing and cannot be copied.");
+                return false;
+            };
+            if (bytes.len == 0) {
+                s.panel.board.noteCopyFailure(e.id, "Image file is empty and cannot be copied.");
+                return false;
+            }
+            break :blk bytes;
+        } else null;
+        if (!s.host.write_clipboard(s.host.ctx, e.kind, e.filePath() orelse e.text, png)) {
+            s.panel.board.noteCopyFailure(
+                e.id,
+                if (e.kind == .image) "Image data is corrupt and cannot be copied." else "Entry could not be copied to the clipboard.",
+            );
+            return false;
+        }
+        s.panel.board.clearCopyFailure();
         // The marker keeps capture from storing it again; this keeps the count current.
         s.change_count = s.host.pasteboard_change_count(s.host.ctx);
+        return true;
     }
 
     fn previewEntry(s: *Shell, e: clipboard.Entry) void {
@@ -869,6 +897,11 @@ pub const Shell = struct {
     fn decodeImage(ctx: ?*anyopaque, key: []const u8, bytes: []const u8, max_w: u32, max_h: u32, keep_across_hide: bool) ?icons_mod.Image {
         const s: *Shell = @ptrCast(@alignCast(ctx));
         return s.icons.decodeOrEnqueue(key, bytes, max_w, max_h, keep_across_hide);
+    }
+
+    fn imageFailed(ctx: ?*anyopaque, key: []const u8) bool {
+        const s: *Shell = @ptrCast(@alignCast(ctx));
+        return s.icons.imageFailed(key);
     }
 
     fn syncBoardFirstPage(s: *Shell) void {

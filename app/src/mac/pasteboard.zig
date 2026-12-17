@@ -27,18 +27,33 @@ pub fn markOwnWrite(board: objc.Object) void {
 }
 
 /// Puts a clipboard entry back on the pasteboard: text, a file, or PNG.
-pub fn writeClipboard(kind: clipboard.Kind, text: []const u8, png: ?[]const u8) void {
+/// Validates image bytes before clearing the pasteboard; returns false
+/// without touching the clipboard when image data is missing or corrupt.
+pub fn writeClipboard(kind: clipboard.Kind, text: []const u8, png: ?[]const u8) bool {
     const pool = objc.Pool.push();
     defer pool.pop();
-    const board = beginWrite();
     switch (kind) {
-        .text => _ = objc.msg(objc.BOOL, board, "setString:forType:", .{ objc.nsString(text), objc.nsString("public.utf8-plain-text") }),
-        .file => _ = objc.msg(objc.BOOL, board, "writeObjects:", .{objc.msg(objc.Object, objc.class("NSArray"), "arrayWithObject:", .{fileURL(text)})}),
-        .image => if (png) |stored| if (pngData(nsData(stored))) |data| {
-            _ = objc.msg(objc.BOOL, board, "setData:forType:", .{ data, objc.nsString("public.png") });
+        .text => {
+            const board = beginWrite();
+            const ok = objc.msg(objc.BOOL, board, "setString:forType:", .{ objc.nsString(text), objc.nsString("public.utf8-plain-text") });
+            markOwnWrite(board);
+            return ok;
+        },
+        .file => {
+            const board = beginWrite();
+            const ok = objc.msg(objc.BOOL, board, "writeObjects:", .{objc.msg(objc.Object, objc.class("NSArray"), "arrayWithObject:", .{fileURL(text)})});
+            markOwnWrite(board);
+            return ok;
+        },
+        .image => {
+            const stored = png orelse return false;
+            const data = validatedPngData(stored) orelse return false;
+            const board = beginWrite();
+            const ok = objc.msg(objc.BOOL, board, "setData:forType:", .{ data, objc.nsString("public.png") });
+            markOwnWrite(board);
+            return ok;
         },
     }
-    markOwnWrite(board);
 }
 
 pub fn pasteboardChangeCount() objc.NSInteger {
@@ -173,6 +188,15 @@ pub fn nsData(bytes: []const u8) objc.Object {
 
 fn isPng(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n");
+}
+
+fn validatedPngData(bytes: []const u8) ?objc.Object {
+    if (bytes.len == 0) return null;
+    const raw = nsData(bytes);
+    const rep = objc.msg(?objc.Object, objc.class("NSBitmapImageRep"), "imageRepWithData:", .{raw}) orelse return null;
+    if (objc.msg(objc.NSInteger, rep, "pixelsWide", .{}) <= 0 or objc.msg(objc.NSInteger, rep, "pixelsHigh", .{}) <= 0) return null;
+    if (isPng(bytes)) return raw;
+    return pngRepresentation(rep);
 }
 
 fn pngData(data: objc.Object) ?objc.Object {

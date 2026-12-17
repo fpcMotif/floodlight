@@ -942,3 +942,97 @@ test "changeToken is per Store and ignores failed compaction" {
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
 }
+
+test "facts and Store.load distinguish missing, unreadable, empty, truncated, and broken image states" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = std.fs.path.dirname(ts.images).?;
+
+    // Empty 0-byte file preserves size = 0 and loads as .empty_file.
+    try ts.tmp.dir.writeFile(t.io, .{ .sub_path = "empty.txt", .data = "" });
+    const empty_path = try std.fs.path.join(a, &.{ root, "empty.txt" });
+    const empty_entry: clipboard.Entry = .{ .id = 1, .kind = .file, .text = empty_path, .created_at = 1 };
+    const empty_facts = clipboard.facts(&empty_entry);
+    try t.expectEqual(clipboard.FileStatus.file, empty_facts.status);
+    try t.expectEqual(@as(?u64, 0), empty_facts.size);
+    try t.expectEqual(clipboard.Payload.empty_file, store.load(a, &empty_entry, empty_facts));
+
+    // Missing file reports .missing and loads as .missing_file.
+    const missing_path = try std.fs.path.join(a, &.{ root, "missing.txt" });
+    const missing_entry: clipboard.Entry = .{ .id = 2, .kind = .file, .text = missing_path, .created_at = 2 };
+    const missing_facts = clipboard.facts(&missing_entry);
+    try t.expectEqual(clipboard.FileStatus.missing, missing_facts.status);
+    try t.expectEqual(@as(?u64, null), missing_facts.size);
+    try t.expectEqual(clipboard.Payload.missing_file, store.load(a, &missing_entry, missing_facts));
+
+    // >16 KiB text file loads with truncated = true.
+    const large_buf = try a.alloc(u8, clipboard.text_preview_bytes + 64);
+    @memset(large_buf, 'a');
+    try ts.tmp.dir.writeFile(t.io, .{ .sub_path = "large.txt", .data = large_buf });
+    const large_path = try std.fs.path.join(a, &.{ root, "large.txt" });
+    const large_entry: clipboard.Entry = .{ .id = 3, .kind = .file, .text = large_path, .created_at = 3 };
+    const large_facts = clipboard.facts(&large_entry);
+    try t.expectEqual(@as(?u64, large_buf.len), large_facts.size);
+    const large_payload = store.load(a, &large_entry, large_facts);
+    try t.expect(large_payload == .text);
+    try t.expectEqual(@as(usize, clipboard.text_preview_bytes), large_payload.text.bytes.len);
+    try t.expect(large_payload.text.truncated);
+
+    // Unreadable file (chmod 000) loads as .unreadable_file when non-root.
+    if (std.c.getuid() != 0) {
+        try ts.tmp.dir.writeFile(t.io, .{ .sub_path = "secret.txt", .data = "hidden" });
+        const secret_path = try std.fs.path.joinZ(a, &.{ root, "secret.txt" });
+        _ = std.c.chmod(secret_path, 0);
+        defer _ = std.c.chmod(secret_path, 0o600);
+        const secret_entry: clipboard.Entry = .{ .id = 4, .kind = .file, .text = secret_path, .created_at = 4 };
+        const secret_facts = clipboard.facts(&secret_entry);
+        try t.expectEqual(clipboard.Payload.unreadable_file, store.load(a, &secret_entry, secret_facts));
+    }
+
+    // Missing image on disk loads as .broken_image.
+    const png = "\x89PNG missing-from-disk";
+    _ = try store.add(picture(png), "", "Preview", 10);
+    const rows = try store.list(a, "");
+    try t.expectEqualStrings("png", rows[0].image_format);
+    var name: [128]u8 = undefined;
+    try ts.tmp.dir.deleteFile(t.io, imageFileName(&name, png, "png"));
+    try t.expectEqual(clipboard.Payload.broken_image, store.load(a, &rows[0], clipboard.facts(&rows[0])));
+}
+
+test "Entry carries image_format before and after AVIF compaction" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const png = "\x89PNG format-check-image";
+    _ = try store.add(picture(png), "", "Preview", 0);
+    const before = try store.list(a, "");
+    try t.expectEqualStrings("png", before[0].image_format);
+    try t.expectEqualStrings("PNG Image", clipboard.imageFormatLabel(a, before[0].image_format, before[0].text));
+
+    try t.expect(store.compactOne(a, 8 * day, halve));
+    const after = try store.list(a, "");
+    try t.expectEqualStrings("avif", after[0].image_format);
+    try t.expectEqualStrings("AVIF Image", clipboard.imageFormatLabel(a, after[0].image_format, after[0].text));
+}
+
+test "writeClipboard rejects null or corrupt image bytes without clearing the pasteboard" {
+    const before = mac.pasteboardChangeCount();
+    try t.expect(!mac.writeClipboard(.image, "PNG Image", null));
+    try t.expectEqual(before, mac.pasteboardChangeCount());
+    try t.expect(!mac.writeClipboard(.image, "PNG Image", ""));
+    try t.expectEqual(before, mac.pasteboardChangeCount());
+    try t.expect(!mac.writeClipboard(.image, "PNG Image", "not-an-image"));
+    try t.expectEqual(before, mac.pasteboardChangeCount());
+    try t.expect(!mac.writeClipboard(.image, "PNG Image", "\x89PNG\r\n\x1a\ncorrupt-payload"));
+    try t.expectEqual(before, mac.pasteboardChangeCount());
+}

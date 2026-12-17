@@ -108,7 +108,7 @@ pub fn tone(th: ui.Theme) Tone {
 }
 
 /// A symbol color that holds 3:1 on the well and on its own tile.
-pub const Hue = enum { blue, amber, cyan, green };
+pub const Hue = enum { blue, amber, cyan, green, red };
 
 pub fn hue(th: ui.Theme, h: Hue) ui.Color {
     return .hex(switch (h) {
@@ -116,7 +116,19 @@ pub fn hue(th: ui.Theme, h: Hue) ui.Color {
         .amber => if (th.dark) 0xffb020 else 0xb3660f,
         .cyan => if (th.dark) 0x32ade6 else 0x0071a4,
         .green => if (th.dark) 0x30d158 else 0x248a3d,
+        .red => if (th.dark) 0xff453a else 0xd70015,
     });
+}
+
+/// Transparency checkerboard colors for translucent color swatches.
+pub const Checker = struct {
+    light: ui.Color,
+    dark: ui.Color,
+};
+
+pub fn checker(th: ui.Theme) Checker {
+    if (th.dark) return .{ .light = .hex(0x4a4a4e), .dark = .hex(0x2c2c30) };
+    return .{ .light = .hex(0xffffff), .dark = .hex(0xd4d4d8) };
 }
 
 /// A picture's edge: pure ink, so it never tints with what is behind it.

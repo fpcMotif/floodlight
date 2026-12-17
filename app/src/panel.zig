@@ -107,6 +107,7 @@ pub const Hooks = struct {
     app_icon: *const fn (?*anyopaque, []const u8, icons.Kind) ?icons.Image,
     lookup_image: *const fn (?*anyopaque, []const u8) ?icons.Image = board_mod.noLookupImage,
     decode_image: *const fn (?*anyopaque, []const u8, []const u8, u32, u32, bool) ?icons.Image = board_mod.noDecodeImage,
+    image_failed: *const fn (?*anyopaque, []const u8) bool = board_mod.noImageFailed,
     describe_date: *const fn (?*anyopaque, i64, std.mem.Allocator) []const u8,
     /// "Today at 3:03 PM": the board inspector's Copied and Pinned.
     detailed_date: *const fn (?*anyopaque, f64, std.mem.Allocator) []const u8,
