@@ -942,3 +942,207 @@ test "changeToken is per Store and ignores failed compaction" {
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
 }
+
+test "search index builds lazily and serves single-char, multi-char, backspace, and truncated queries in board order" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var text_buf: [64]u8 = undefined;
+    for (0..260) |i| {
+        const s = try std.fmt.bufPrint(&text_buf, "{s} entry #{d}", .{
+            if (i % 20 == 0) "meeting notes" else "memo item",
+            i,
+        });
+        _ = try store.add(.{ .text = s }, "com.apple.Notes", "Notes", @floatFromInt(100 + i));
+    }
+
+    // Empty query should not eagerly build the search index.
+    const active = try store.list(a, "");
+    try t.expectEqual(@as(usize, 260), active.len);
+    try t.expect(!store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 0), store.searchIndexBytes());
+
+    // Pin two older entries with distinct pin times to verify pinned ordering.
+    try store.togglePin(active[250].id, 1000);
+    try store.togglePin(active[240].id, 1005);
+
+    const all = try store.list(a, "");
+    try t.expect(!store.hasSearchIndex());
+
+    // Single-char ("m"), multi-char ("me", "meet"), and backspace ("me", "m") queries.
+    for ([_][]const u8{ "m", "me", "meet", "me", "m" }) |q| {
+        const got = try store.list(a, q);
+        try t.expect(store.hasSearchIndex());
+        try t.expect(store.searchIndexBytes() > 0);
+        var expected: std.ArrayList(i64) = .empty;
+        for (all) |e| {
+            if (e.matches(q)) {
+                try expected.append(a, e.id);
+                if (expected.items.len >= clipboard.search_limit) break;
+            }
+        }
+        try t.expectEqual(expected.items.len, got.len);
+        for (expected.items, got) |want_id, row| try t.expectEqual(want_id, row.id);
+    }
+
+    // Broad single-character query hits the 200-entry search limit.
+    const broad = try store.list(a, "m");
+    try t.expectEqual(clipboard.search_limit, broad.len);
+    try t.expectEqual(all[0].id, broad[0].id);
+    try t.expectEqual(all[1].id, broad[1].id);
+}
+
+test "search index matches image dimensions, image names, and file paths identically" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try store.add(.{ .text = "plain note" }, "com.apple.Notes", "Notes", 10);
+    _ = try store.add(.{ .file = "/Users/me/Docs/quarterly-plan.pdf" }, "com.apple.finder", "Finder", 20);
+    _ = try store.add(.{ .image = .{
+        .name = "Dashboard Capture",
+        .png = "png-bytes",
+        .thumbnail = "thumb-bytes",
+        .width = 1440,
+        .height = 900,
+    } }, "com.apple.screencaptureui", "Screenshot", 30);
+
+    const by_dim = try store.list(a, "1440\u{00D7}900");
+    try t.expect(store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 1), by_dim.len);
+    try t.expectEqual(clipboard.Kind.image, by_dim[0].kind);
+    try t.expectEqualStrings("Dashboard Capture", by_dim[0].text);
+    try t.expectEqual(@as(usize, 0), by_dim[0].thumbnail.len);
+
+    const by_cross = try store.list(a, "capture 1440\u{00D7}900");
+    try t.expectEqual(@as(usize, 1), by_cross.len);
+    try t.expectEqual(by_dim[0].id, by_cross[0].id);
+
+    const by_file = try store.list(a, "quarterly-plan");
+    try t.expectEqual(@as(usize, 1), by_file.len);
+    try t.expectEqual(clipboard.Kind.file, by_file[0].kind);
+}
+
+test "search index invalidates on add, capture, togglePin, delete, and prune" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try store.add(.{ .text = "alpha old" }, "", "Notes", 100);
+    _ = try store.add(.{ .text = "alpha mid" }, "", "Notes", 200);
+    var rows = try store.list(a, "alpha");
+    try t.expect(store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 2), rows.len);
+    try t.expectEqualStrings("alpha mid", rows[0].text);
+
+    // add invalidates
+    _ = try store.add(.{ .text = "alpha new" }, "", "Notes", 300);
+    rows = try store.list(a, "alpha");
+    try t.expectEqual(@as(usize, 3), rows.len);
+    try t.expectEqualStrings("alpha new", rows[0].text);
+
+    // capture invalidates
+    var fake: FakePasteboard = .{ .string = "alpha captured" };
+    try t.expect(try store.capture(a, fake.pasteboard(), notes_app, 400));
+    rows = try store.list(a, "alpha");
+    try t.expectEqual(@as(usize, 4), rows.len);
+    try t.expectEqualStrings("alpha captured", rows[0].text);
+
+    // togglePin invalidates and moves pinned row to front
+    const oldest_id = rows[3].id;
+    try store.togglePin(oldest_id, 500);
+    rows = try store.list(a, "alpha");
+    try t.expectEqual(oldest_id, rows[0].id);
+    try t.expectEqual(@as(?f64, 500), rows[0].pinned_at);
+
+    // delete invalidates
+    try store.delete(rows[1].id);
+    rows = try store.list(a, "alpha");
+    try t.expectEqual(@as(usize, 3), rows.len);
+
+    // prune invalidates (keeps pinned oldest + entries newer than cutoff)
+    try store.prune(250 + 30 * day, 30);
+    rows = try store.list(a, "alpha");
+    try t.expectEqual(@as(usize, 2), rows.len);
+    try t.expectEqual(oldest_id, rows[0].id);
+    try t.expectEqualStrings("alpha new", rows[1].text);
+}
+
+test "search index falls back to SQLite when exceeding byte cap and recovers after pruning" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var big: [1024]u8 = undefined;
+    @memset(&big, 'x');
+    @memcpy(big[0..7], "needle ");
+    _ = try store.add(.{ .text = &big }, "com.apple.Notes", "Notes", 10);
+    _ = try store.add(.{ .text = "needle small" }, "com.apple.Notes", "Notes", 20);
+
+    // Tight cap forces SQLite fallback without retaining index buffers.
+    store.search_index_max_bytes = 512;
+    var rows = try store.list(a, "needle");
+    try t.expect(!store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 0), store.searchIndexBytes());
+    try t.expectEqual(@as(usize, 2), rows.len);
+    try t.expectEqualStrings("needle small", rows[0].text);
+
+    // Delete the large entry so history fits within the cap; next query builds the index.
+    try store.delete(rows[1].id);
+    rows = try store.list(a, "needle");
+    try t.expect(store.hasSearchIndex());
+    try t.expect(store.searchIndexBytes() > 0);
+    try t.expect(store.searchIndexBytes() <= store.search_index_max_bytes);
+    try t.expectEqual(@as(usize, 1), rows.len);
+    try t.expectEqualStrings("needle small", rows[0].text);
+}
+
+test "releaseMemory frees the search index and resets cached statements cleanly" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try store.add(.{ .text = "meeting agenda" }, "com.apple.Notes", "Notes", 10);
+    _ = try store.add(.{ .text = "grocery list" }, "com.apple.Notes", "Notes", 20);
+
+    var rows = try store.list(a, "meet");
+    try t.expect(store.hasSearchIndex());
+    try t.expect(store.searchIndexBytes() > 0);
+    try t.expectEqual(@as(usize, 1), rows.len);
+
+    store.releaseMemory();
+    try t.expect(!store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 0), store.searchIndexBytes());
+
+    // Subsequent queries rebuild the index and cached statements work cleanly.
+    rows = try store.list(a, "meet");
+    try t.expect(store.hasSearchIndex());
+    try t.expectEqual(@as(usize, 1), rows.len);
+    try t.expectEqualStrings("meeting agenda", rows[0].text);
+
+    const fp = try store.firstPage(a, 10);
+    try t.expectEqual(@as(usize, 2), fp.rows.len);
+    store.releaseMemory();
+    try t.expect(!store.hasSearchIndex());
+}
