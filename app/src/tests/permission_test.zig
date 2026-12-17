@@ -203,3 +203,22 @@ test "Finding 8: dismissing hides immediately, polls silently at 5s without read
     try t.expectEqual(permission.Outcome{ .rebuild_index = true }, granted);
     try t.expectEqual(permission.Outcome{}, g.poll(true));
 }
+
+test "permission guidance and granted views render in both light and dark appearances" {
+    for (h.themes) |dark| {
+        var g: permission.Grant = .{ .phase = .guiding, .app_name = "Nanospot" };
+        var tester: ui.Tester = undefined;
+        try h.initThemed(&tester, g.view(), permission.panel_w, permission.panel_h, dark);
+        defer tester.deinit();
+        tester.settle(0.2);
+
+        try t.expectEqual(dark, tester.ctx.theme.dark);
+        try t.expect(tester.hasText("Drag Nanospot into the Full Disk Access list"));
+        try t.expect(tester.hasText("Nanospot"));
+
+        g.phase = .granted;
+        tester.settle(0.2);
+        try t.expect(tester.hasText("Full Disk Access Granted"));
+        try t.expect(tester.hasText("You\u{2019}re ready to search everywhere."));
+    }
+}

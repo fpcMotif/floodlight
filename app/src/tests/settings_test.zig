@@ -3,6 +3,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const settings = @import("../settings.zig");
 const chrome = @import("../chrome.zig");
+const h = @import("helpers.zig");
 const t = std.testing;
 
 test "SMAppService statuses map to login item states" {
@@ -58,10 +59,14 @@ const Fixture = struct {
     tester: ui.Tester = undefined,
 
     fn init(f: *Fixture, login: settings.LoginItem) !void {
+        try f.initThemed(login, false);
+    }
+
+    fn initThemed(f: *Fixture, login: settings.LoginItem, dark: bool) !void {
         f.* = .{ .s = .{ .login = login } };
         f.s.ctx = f;
         f.s.on_request = count;
-        try f.tester.init(t.allocator, f.s.view(), .{ .width = settings.metrics.window_w, .height = settings.metrics.window_h });
+        try h.initThemed(&f.tester, f.s.view(), settings.metrics.window_w, settings.metrics.window_h, dark);
         f.tester.settle(0.1);
     }
 
@@ -123,4 +128,23 @@ test "Escape and Command-W ask to close" {
     try t.expectEqual(@as(?settings.Request, .close), f.s.takePending());
     try t.expect(f.tester.shortcut(.{ .key = 'w', .cmd = true }));
     try t.expectEqual(@as(?settings.Request, .close), f.s.takePending());
+}
+
+test "Settings renders rows and approval action in both light and dark appearances" {
+    for (h.themes) |dark| {
+        var on_fix: Fixture = undefined;
+        try on_fix.initThemed(.on, dark);
+        defer on_fix.deinit();
+        try t.expectEqual(dark, on_fix.tester.ctx.theme.dark);
+        try t.expect(on_fix.tester.hasText("Open at login"));
+        try t.expect(on_fix.tester.hasText("Web suggestions"));
+
+        var approval_fix: Fixture = undefined;
+        try approval_fix.initThemed(.needs_approval, dark);
+        defer approval_fix.deinit();
+        try t.expectEqual(dark, approval_fix.tester.ctx.theme.dark);
+        try t.expect(approval_fix.tester.hasText("Open Login Items"));
+        try approval_fix.tester.clickText("Open Login Items");
+        try t.expectEqual(@as(?settings.Request, .open_login_items), approval_fix.s.takePending());
+    }
 }

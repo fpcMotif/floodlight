@@ -681,3 +681,88 @@ test "holding cmd or copying keeps partial first page while switching filter loa
     try t.expect(!f.p.board.hasPartialRows());
     try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
 }
+
+test "clipboard board renders entries and inspector in both light and dark appearances" {
+    for (h.themes) |dark| {
+        var f: BoardFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        _ = try f.store.add(.{ .text = "Ship the dark mode tests" }, "com.apple.Notes", "Notes", 1000);
+        try f.showWithTheme(dark);
+
+        try t.expectEqual(dark, f.tester.ctx.theme.dark);
+        try t.expect(f.tester.hasText("Filter clipboard"));
+        try t.expect(f.tester.hasText("Ship the dark mode tests"));
+        try t.expect(f.tester.hasText("Information"));
+        try t.expect(f.tester.hasText("1 entry"));
+        const alpha = fillAlphaBehind(&f.tester, "Ship the dark mode tests") orelse return error.MissingSelectionFill;
+        const expected: f32 = if (dark) 0.12 else 0.08;
+        try t.expectApproxEqAbs(expected, alpha, 0.001);
+    }
+}
+
+test "clipboard read error state renders error message in light and dark modes" {
+    for (h.themes) |dark| {
+        var f: BoardFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.seed(1);
+        try f.showWithTheme(dark);
+
+        f.p.board.list.fail();
+        f.tester.frame();
+
+        try t.expectEqual(dark, f.tester.ctx.theme.dark);
+        try t.expect(f.p.board.list.failed);
+        try t.expect(f.tester.hasText("Clipboard history could not be read"));
+    }
+}
+
+test "clipboard color swatch renders swatch preview and RGB metadata in light and dark modes" {
+    for (h.themes) |dark| {
+        var f: BoardFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        _ = try f.store.add(.{ .text = "#3478f6" }, "com.apple.Notes", "Notes", 1000);
+        try f.showWithTheme(dark);
+
+        try t.expectEqual(dark, f.tester.ctx.theme.dark);
+        try t.expect(f.tester.hasText("#3478f6"));
+        try t.expect(f.tester.hasText("rgb(52, 120, 246)"));
+        try t.expectEqualStrings("Color", besideText(&f.tester, "Type") orelse return error.MissingType);
+        try t.expectEqualStrings("rgb(52, 120, 246)", besideText(&f.tester, "RGB") orelse return error.MissingRgb);
+
+        var saw_swatch = false;
+        for (f.tester.ctx.nodes.items) |n| {
+            if (n.style.background != null and @abs(n.rect.h - board_mod.board_metrics.swatch_height) < 0.5) {
+                saw_swatch = true;
+                break;
+            }
+        }
+        try t.expect(saw_swatch);
+    }
+}
+
+test "clipboard code preview truncates past 40 lines with notice in light and dark modes" {
+    var snippet: std.ArrayList(u8) = .empty;
+    defer snippet.deinit(t.allocator);
+    for (1..46) |i| {
+        const line = try std.fmt.allocPrint(t.allocator, "const line_{d} = {d};\n", .{ i, i });
+        defer t.allocator.free(line);
+        try snippet.appendSlice(t.allocator, line);
+    }
+
+    for (h.themes) |dark| {
+        var f: BoardFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        _ = try f.store.add(.{ .text = snippet.items }, "com.apple.dt.Xcode", "Xcode", 1000);
+        try f.showWithTheme(dark);
+
+        try t.expectEqual(dark, f.tester.ctx.theme.dark);
+        try t.expect(f.tester.hasText("Code"));
+        try t.expectEqualStrings("Code", besideText(&f.tester, "Type") orelse return error.MissingType);
+        try t.expect(f.tester.hasText("40"));
+        try t.expect(f.tester.hasText("Preview truncated"));
+    }
+}
