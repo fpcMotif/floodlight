@@ -12,6 +12,7 @@ import Foundation
 @MainActor
 final class ClipboardImageCache {
     static let shared = ClipboardImageCache()
+    nonisolated static let maxFullImagePixelSize = 2_048
 
     private let thumbnails = NSCache<NSString, NSImage>()
     private let fullImages = NSCache<NSString, NSImage>()
@@ -69,6 +70,15 @@ final class ClipboardImageCache {
     ) async -> NSImage? {
         guard !Task.isCancelled, let data = payload(), !data.isEmpty else { return nil }
         guard !Task.isCancelled else { return nil }
-        return NSImage(data: data)
+        guard let decoded = ClipboardImageDecoder.decodeThumbnail(
+            from: data,
+            maxPixelSize: maxFullImagePixelSize
+        ) else {
+            return nil
+        }
+        return NSImage(
+            cgImage: decoded.cgImage,
+            size: NSSize(width: decoded.cgImage.width, height: decoded.cgImage.height)
+        )
     }
 }

@@ -389,6 +389,38 @@ struct ClipboardCaptureServiceTests {
         #expect(harness.store.isEmpty)
     }
 
+    @Test func pollSkipsSmallPNGWithOversizedPixelDimensions() {
+        let harness = makeHarness()
+        let oversizedDimension = ClipboardImageTestData.oversizedPNG(
+            width: 32_768,
+            height: 32_768
+        )
+        #expect(oversizedDimension.count < ClipboardHistoryStore.maxImageByteCount)
+
+        harness.observer.setContents(
+            string: nil,
+            types: [.png],
+            pngData: oversizedDimension
+        )
+        #expect(ClipboardImageCapture.payload(from: harness.observer) == nil)
+        harness.service.poll()
+        #expect(harness.store.isEmpty)
+
+        // Within per-axis limit (16,384) but over total-pixel limit (64,000,000).
+        let oversizedTotalPixels = ClipboardImageTestData.oversizedPNG(
+            width: 10_000,
+            height: 10_000
+        )
+        harness.observer.setContents(
+            string: nil,
+            types: [.png],
+            pngData: oversizedTotalPixels
+        )
+        #expect(ClipboardImageCapture.payload(from: harness.observer) == nil)
+        harness.service.poll()
+        #expect(harness.store.isEmpty)
+    }
+
     @Test func pollKeepsTheValidRepresentationWhenTheOtherExceeds15MB() throws {
         let harness = makeHarness()
         let tiff = try ClipboardCaptureImageFixtures.tiff(width: 16, height: 8)

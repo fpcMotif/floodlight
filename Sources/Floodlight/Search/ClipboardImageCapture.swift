@@ -49,60 +49,55 @@ enum ClipboardImageCapture {
     }
 
     private static func decode(_ data: Data) -> (width: Int, height: Int, thumbnailPNGData: Data)? {
-        guard let representation = NSBitmapImageRep(data: data) else { return nil }
-        let width = representation.pixelsWide
-        let height = representation.pixelsHigh
-        guard width > 0, height > 0 else { return nil }
-        guard let thumbnailPNGData = thumbnailPNGData(from: representation) else { return nil }
-        return (width, height, thumbnailPNGData)
-    }
-
-    private static func thumbnailPNGData(from representation: NSBitmapImageRep) -> Data? {
         let pixelSize = thumbnailPointSize * thumbnailScale
-        guard let thumbnail = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelSize,
-            pixelsHigh: pixelSize,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
+        guard let decoded = ClipboardImageDecoder.decodeThumbnail(
+            from: data,
+            maxPixelSize: pixelSize
         ) else {
             return nil
         }
-        thumbnail.size = NSSize(width: thumbnailPointSize, height: thumbnailPointSize)
+        guard let thumbnailPNGData = thumbnailPNGData(from: decoded.cgImage) else { return nil }
+        return (decoded.pixelSize.width, decoded.pixelSize.height, thumbnailPNGData)
+    }
 
-        let sourceSize = NSSize(
-            width: representation.pixelsWide,
-            height: representation.pixelsHigh
-        )
-        let scale = min(
-            CGFloat(thumbnailPointSize) / sourceSize.width,
-            CGFloat(thumbnailPointSize) / sourceSize.height
-        )
-        let drawSize = NSSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
-        let drawRect = NSRect(
-            x: (CGFloat(thumbnailPointSize) - drawSize.width) / 2,
-            y: (CGFloat(thumbnailPointSize) - drawSize.height) / 2,
-            width: drawSize.width,
-            height: drawSize.height
-        )
+    private static func thumbnailPNGData(from cgImage: CGImage) -> Data? {
+        let pixelSize = thumbnailPointSize * thumbnailScale
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: pixelSize,
+                  height: pixelSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            return nil
+        }
 
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: thumbnail)
-        NSColor.clear.setFill()
-        NSBezierPath.fill(NSRect(
-            x: 0,
-            y: 0,
-            width: thumbnailPointSize,
-            height: thumbnailPointSize
-        ))
-        representation.draw(in: drawRect)
-        NSGraphicsContext.restoreGraphicsState()
+        context.interpolationQuality = .high
+        context.clear(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
 
-        return thumbnail.representation(using: .png, properties: [:])
+        let sourceWidth = CGFloat(cgImage.width)
+        let sourceHeight = CGFloat(cgImage.height)
+        guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+
+        let canvasSize = CGFloat(pixelSize)
+        let scale = min(canvasSize / sourceWidth, canvasSize / sourceHeight)
+        let drawWidth = sourceWidth * scale
+        let drawHeight = sourceHeight * scale
+        let drawRect = CGRect(
+            x: (canvasSize - drawWidth) / 2,
+            y: (canvasSize - drawHeight) / 2,
+            width: drawWidth,
+            height: drawHeight
+        )
+        context.draw(cgImage, in: drawRect)
+
+        guard let outputImage = context.makeImage() else { return nil }
+        let representation = NSBitmapImageRep(cgImage: outputImage)
+        representation.size = NSSize(width: thumbnailPointSize, height: thumbnailPointSize)
+        return representation.representation(using: .png, properties: [:])
     }
 }
