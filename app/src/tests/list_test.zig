@@ -155,3 +155,37 @@ test "only the rows in view and a margin are built, within the list" {
     try t.expectEqual(@as(usize, 8), huge.first);
     try t.expectEqual(@as(usize, 10), huge.end);
 }
+
+test "replaceRows asks to reveal only when the selection moves to a new index" {
+    var l: ToyList = .init(t.allocator);
+    defer l.deinit();
+    try answer(&l, "q", 10, 4);
+    l.move(true);
+    try t.expectEqual(@as(usize, 1), l.selected);
+    try t.expectEqual(@as(i64, 11), l.selection().?.id);
+    _ = l.takeScroll(.{ .now = 0, .view_h = 30, .row_h = 10 });
+    try t.expect(!l.reveal);
+
+    // Appending rows below keeps the selected index at 1 and does not set reveal.
+    const appended = try l.allocator().alloc(Toy, 6);
+    for (appended, 0..) |*r, i| {
+        const id = 10 + @as(i64, @intCast(i));
+        r.* = .{ .id = id, .odd = @mod(id, 2) == 1 };
+    }
+    l.replaceRows(appended);
+    try t.expectEqual(@as(usize, 1), l.selected);
+    try t.expectEqual(@as(i64, 11), l.selection().?.id);
+    try t.expect(!l.reveal);
+
+    // Inserting rows above shifts the selected item to index 6 and sets reveal.
+    const prepended = try l.allocator().alloc(Toy, 9);
+    for (prepended, 0..) |*r, i| {
+        const id = 5 + @as(i64, @intCast(i));
+        r.* = .{ .id = id, .odd = @mod(id, 2) == 1 };
+    }
+    l.replaceRows(prepended);
+    try t.expectEqual(@as(usize, 6), l.selected);
+    try t.expectEqual(@as(i64, 11), l.selection().?.id);
+    try t.expect(l.reveal);
+    try t.expectEqual(@as(?f32, 40), l.takeScroll(.{ .now = 0, .view_h = 30, .row_h = 10 }));
+}

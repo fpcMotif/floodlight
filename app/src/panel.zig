@@ -306,7 +306,7 @@ pub const Panel = struct {
     }
 
     fn saveSearch(p: *Panel, now: f64) void {
-        if (p.retention_seconds <= 0 or p.field.text().len == 0) return p.forgetSearch();
+        if (p.retention_seconds <= 0 or !p.hasQuery()) return p.forgetSearch();
         const gpa = p.list.arena.child_allocator;
         p.retained_search.query.clearRetainingCapacity();
         p.retained_search.query.appendSlice(gpa, p.field.text()) catch return p.forgetSearch();
@@ -531,6 +531,7 @@ pub const Panel = struct {
         hashEnum(&h, p.mode);
         hashBool(&h, p.catalog.indexing());
         hashBool(&h, p.catalog.hasFileIndex());
+        hashBool(&h, p.catalog.hasPending());
         hashFloat32(&h, p.panelWidth());
         hashFloat32(&h, p.panelHeight());
         hashBytes(&h, p.field.text());
@@ -580,9 +581,13 @@ pub const Panel = struct {
         return newest;
     }
 
+    pub fn hasQuery(p: *const Panel) bool {
+        return std.mem.trim(u8, p.field.text(), " \t\r\n").len > 0;
+    }
+
     pub fn panelHeight(p: *const Panel) f32 {
         if (p.mode == .clipboard) return board_mod.board_metrics.height;
-        return if (p.field.text().len == 0 and p.list.visible.len == 0) metrics.search_height else metrics.expanded_height;
+        return if (!p.hasQuery() and p.list.visible.len == 0) metrics.search_height else metrics.expanded_height;
     }
 
     pub fn panelWidth(p: *const Panel) f32 {
@@ -607,7 +612,7 @@ pub const Panel = struct {
         if (!p.list.needsQuery(text)) return;
         p.beginKeystroke();
         p.completer.onQueryChanged(text.len, p.list.answered().len);
-        if (text.len == 0) {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
             p.list.filter = .all;
             p.retained_search.clear();
         }
@@ -623,7 +628,7 @@ pub const Panel = struct {
 
     pub fn poll(p: *Panel) bool {
         const text = p.field.text();
-        const trimmed = std.mem.trim(u8, text, " ");
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
         const session: search.Session = if (!p.hidden and p.mode == .search and trimmed.len > 0 and !p.list.needsQuery(text))
             .{ .live = .{ .arena = p.list.allocator(), .query = text } }
         else if ((!p.hidden and p.mode == .search and trimmed.len > 0) or p.retained_search.hidden_at != null)
@@ -691,7 +696,7 @@ pub const Panel = struct {
         else
             null;
         const a = p.list.beginQuery(text);
-        if (text.len == 0) {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
             p.catalog.cancel();
             p.base_rows = try copyRows(a, p.frequentApps());
         } else {
@@ -921,7 +926,9 @@ pub const Panel = struct {
     }
 
     pub fn isTopHit(p: *const Panel, i: usize) bool {
-        return i == 0 and p.list.visible.len > 0 and p.list.filter == .all and p.field.text().len > 0;
+        if (i != 0 or p.list.visible.len == 0 or p.list.filter != .all or !p.hasQuery()) return false;
+        const row = p.list.visible[0];
+        return row.kind != .web or isLinkRow(row);
     }
 
     pub fn ask(p: *Panel, a: Action) void {
@@ -975,7 +982,7 @@ pub const Panel = struct {
             if (p.board.keys(c, p.field.text().len == 0)) |a| p.ask(.{ .clipboard = a });
             return;
         }
-        if (p.field.text().len == 0) {
+        if (!p.hasQuery()) {
             for (2..search.max_suggested_apps + 1) |n| {
                 if (!c.shortcut(.{ .key = '0' + @as(u21, @intCast(n)), .cmd = true })) continue;
                 if (n <= p.list.visible.len) p.ask(.{ .open = p.list.visible[n - 1].path });
@@ -1090,9 +1097,13 @@ fn isPathLike(s: []const u8) bool {
     return s.len > 0 and (s[0] == '/' or s[0] == '~' or s[0] == '.');
 }
 
+fn isLinkRow(r: search.Row) bool {
+    return r.kind == .web and !r.suggestion and !r.engine and !std.mem.eql(u8, r.title, "Google");
+}
+
 fn hasLinkRow(rows: []const search.Row) bool {
     for (rows) |r| {
-        if (r.kind == .web and !r.suggestion and !r.engine and !std.mem.eql(u8, r.title, "Google")) return true;
+        if (isLinkRow(r)) return true;
     }
     return false;
 }
