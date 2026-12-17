@@ -317,6 +317,12 @@ pub const Mapped = struct {
         std.posix.madvise(ptr, end - page_aligned_start, std.posix.MADV.WILLNEED) catch {};
     }
 
+    pub fn adviseDontNeed(m: Mapped) void {
+        assert(m.bytes.len >= @sizeOf(Header));
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(@constCast(m.bytes.ptr)));
+        std.posix.madvise(ptr, m.bytes.len, std.posix.MADV.DONTNEED) catch {};
+    }
+
     pub fn close(m: *Mapped) void {
         sys.munmap(m.bytes);
         m.* = undefined;
@@ -542,4 +548,9 @@ test "synthesize and writeSynthetic build a deterministic mappable index" {
     defer m.close();
     try t.expectEqual(@as(u32, 200), m.view.count());
     try t.expectEqualStrings("/Users/synthetic", m.view.root);
+    m.adviseWillNeed(0, m.bytes.len);
+    m.adviseDontNeed();
+    try t.expectEqual(@as(u32, 200), m.view.count());
+    try t.expectEqualStrings("/Users/synthetic", m.view.root);
+    try t.expect(m.view.name(0).len > 0);
 }

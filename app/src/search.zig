@@ -271,6 +271,16 @@ pub const Catalog = struct {
         cat.searcher.requestHint(mapped);
     }
 
+    pub fn evictIndexPages(cat: *Catalog) void {
+        const fi = &(cat.files orelse return);
+        const mapped = fi.current orelse return;
+        if (!cat.worker_started) {
+            mapped.adviseDontNeed();
+            return;
+        }
+        cat.searcher.requestDontNeed(mapped);
+    }
+
     pub fn hasPending(cat: *const Catalog) bool {
         return cat.pending_seq != 0;
     }
@@ -706,6 +716,7 @@ const FileSearcher = struct {
     const SearchFn = *const fn (?*anyopaque, *const core.live.Layers, []const u8, []core.search.Hit) usize;
     const ReadyFn = *const fn (?*anyopaque) void;
     const AdviseFn = *const fn (?*anyopaque, core.index.Mapped, usize, usize) void;
+    const DontNeedFn = *const fn (?*anyopaque, core.index.Mapped) void;
     const hint_chunk_bytes: usize = 1 << 20;
 
     const HintChunk = struct {
@@ -751,9 +762,16 @@ const FileSearcher = struct {
     hint_offset: usize = 0,
     advise_ctx: ?*anyopaque = null,
     advise_fn: AdviseFn = defaultAdvise,
+    dont_need: ?core.index.Mapped = null,
+    dont_need_ctx: ?*anyopaque = null,
+    dont_need_fn: DontNeedFn = defaultDontNeed,
 
     fn defaultAdvise(_: ?*anyopaque, mapped: core.index.Mapped, offset: usize, len: usize) void {
         mapped.adviseWillNeed(offset, len);
+    }
+
+    fn defaultDontNeed(_: ?*anyopaque, mapped: core.index.Mapped) void {
+        mapped.adviseDontNeed();
     }
 
     fn defaultSearch(_: ?*anyopaque, view: *const core.live.Layers, text: []const u8, out: []core.search.Hit) usize {
@@ -788,6 +806,7 @@ const FileSearcher = struct {
     fn submit(fs: *FileSearcher, seq: u64, view: *const core.live.Layers, text: []const u8) void {
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
+        fs.dont_need = null;
         fs.req_seq = seq;
         fs.req_view = view.*;
         const n = truncateUtf8(text, max_query_bytes);
@@ -807,16 +826,28 @@ const FileSearcher = struct {
             @memcpy(out.hits[0..out.len], fs.result.hits[0..out.len]);
             fs.has_result = false;
         }
-        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq or fs.hint != null };
+        return .{ .has_result = had, .active = fs.busy or fs.req_seq > fs.served_seq or fs.hint != null or fs.dont_need != null };
     }
 
     fn requestHint(fs: *FileSearcher, mapped: core.index.Mapped) void {
         assert(mapped.bytes.len > 0);
         fs.mutex.lockUncancelable(fs.io);
         defer fs.mutex.unlock(fs.io);
+        fs.dont_need = null;
         fs.hint = mapped;
         fs.hint_offset = 0;
         assert(fs.hint != null);
+        fs.cond.signal(fs.io);
+    }
+
+    fn requestDontNeed(fs: *FileSearcher, mapped: core.index.Mapped) void {
+        assert(mapped.bytes.len > 0);
+        fs.mutex.lockUncancelable(fs.io);
+        defer fs.mutex.unlock(fs.io);
+        fs.hint = null;
+        fs.hint_offset = 0;
+        if (fs.req_seq > fs.served_seq) return;
+        fs.dont_need = mapped;
         fs.cond.signal(fs.io);
     }
 
@@ -848,6 +879,20 @@ const FileSearcher = struct {
         if (ready_fn) |f| f(ready_ctx);
     }
 
+    fn adviseDontNeed(fs: *FileSearcher, mapped: core.index.Mapped) void {
+        fs.dont_need_fn(fs.dont_need_ctx, mapped);
+        var ready_fn: ReadyFn = undefined;
+        var ready_ctx: ?*anyopaque = undefined;
+        {
+            fs.mutex.lockUncancelable(fs.io);
+            defer fs.mutex.unlock(fs.io);
+            fs.busy = false;
+            ready_fn = fs.ready_fn;
+            ready_ctx = fs.ready_ctx;
+        }
+        ready_fn(ready_ctx);
+    }
+
     fn run(fs: *FileSearcher) void {
         _ = pthread_set_qos_class_self_np(qos_class_user_interactive, 0);
         var query_buf: [max_query_bytes]u8 = undefined;
@@ -857,18 +902,27 @@ const FileSearcher = struct {
             var view: core.live.Layers = undefined;
             var query_len: usize = 0;
             var hint_chunk: ?HintChunk = null;
+            var evict_mapped: ?core.index.Mapped = null;
             take: {
                 fs.mutex.lockUncancelable(fs.io);
                 defer fs.mutex.unlock(fs.io);
-                while (!fs.stopped and fs.req_seq <= fs.served_seq and fs.hint == null) {
+                while (!fs.stopped and fs.req_seq <= fs.served_seq and fs.hint == null and fs.dont_need == null) {
                     fs.cond.waitUncancelable(fs.io, &fs.mutex);
                 }
                 if (fs.stopped) return;
                 fs.busy = true;
                 if (fs.req_seq <= fs.served_seq) {
-                    hint_chunk = fs.nextHintChunk();
-                    break :take;
+                    if (fs.hint != null) {
+                        hint_chunk = fs.nextHintChunk();
+                        break :take;
+                    }
+                    if (fs.dont_need) |m| {
+                        fs.dont_need = null;
+                        evict_mapped = m;
+                        break :take;
+                    }
                 }
+                fs.dont_need = null;
                 seq = fs.req_seq;
                 fs.served_seq = seq;
                 view = fs.req_view;
@@ -877,6 +931,10 @@ const FileSearcher = struct {
             }
             if (hint_chunk) |chunk| {
                 fs.adviseChunk(chunk);
+                continue;
+            }
+            if (evict_mapped) |mapped| {
+                fs.adviseDontNeed(mapped);
                 continue;
             }
             const n = @min(max_file_hits, fs.search_fn(fs.search_ctx, &view, query_buf[0..query_len], &hits_buf));

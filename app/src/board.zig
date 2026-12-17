@@ -159,6 +159,11 @@ pub const Board = struct {
     }
 
     pub fn forget(b: *Board) void {
+        b.resetSession();
+        b.releaseWarm();
+    }
+
+    pub fn resetSession(b: *Board) void {
         b.list.reset();
         _ = b.scratch_arena.reset(.free_all);
         b.list.markStale();
@@ -168,6 +173,14 @@ pub const Board = struct {
         b.releaseDetail();
         b.thumbnails.clearAndFree(b.thumb_arena.child_allocator);
         _ = b.thumb_arena.reset(.free_all);
+    }
+
+    pub fn releaseWarm(b: *Board) void {
+        _ = b.warm_arena.reset(.free_all);
+        b.warm_rows = &.{};
+        b.warm_counts = @splat(0);
+        b.warm_newest_at = -std.math.inf(f64);
+        b.warm_changes = null;
     }
 
     pub fn releaseDetail(b: *Board) void {

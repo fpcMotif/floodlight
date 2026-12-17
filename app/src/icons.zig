@@ -104,6 +104,7 @@ pub const Cache = struct {
     kept_in_flight: usize = 0,
     transient_in_flight: usize = 0,
     session_seq: u64 = 1,
+    kept_seq: u64 = 1,
     worker_started: bool = false,
 
     io: std.Io = undefined,
@@ -112,6 +113,7 @@ pub const Cache = struct {
     thread: ?std.Thread = null,
     stopped: bool = false,
     active_seq: u64 = 1,
+    active_kept_seq: u64 = 1,
     pending_jobs: std.ArrayList(Job) = .empty,
     pending_head: usize = 0,
     ready: std.ArrayList(Result) = .empty,
@@ -165,6 +167,7 @@ pub const Cache = struct {
         c.wake = wake;
         c.stopped = false;
         c.active_seq = c.session_seq;
+        c.active_kept_seq = c.kept_seq;
         c.thread = std.Thread.spawn(.{}, run, .{c}) catch |err| {
             if (!@import("builtin").is_test) std.log.err("icons: no worker thread: {s}", .{@errorName(err)});
             return;
@@ -225,7 +228,7 @@ pub const Cache = struct {
         if (!c.worker_started or bytes.len == 0 or key.len == 0) return null;
         if (c.kept_seen.contains(key) or c.transient_seen.contains(key)) return null;
         if (keep_across_hide and c.kept_images.count() + c.kept_in_flight < max_kept_thumbnails) {
-            c.enqueueImage(.kept_image, &c.kept_seen, &c.kept_in_flight, 0, key, bytes, max_w, max_h);
+            c.enqueueImage(.kept_image, &c.kept_seen, &c.kept_in_flight, c.kept_seq, key, bytes, max_w, max_h);
         } else {
             c.enqueueImage(.transient_image, &c.transient_seen, &c.transient_in_flight, c.session_seq, key, bytes, max_w, max_h);
         }
@@ -389,6 +392,11 @@ pub const Cache = struct {
     }
 
     fn pollKeptImage(c: *Cache, res: Result) bool {
+        if (res.seq != c.kept_seq) {
+            c.gpa.free(res.key);
+            if (res.icon) |ic| ic.deinit(c.gpa);
+            return false;
+        }
         std.debug.assert(c.kept_in_flight > 0);
         c.kept_in_flight -= 1;
         if (!c.kept_seen.contains(res.key)) {
@@ -478,6 +486,36 @@ pub const Cache = struct {
         if (should_wake) wake.wake(wake.ctx);
     }
 
+    pub fn clearAll(c: *Cache) void {
+        c.session_seq += 1;
+        c.kept_seq += 1;
+        c.in_flight = 0;
+        c.kept_in_flight = 0;
+        c.transient_in_flight = 0;
+        if (c.worker_started) {
+            c.mutex.lockUncancelable(c.io);
+            c.active_seq = c.session_seq;
+            c.active_kept_seq = c.kept_seq;
+            c.freeAllQueued();
+            c.wake_scheduled = false;
+            c.mutex.unlock(c.io);
+        } else {
+            c.freeAllQueued();
+        }
+        c.freeMap(&c.entries);
+        c.entries.clearAndFree(c.gpa);
+        c.freeSeenMap(&c.seen);
+        c.seen.clearAndFree(c.gpa);
+        c.freeMap(&c.kept_images);
+        c.kept_images.clearAndFree(c.gpa);
+        c.freeSeenMap(&c.kept_seen);
+        c.kept_seen.clearAndFree(c.gpa);
+        c.freeTransient();
+        c.transient_images.clearAndFree(c.gpa);
+        c.freeSeenMap(&c.transient_seen);
+        c.transient_seen.clearAndFree(c.gpa);
+    }
+
     fn freeAllQueued(c: *Cache) void {
         for (c.pending_jobs.items[c.pending_head..]) |job| {
             c.gpa.free(job.key);
@@ -543,7 +581,7 @@ pub const Cache = struct {
 
     fn isJobLive(c: *const Cache, bucket: Bucket, seq: u64) bool {
         return switch (bucket) {
-            .kept_image => true,
+            .kept_image => seq == c.active_kept_seq,
             .icon, .transient_image => seq == c.active_seq,
         };
     }

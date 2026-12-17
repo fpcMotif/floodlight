@@ -166,7 +166,9 @@ const AppShell = struct {
             const f = mac.frameOf(w);
             mac.setFrameOrigin(w, settings_mod.centredFrame(mac.pointerScreenVisibleFrame(), f.w, f.h));
         }
+        mac.restoreGlyphAtlas(w);
         w.focus();
+        mac.drawBeforeOcclusionUpdate(w);
         w.redraw();
     }
 
@@ -211,6 +213,8 @@ const AppShell = struct {
     fn hideSettings(s: *AppShell) void {
         const w = s.settings_window orelse return;
         w.hide();
+        if (w.surface) |surface| surface.is_visible = false;
+        mac.releaseSurface(w);
         const guiding = if (s.guide_window) |gw| gw.isVisible() else false;
         if (!guiding and s.shell.isHidden()) mac.yieldFocus(s.app.nsapp);
     }
@@ -242,7 +246,7 @@ const AppShell = struct {
             .open_login_items => mac.openLoginItemsSettings(),
             .close => s.hideSettings(),
         }
-        if (s.settings_window) |w| w.redraw();
+        if (s.settings_window) |w| if (w.isVisible()) w.redraw();
     }
 
     fn traySearch(s: *AppShell, _: *nanoui.menu.Item) void {
@@ -427,13 +431,14 @@ const AppShell = struct {
         s.shell.releaseIdleArenas();
         mac.releaseSurface(s.panel_window);
         if (s.guide_window) |gw| if (!gw.isVisible()) mac.releaseSurface(gw);
+        if (s.settings_window) |sw| if (!sw.isVisible()) mac.releaseSurface(sw);
         s.store.releaseMemory();
         mac.releaseFreedMemory();
     }
 
     fn releaseIdleSettled(ctx: ?*anyopaque) callconv(.c) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (s.shell.isHidden() and s.shell.panel.nextExpiryMs() == null) s.releaseIdle();
+        if (s.shell.isHidden()) s.releaseIdle();
     }
 
     fn openActionsMenu(ctx: ?*anyopaque) callconv(.c) void {
