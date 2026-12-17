@@ -79,6 +79,8 @@ pub const summon_label = "⌥⇧ C";
 
 const held_key_gap_seconds = 0.15;
 const detail_kept_bytes = 1 << 20;
+const warm_kept_bytes = 64 << 10;
+const scratch_kept_bytes = 128 << 10;
 /// The bytes `shownHead` allows each line.
 pub const max_line_bytes = 200;
 const max_plain_lines = 40;
@@ -195,7 +197,7 @@ pub const Board = struct {
         const s = b.store orelse return &.{};
         const tok = s.changeToken();
         if (b.warm_changes == tok) return b.warm_rows;
-        _ = b.warm_arena.reset(.retain_capacity);
+        _ = b.warm_arena.reset(.{ .retain_with_limit = warm_kept_bytes });
         const fp = s.firstPage(b.warm_arena.allocator(), board_metrics.first_page_rows) catch {
             b.warm_rows = &.{};
             b.warm_counts = @splat(0);
@@ -270,7 +272,9 @@ pub const Board = struct {
         if (b.total_counts != null or b.list.stale or b.list.failed or b.truncated or b.list.rows.len >= clipboard.search_limit) return false;
         const prev = std.mem.trim(u8, b.list.answered(), " ");
         const next = std.mem.trim(u8, query, " ");
-        return prev.len > 0 and std.mem.startsWith(u8, next, prev);
+        if (prev.len == 0 or !std.mem.startsWith(u8, next, prev)) return false;
+        for (b.list.rows) |e| if (!e.full_text) return false;
+        return true;
     }
 
     fn answer(b: *Board, query: []const u8) !void {
@@ -291,7 +295,7 @@ pub const Board = struct {
         }
         b.total_counts = null;
         if (b.canNarrow(query)) {
-            _ = b.scratch_arena.reset(.retain_capacity);
+            _ = b.scratch_arena.reset(.{ .retain_with_limit = scratch_kept_bytes });
             const ta = b.scratch_arena.allocator();
             const kept = try ta.alloc(Entry, b.list.rows.len);
             var n: usize = 0;
@@ -409,6 +413,14 @@ pub const Board = struct {
         return b.facts;
     }
 
+    fn linkUrlOf(b: *Board, e: *const Entry) ?[]const u8 {
+        if (e.content != .link) return null;
+        if (e.full_text) return e.linkUrl();
+        if (b.detail_id == e.id and b.payload == .text) return std.mem.trim(u8, b.payload.text, " \t\r\n");
+        if (b.store) |s| if (s.text(b.detail_arena.allocator(), e.id)) |full| return std.mem.trim(u8, full, " \t\r\n");
+        return e.linkUrl();
+    }
+
     pub fn keys(b: *Board, c: *ui.Context, field_empty: bool) ?Action {
         const S = ui.Shortcut;
         if (b.hasPartialRows()) {
@@ -422,7 +434,7 @@ pub const Board = struct {
         if (b.hasPartialRows() and b.list.filter != .all) b.ensureFullRows();
         const e = b.list.selection() orelse return null;
         if (c.shortcut(.{ .key = 'o', .cmd = true })) {
-            if (e.linkUrl()) |u| return .{ .open = u };
+            if (b.linkUrlOf(&e)) |u| return .{ .open = u };
         }
         if (c.shortcut(.{ .key = S.enter, .cmd = true }) or c.shortcut(.{ .key = 'r', .cmd = true })) {
             if (e.filePath()) |p| return .{ .reveal = p };
@@ -529,12 +541,13 @@ pub const Board = struct {
         {
             const text = ui.div(c).column().grow().gap(space.text);
             defer text.end();
-            ui.text(c, e.title(c.arena.allocator()), .{ .size = type_size.row_title, .weight = .medium, .truncate = .ellipsis });
+            const row_title = e.title(c.arena.allocator());
+            ui.text(c, row_title, .{ .size = type_size.row_title, .weight = .medium, .truncate = .ellipsis });
             {
                 const line = ui.div(c).row().gap(space.snug).itemsCenter();
                 defer line.end();
                 if (e.pinned_at != null) ui.icon(c, "pin.fill", .{ .size = board_metrics.pin_size, .weight = .semibold, .color = quiet });
-                ui.text(c, e.subtitle(c.arena.allocator(), b.clock.now()), .{ .size = type_size.chip, .weight = .medium, .color = quiet, .truncate = .middle });
+                ui.text(c, e.subtitle(c.arena.allocator(), b.clock.now(), row_title), .{ .size = type_size.chip, .weight = .medium, .color = quiet, .truncate = .middle });
             }
         }
         chrome.rowKey(c, if (selected) .enter else .none);
@@ -654,6 +667,10 @@ pub const Board = struct {
             }
             return ui.text(c, e.title(c.arena.allocator()), title_style);
         }
+        const body = switch (b.payload) {
+            .text => |full| full,
+            else => e.text,
+        };
         switch (e.content) {
             .link => |domain| {
                 {
@@ -664,13 +681,13 @@ pub const Board = struct {
                 }
                 const box = ui.div(c).wFull().p(space.pad).rounded(metrics.media_radius).bg(th.muted.alpha(fill.code));
                 defer box.end();
-                ui.text(c, shownHead(e.text, max_link_lines), .{ .size = type_size.inspector_row, .mono = true, .color = quiet, .wrap = true, .max_lines = max_link_lines });
+                ui.text(c, shownHead(body, max_link_lines), .{ .size = type_size.inspector_row, .mono = true, .color = quiet, .wrap = true, .max_lines = max_link_lines });
             },
             .color => |rgba| {
                 ui.div(c).wFull().h(board_metrics.swatch_height).rounded(metrics.row_radius).bg(swatchColor(rgba)).border(chrome.outline(th)).borderW(metrics.hairline).end();
                 const line = ui.div(c).row().gap(space.gap).itemsCenter();
                 defer line.end();
-                ui.text(c, std.mem.trim(u8, e.text, " \t\r\n"), .{ .size = type_size.value, .weight = .medium, .mono = true });
+                ui.text(c, std.mem.trim(u8, body, " \t\r\n"), .{ .size = type_size.value, .weight = .medium, .mono = true });
                 ui.text(c, clipboard.rgbDescription(c.arena.allocator(), rgba), .{ .size = type_size.inspector_row, .mono = true, .color = quiet });
             },
             .code => |lang| {
@@ -679,9 +696,9 @@ pub const Board = struct {
                     defer tag.end();
                     ui.text(c, lang, .{ .size = type_size.micro, .weight = .bold, .color = quiet });
                 }
-                codeLines(c, e.text);
+                codeLines(c, body);
             },
-            .plain => ui.text(c, shownHead(e.text, max_plain_lines), .{ .size = type_size.body, .wrap = true, .line_height = board_metrics.body_line_height, .max_lines = max_plain_lines }),
+            .plain => ui.text(c, shownHead(body, max_plain_lines), .{ .size = type_size.body, .wrap = true, .line_height = board_metrics.body_line_height, .max_lines = max_plain_lines }),
             .path => unreachable,
         }
     }
@@ -718,7 +735,7 @@ pub const Board = struct {
                 .color => |rgba| infoRow(c, "RGB", clipboard.rgbDescription(a, rgba)),
                 else => {},
             }
-            const n = clipboard.counts(e.text);
+            const n = e.counts orelse clipboard.counts(e.text);
             infoRow(c, "Characters", c.print("{d}", .{n.characters}));
             infoRow(c, "Words", c.print("{d}", .{n.words}));
             if (n.lines > 1) infoRow(c, "Lines", c.print("{d}", .{n.lines}));

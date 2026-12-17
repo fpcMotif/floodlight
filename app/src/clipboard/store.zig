@@ -47,6 +47,7 @@ const lite = struct {
     extern "c" fn sqlite3_column_type(stmt: *Stmt, i: c_int) c_int;
     extern "c" fn sqlite3_busy_timeout(db: *Db, ms: c_int) c_int;
     extern "c" fn sqlite3_changes(db: *Db) c_int;
+    extern "c" fn sqlite3_last_insert_rowid(db: *Db) i64;
     extern "c" fn sqlite3_create_function(db: *Db, name: [*:0]const u8, n_arg: c_int, text_rep: c_int, app: ?*anyopaque, func: ?Function, step: ?Function, final: ?*const fn (*Context) callconv(.c) void) c_int;
     extern "c" fn sqlite3_value_text(val: *Value) ?[*]const u8;
     extern "c" fn sqlite3_value_bytes(val: *Value) c_int;
@@ -79,18 +80,28 @@ const schema =
     \\  height INTEGER NOT NULL DEFAULT 0,
     \\  byte_count INTEGER NOT NULL DEFAULT 0,
     \\  hash BLOB,
-    \\  thumbnail BLOB,
     \\  png BLOB,
     \\  image_format TEXT NOT NULL DEFAULT '',
     \\  stored_bytes INTEGER NOT NULL DEFAULT 0,
     \\  compacted INTEGER NOT NULL DEFAULT 0,
     \\  content_kind TEXT,
     \\  content_detail TEXT,
-    \\  sensitive INTEGER NOT NULL DEFAULT 0);
+    \\  sensitive INTEGER NOT NULL DEFAULT 0,
+    \\  preview TEXT,
+    \\  preview_exact INTEGER NOT NULL DEFAULT 0,
+    \\  char_count INTEGER NOT NULL DEFAULT 0,
+    \\  word_count INTEGER NOT NULL DEFAULT 0,
+    \\  line_count INTEGER NOT NULL DEFAULT 0);
     \\CREATE INDEX IF NOT EXISTS entries_created ON entries(created_at DESC);
     \\CREATE INDEX IF NOT EXISTS entries_pinned ON entries(pinned_at);
     \\CREATE INDEX IF NOT EXISTS entries_board ON entries(pinned_at IS NULL, pinned_at, created_at DESC);
     \\CREATE INDEX IF NOT EXISTS entries_hash ON entries(hash);
+    \\CREATE TABLE IF NOT EXISTS thumbnails(
+    \\  entry_id INTEGER PRIMARY KEY,
+    \\  data BLOB NOT NULL);
+    \\CREATE TABLE IF NOT EXISTS meta(
+    \\  key TEXT PRIMARY KEY,
+    \\  value INTEGER NOT NULL);
     \\CREATE TABLE IF NOT EXISTS queries(
     \\  id INTEGER PRIMARY KEY,
     \\  scope TEXT NOT NULL,
@@ -114,15 +125,22 @@ const columns_added_since_first_schema = [_][:0]const u8{
     "ALTER TABLE entries ADD COLUMN content_kind TEXT",
     "ALTER TABLE entries ADD COLUMN content_detail TEXT",
     "ALTER TABLE entries ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN preview TEXT",
+    "ALTER TABLE entries ADD COLUMN preview_exact INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN word_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE entries ADD COLUMN line_count INTEGER NOT NULL DEFAULT 0",
 };
 
 const stored_bytes_sql =
-    "SELECT coalesce((SELECT sum(length(CAST(text AS BLOB)) + coalesce(length(thumbnail), 0) + coalesce(length(png), 0)) FROM entries), 0)" ++
+    "SELECT coalesce((SELECT sum(length(CAST(text AS BLOB)) + coalesce(length(png), 0)) FROM entries), 0)" ++
+    " + coalesce((SELECT sum(length(data)) FROM thumbnails), 0)" ++
     " + coalesce((SELECT sum(b) FROM (SELECT max(stored_bytes) AS b FROM entries WHERE image_format != '' GROUP BY hash, image_format)), 0)";
 
-const columns = "id, kind, text, created_at, source, source_name, pinned_at, width, height, byte_count, content_kind, content_detail, sensitive";
+const columns = "id, kind, CASE WHEN kind = 'text' THEN coalesce(preview, '') ELSE text END, created_at, source, source_name, pinned_at, width, height, byte_count, content_kind, content_detail, sensitive, preview_exact, char_count, word_count, line_count";
 const active_where = " FROM entries WHERE pinned_at IS NOT NULL OR id IN (SELECT id FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{window}) ++ ")";
 const board_order = " ORDER BY pinned_at IS NULL, pinned_at, created_at DESC";
+const capture_vacuum_pages = "32";
 
 pub const Compaction = struct {
     hash: [32]u8,
@@ -205,12 +223,15 @@ pub const Store = struct {
         if (lite.sqlite3_exec(s.db, schema, null, null, null) != lite.ok) return error.ClipboardStore;
         for (columns_added_since_first_schema) |sql| _ = lite.sqlite3_exec(s.db, sql, null, null, null);
         try s.classifyUnclassified();
+        try s.backfillPreviews();
+        const moved_thumbs = try s.moveThumbnailsOut();
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const dir_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{images}, 0) catch return error.ClipboardStore;
         _ = std.c.mkdir(dir_z, 0o700);
-        const moved = try s.moveInlineImagesOut();
+        const moved_imgs = try s.moveInlineImagesOut();
         s.clearStrayFiles(dir_z);
-        if (moved or s.int("PRAGMA auto_vacuum", .{}) != 2)
+        try s.initStoredBytes(moved_thumbs or moved_imgs);
+        if (moved_thumbs or moved_imgs or s.int("PRAGMA auto_vacuum", .{}) != 2)
             _ = lite.sqlite3_exec(s.db, "PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);", null, null, null);
         return s;
     }
@@ -238,6 +259,78 @@ pub const Store = struct {
         }
         try s.run("UPDATE entries SET content_kind = 'plain', content_detail = '' WHERE content_kind IS NULL", .{});
         try s.run("COMMIT", .{});
+    }
+
+    /// Backfills single-line previews and precomputed text counts for rows
+    /// recorded before those columns existed, in one transaction.
+    fn backfillPreviews(s: *Store) !void {
+        if (s.int("SELECT 1 FROM entries WHERE preview IS NULL LIMIT 1", .{}) == null) return;
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const Row = struct {
+            id: i64,
+            preview: []const u8,
+            exact: i64,
+            counts: model.TextCounts,
+        };
+        var rows: std.ArrayList(Row) = .empty;
+        {
+            const stmt = try s.prepare("SELECT id, text FROM entries WHERE preview IS NULL AND kind = 'text'");
+            defer _ = lite.sqlite3_finalize(stmt);
+            while (lite.sqlite3_step(stmt) == lite.row) {
+                const raw = columnText(stmt, 1);
+                const preview = model.oneLine(a, raw);
+                try rows.append(a, .{
+                    .id = lite.sqlite3_column_int64(stmt, 0),
+                    .preview = preview,
+                    .exact = @intFromBool(std.mem.eql(u8, preview, raw)),
+                    .counts = model.counts(raw),
+                });
+            }
+        }
+        try s.run("BEGIN", .{});
+        errdefer s.run("ROLLBACK", .{}) catch {};
+        for (rows.items) |r| {
+            try s.run(
+                "UPDATE entries SET preview = ?, preview_exact = ?, char_count = ?, word_count = ?, line_count = ? WHERE id = ?",
+                .{ r.preview, r.exact, @as(i64, @intCast(r.counts.characters)), @as(i64, @intCast(r.counts.words)), @as(i64, @intCast(r.counts.lines)), r.id },
+            );
+        }
+        try s.run("UPDATE entries SET preview = '', preview_exact = 1 WHERE preview IS NULL", .{});
+        try s.run("COMMIT", .{});
+    }
+
+    /// Moves legacy inline `entries.thumbnail` blobs into the sidecar
+    /// `thumbnails` table so `entries` B-tree pages remain compact.
+    fn moveThumbnailsOut(s: *Store) !bool {
+        if (s.int("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'thumbnail'", .{}) == null) return false;
+        const has_inline = s.int("SELECT 1 FROM entries WHERE thumbnail IS NOT NULL LIMIT 1", .{}) != null;
+        if (has_inline) {
+            try s.run("BEGIN", .{});
+            errdefer s.run("ROLLBACK", .{}) catch {};
+            try s.run("INSERT OR IGNORE INTO thumbnails(entry_id, data) SELECT id, thumbnail FROM entries WHERE thumbnail IS NOT NULL AND length(thumbnail) > 0", .{});
+            try s.run("UPDATE entries SET thumbnail = NULL WHERE thumbnail IS NOT NULL", .{});
+            try s.run("COMMIT", .{});
+        }
+        _ = lite.sqlite3_exec(s.db, "ALTER TABLE entries DROP COLUMN thumbnail", null, null, null);
+        s.run("DELETE FROM thumbnails WHERE entry_id NOT IN (SELECT id FROM entries)", .{}) catch {};
+        return has_inline;
+    }
+
+    fn initStoredBytes(s: *Store, force_recompute: bool) !void {
+        if (!force_recompute and s.int("SELECT value FROM meta WHERE key = 'stored_bytes'", .{}) != null) return;
+        const total = s.int(stored_bytes_sql, .{}) orelse 0;
+        try s.run("INSERT OR REPLACE INTO meta(key, value) VALUES('stored_bytes', ?)", .{total});
+    }
+
+    fn storedBytes(s: *const Store) i64 {
+        return s.int("SELECT value FROM meta WHERE key = 'stored_bytes'", .{}) orelse 0;
+    }
+
+    fn adjustStoredBytes(s: *Store, delta: i64) !void {
+        if (delta == 0) return;
+        try s.run("UPDATE meta SET value = max(0, value + ?) WHERE key = 'stored_bytes'", .{delta});
     }
 
     fn int(s: *const Store, sql: []const u8, args: anytype) ?i64 {
@@ -302,8 +395,38 @@ pub const Store = struct {
     }
 
     fn removeWhere(s: *Store, comptime condition: []const u8, args: anytype, defer_release: bool) !void {
+        const removed_inline = s.int(
+            "SELECT coalesce(sum(length(CAST(entries.text AS BLOB)) + coalesce(length(entries.png), 0) + coalesce(length(thumbnails.data), 0)), 0) " ++
+                "FROM entries LEFT JOIN thumbnails ON thumbnails.entry_id = entries.id WHERE (" ++ condition ++ ")",
+            args,
+        ) orelse 0;
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const ImageRef = struct { hash: []const u8, format: []const u8, size: i64 };
+        var image_refs: std.ArrayList(ImageRef) = .empty;
+        {
+            const stmt = try s.prepare("SELECT hash, image_format, max(stored_bytes) FROM entries WHERE (" ++ condition ++ ") AND hash IS NOT NULL AND image_format != '' GROUP BY hash, image_format");
+            defer _ = lite.sqlite3_finalize(stmt);
+            bindAll(stmt, args);
+            while (lite.sqlite3_step(stmt) == lite.row) {
+                try image_refs.append(a, .{
+                    .hash = try a.dupe(u8, columnBlob(stmt, 0)),
+                    .format = try a.dupe(u8, columnText(stmt, 1)),
+                    .size = @max(0, lite.sqlite3_column_int64(stmt, 2)),
+                });
+            }
+        }
         try s.run("INSERT INTO released SELECT DISTINCT hash FROM entries WHERE (" ++ condition ++ ") AND hash IS NOT NULL AND image_format != ''", args);
+        try s.run("DELETE FROM thumbnails WHERE entry_id IN (SELECT id FROM entries WHERE " ++ condition ++ ")", args);
         try s.run("DELETE FROM entries WHERE " ++ condition, args);
+        var removed_files: i64 = 0;
+        for (image_refs.items) |ref| {
+            if (s.int("SELECT 1 FROM entries WHERE hash = ? AND image_format = ? LIMIT 1", .{ Blob{ .bytes = ref.hash }, ref.format }) == null) {
+                removed_files += ref.size;
+            }
+        }
+        try s.adjustStoredBytes(-(removed_inline + removed_files));
         s.bumpGeneration();
         if (!defer_release) s.releaseFiles();
     }
@@ -319,7 +442,7 @@ pub const Store = struct {
             }
         }
         s.run("DELETE FROM released", .{}) catch {};
-        _ = lite.sqlite3_exec(s.db, "PRAGMA incremental_vacuum", null, null, null);
+        _ = lite.sqlite3_exec(s.db, "PRAGMA incremental_vacuum(" ++ capture_vacuum_pages ++ ")", null, null, null);
     }
 
     fn keepWithinBudget(s: *Store, defer_release: bool) !void {
@@ -328,18 +451,14 @@ pub const Store = struct {
         }
         // The newest row is the copy `add` just reported stored: pinned bytes
         // alone can exceed the budget, and it must not go with the rest.
-        var total = s.int(stored_bytes_sql, .{}) orelse 0;
+        var total = s.storedBytes();
         var evicted: usize = 0;
         const max_evictions: usize = @as(usize, s.budget.entries) + 1024;
         while (total > @as(i64, @intCast(s.budget.bytes)) and evicted < max_evictions) {
             const id = s.int("SELECT id FROM entries WHERE pinned_at IS NULL AND id != (SELECT max(id) FROM entries) ORDER BY kind != 'image', created_at LIMIT 1", .{}) orelse return;
-            const est = s.int("SELECT length(CAST(text AS BLOB)) + coalesce(length(thumbnail), 0) + coalesce(length(png), 0) + stored_bytes FROM entries WHERE id = ?", .{id}) orelse 0;
             try s.removeWhere("id = ?", .{id}, defer_release);
             evicted += 1;
-            total -= est;
-            if (evicted % 16 == 0 or total <= @as(i64, @intCast(s.budget.bytes))) {
-                total = s.int(stored_bytes_sql, .{}) orelse 0;
-            }
+            total = s.storedBytes();
         }
     }
 
@@ -361,6 +480,7 @@ pub const Store = struct {
         if (avif_bytes) |len| {
             if (s.run("UPDATE entries SET image_format = 'avif', stored_bytes = ?, compacted = 1 WHERE hash = ? AND image_format = 'png'", .{ @as(i64, @intCast(len)), Blob{ .bytes = &job.hash } })) |_| {
                 if (lite.sqlite3_changes(s.db) > 0) {
+                    s.adjustStoredBytes(@as(i64, @intCast(len)) - @as(i64, @intCast(job.size))) catch {};
                     s.unlinkImage(&job.hash, "png");
                 } else if (s.int("SELECT 1 FROM entries WHERE hash = ? AND image_format = 'avif' LIMIT 1", .{Blob{ .bytes = &job.hash }}) == null) {
                     s.unlinkImage(&job.hash, "avif");
@@ -418,7 +538,7 @@ pub const Store = struct {
 
     fn addEntry(s: *Store, cap: Capture, source: []const u8, source_name: []const u8, now: f64, defer_release: bool) !bool {
         var hash: [32]u8 = undefined;
-        const kind: Kind, const text: []const u8 = switch (cap) {
+        const kind: Kind, const body: []const u8 = switch (cap) {
             .text => |t| .{ .text, t },
             .file => |p| .{ .file, p },
             .image => |img| blk: {
@@ -426,17 +546,37 @@ pub const Store = struct {
                 break :blk .{ .image, img.name };
             },
         };
-        if (s.repeatsNewest(kind, text, if (cap == .image) &hash else null)) return false;
+        if (s.repeatsNewest(kind, body, if (cap == .image) &hash else null)) return false;
         const img: Capture.Image = if (cap == .image) cap.image else .{ .name = "", .png = "", .thumbnail = "", .width = 0, .height = 0 };
-        if (cap == .image) try s.writeImage(&hash, "png", img.png);
-        const content: Content = if (cap == .text) model.classify(text) else .plain;
+        const image_file_delta: i64 = if (cap == .image) blk: {
+            try s.writeImage(&hash, "png", img.png);
+            const shared = s.int("SELECT 1 FROM entries WHERE hash = ? AND image_format = 'png' LIMIT 1", .{Blob{ .bytes = &hash }}) != null;
+            break :blk if (shared) 0 else @intCast(img.png.len);
+        } else 0;
+        const content: Content = if (cap == .text) model.classify(body) else .plain;
         var detail_buf: [9]u8 = undefined;
+        var preview_buf: [2048]u8 = undefined;
+        var preview_fba: std.heap.FixedBufferAllocator = .init(&preview_buf);
+        const preview: []const u8 = if (cap == .text) model.oneLine(preview_fba.allocator(), body) else "";
+        const preview_exact: i64 = @intFromBool(if (cap == .text) std.mem.eql(u8, preview, body) else true);
+        const text_counts: model.TextCounts = if (cap == .text) model.counts(body) else .{ .characters = 0, .words = 0, .lines = 0 };
         const sensitive: i64 = @intFromBool(model.isSensitiveSource(source, source_name));
-        try s.run("INSERT INTO entries(kind, text, created_at, source, source_name, width, height, byte_count, hash, thumbnail, image_format, stored_bytes, content_kind, content_detail, sensitive) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", .{
-            @tagName(kind),                   text,                            now,                             source,                                              source_name,
-            @as(i64, img.width),              @as(i64, img.height),            @as(i64, @intCast(img.png.len)), Blob{ .bytes = if (cap == .image) &hash else null }, Blob{ .bytes = img.thumbnail },
-            if (cap == .image) "png" else "", @as(i64, @intCast(img.png.len)), @tagName(content),               model.storedDetail(&detail_buf, content),            sensitive,
-        });
+        try s.run(
+            "INSERT INTO entries(kind, text, created_at, source, source_name, width, height, byte_count, hash, image_format, stored_bytes, content_kind, content_detail, sensitive, preview, preview_exact, char_count, word_count, line_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            .{
+                @tagName(kind),                                      body,                                  now,                                   source,
+                source_name,                                         @as(i64, img.width),                   @as(i64, img.height),                  @as(i64, @intCast(img.png.len)),
+                Blob{ .bytes = if (cap == .image) &hash else null }, if (cap == .image) "png" else "",      @as(i64, @intCast(img.png.len)),       @tagName(content),
+                model.storedDetail(&detail_buf, content),            sensitive,                             preview,                               preview_exact,
+                @as(i64, @intCast(text_counts.characters)),          @as(i64, @intCast(text_counts.words)), @as(i64, @intCast(text_counts.lines)),
+            },
+        );
+        const id = lite.sqlite3_last_insert_rowid(s.db);
+        if (cap == .image and img.thumbnail.len > 0) {
+            try s.run("INSERT INTO thumbnails(entry_id, data) VALUES(?, ?)", .{ id, Blob{ .bytes = img.thumbnail } });
+        }
+        const delta: i64 = @as(i64, @intCast(body.len)) + @as(i64, @intCast(if (cap == .image) img.thumbnail.len else 0)) + image_file_delta;
+        try s.adjustStoredBytes(delta);
         try s.keepWithinBudget(defer_release);
         s.bumpGeneration();
         return true;
@@ -459,30 +599,35 @@ pub const Store = struct {
     /// The selection's preview, read once its facts say there is one.
     pub fn load(s: *const Store, arena: std.mem.Allocator, e: *const Entry, f: Facts) Payload {
         if (e.kind == .image) return if (s.image(arena, e.id)) |bytes| .{ .picture = bytes } else .none;
-        const path = e.filePath() orelse return .none;
-        const size = f.size orelse return .none;
-        const ext = model.extension(path);
-        const z = arena.dupeSentinel(u8, path, 0) catch return .none;
-        if (model.inSet(ext, &model.board_image_extensions) and size <= model.max_image_bytes) {
-            if (model.readFile(arena, z, @intCast(size))) |bytes| return .{ .picture = bytes };
-        } else if (model.inSet(ext, &model.text_extensions)) {
-            if (model.readFile(arena, z, @intCast(@min(size, model.text_preview_bytes)))) |bytes| return .{ .text = bytes };
+        if (e.filePath()) |path| {
+            const size = f.size orelse return .none;
+            const ext = model.extension(path);
+            const z = arena.dupeSentinel(u8, path, 0) catch return .none;
+            if (model.inSet(ext, &model.board_image_extensions) and size <= model.max_image_bytes) {
+                if (model.readFile(arena, z, @intCast(size))) |bytes| return .{ .picture = bytes };
+            } else if (model.inSet(ext, &model.text_extensions)) {
+                if (model.readFile(arena, z, @intCast(@min(size, model.text_preview_bytes)))) |bytes| return .{ .text = bytes };
+            }
+            return .none;
+        }
+        if (e.kind == .text and !e.full_text) {
+            if (s.text(arena, e.id)) |full| return .{ .text = full };
         }
         return .none;
     }
 
-    fn repeatsQuery(s: *const Store, sql: []const u8, kind: Kind, text: []const u8, hash: ?*const [32]u8) ?bool {
+    fn repeatsQuery(s: *const Store, sql: []const u8, kind: Kind, body: []const u8, hash: ?*const [32]u8) ?bool {
         const stmt = s.prepare(sql) catch return false;
         defer _ = lite.sqlite3_finalize(stmt);
         if (lite.sqlite3_step(stmt) != lite.row) return null;
         if (!std.mem.eql(u8, columnText(stmt, 0), @tagName(kind))) return false;
         if (hash) |h| return std.mem.eql(u8, columnBlob(stmt, 2), h);
-        return std.mem.eql(u8, columnText(stmt, 1), text);
+        return std.mem.eql(u8, columnText(stmt, 1), body);
     }
 
-    fn repeatsNewest(s: *const Store, kind: Kind, text: []const u8, hash: ?*const [32]u8) bool {
-        return s.repeatsQuery("SELECT kind, text, hash FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse
-            s.repeatsQuery("SELECT kind, text, hash FROM entries ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse false;
+    fn repeatsNewest(s: *const Store, kind: Kind, body: []const u8, hash: ?*const [32]u8) bool {
+        return s.repeatsQuery("SELECT kind, text, hash FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT 1", kind, body, hash) orelse
+            s.repeatsQuery("SELECT kind, text, hash FROM entries ORDER BY created_at DESC LIMIT 1", kind, body, hash) orelse false;
     }
 
     /// Pinned first by pin time, then newest first. An empty query lists
@@ -545,8 +690,17 @@ pub const Store = struct {
         return readImageIn(s.images, arena, columnBlob(stmt, 0), columnText(stmt, 1), size);
     }
 
+    /// The full text an entry holds, in `arena`'s memory.
+    pub fn text(s: *const Store, arena: std.mem.Allocator, id: i64) ?[]const u8 {
+        const stmt = s.prepare("SELECT text FROM entries WHERE id = ?") catch return null;
+        defer _ = lite.sqlite3_finalize(stmt);
+        bindAll(stmt, .{id});
+        if (lite.sqlite3_step(stmt) != lite.row) return null;
+        return arena.dupe(u8, columnText(stmt, 0)) catch null;
+    }
+
     pub fn thumbnail(s: *const Store, arena: std.mem.Allocator, id: i64) []const u8 {
-        const stmt = s.prepare("SELECT thumbnail FROM entries WHERE id = ?") catch return "";
+        const stmt = s.prepare("SELECT data FROM thumbnails WHERE entry_id = ?") catch return "";
         defer _ = lite.sqlite3_finalize(stmt);
         bindAll(stmt, .{id});
         if (lite.sqlite3_step(stmt) != lite.row) return "";
@@ -570,6 +724,7 @@ pub const Store = struct {
         try s.keepWithinBudget(true);
         try s.run("COMMIT", .{});
         s.releaseFiles();
+        _ = lite.sqlite3_exec(s.db, "PRAGMA incremental_vacuum", null, null, null);
     }
 
     pub fn recordQuery(s: *Store, scope: QueryScope, raw: []const u8, now: f64) !void {
@@ -665,9 +820,10 @@ pub const Store = struct {
 const Blob = struct { bytes: ?[]const u8 };
 
 fn readEntry(stmt: *lite.Stmt, arena: std.mem.Allocator) !Entry {
+    const kind = std.meta.stringToEnum(Kind, columnText(stmt, 1)) orelse .text;
     return .{
         .id = lite.sqlite3_column_int64(stmt, 0),
-        .kind = std.meta.stringToEnum(Kind, columnText(stmt, 1)) orelse .text,
+        .kind = kind,
         .text = try arena.dupe(u8, columnText(stmt, 2)),
         .created_at = lite.sqlite3_column_double(stmt, 3),
         .source = try arena.dupe(u8, columnText(stmt, 4)),
@@ -678,6 +834,13 @@ fn readEntry(stmt: *lite.Stmt, arena: std.mem.Allocator) !Entry {
         .byte_count = std.math.cast(u64, @max(0, lite.sqlite3_column_int64(stmt, 9))) orelse 0,
         .content = model.storedContent(columnText(stmt, 10), try arena.dupe(u8, columnText(stmt, 11))),
         .sensitive = lite.sqlite3_column_int64(stmt, 12) != 0,
+        .counts = if (kind == .text) .{
+            .characters = std.math.cast(usize, @max(0, lite.sqlite3_column_int64(stmt, 14))) orelse 0,
+            .words = std.math.cast(usize, @max(0, lite.sqlite3_column_int64(stmt, 15))) orelse 0,
+            .lines = std.math.cast(usize, @max(1, lite.sqlite3_column_int64(stmt, 16))) orelse 1,
+        } else null,
+        .full_text = kind != .text or lite.sqlite3_column_int64(stmt, 13) != 0,
+        .precomputed_title = kind == .text,
     };
 }
 

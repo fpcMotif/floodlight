@@ -34,6 +34,13 @@ pub const Entry = struct {
     /// Decided when the entry was recorded; never parsed again.
     content: Content = .plain,
     sensitive: bool = false,
+    /// Precomputed text counts; null when constructed outside the store.
+    counts: ?TextCounts = null,
+    /// True when `text` holds the exact full text (false for truncated or
+    /// collapsed list previews of `.text` entries).
+    full_text: bool = true,
+    /// True when `text` already holds the precomputed single-line preview.
+    precomputed_title: bool = false,
 
     pub fn isSensitive(e: *const Entry) bool {
         return e.sensitive or isSensitiveSource(e.source, e.source_name);
@@ -62,14 +69,14 @@ pub const Entry = struct {
         }
         return switch (e.kind) {
             .image => if (e.text.len > 0) e.text else "Image",
-            else => oneLine(arena, e.text),
+            else => if (e.precomputed_title) e.text else oneLine(arena, e.text),
         };
     }
 
     /// "{App} · {age}", then the parent folder or the image's size.
-    pub fn subtitle(e: *const Entry, arena: std.mem.Allocator, now: f64) []const u8 {
+    pub fn subtitle(e: *const Entry, arena: std.mem.Allocator, now: f64, row_title: []const u8) []const u8 {
         const when = age(arena, now - e.created_at);
-        const source_is_title = std.mem.eql(u8, e.source_name, e.title(arena));
+        const source_is_title = std.mem.eql(u8, e.source_name, row_title);
         const head = if (source_is_title) when else std.fmt.allocPrint(arena, "{s} \u{00B7} {s}", .{ e.source_name, when }) catch return "";
         const detail: ?[]const u8 = if (e.filePath()) |p| parentName(p) else if (e.kind == .image) std.fmt.allocPrint(arena, "{d}\u{00D7}{d}", .{ e.width, e.height }) catch null else null;
         const d = detail orelse return head;
@@ -277,26 +284,49 @@ fn codeLanguage(text: []const u8) ?[]const u8 {
     return null;
 }
 
-const max_title_bytes = 512;
+pub const max_title_bytes = 512;
 
-/// Newline runs as one space, the ends trimmed.
-fn oneLine(arena: std.mem.Allocator, text: []const u8) []const u8 {
+/// Newline runs as one space, the ends trimmed. Validates UTF-8 incrementally
+/// and stops once the preview reaches `max_title_bytes`.
+pub fn oneLine(arena: std.mem.Allocator, text: []const u8) []const u8 {
     var out: std.ArrayList(u8) = .empty;
     var in_break = false;
-    var view = std.unicode.Utf8View.init(text) catch return text;
-    var it = view.iterator();
-    while (out.items.len < max_title_bytes) {
-        const cp = it.nextCodepointSlice() orelse break;
-        const breaks = std.mem.eql(u8, cp, "\n") or std.mem.eql(u8, cp, "\r") or std.mem.eql(u8, cp, "\u{0085}") or std.mem.eql(u8, cp, "\u{2028}") or std.mem.eql(u8, cp, "\u{2029}");
+    var i: usize = 0;
+    while (i < text.len and out.items.len < max_title_bytes) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            const t = std.mem.trim(u8, text[0..@min(text.len, max_title_bytes)], " \t");
+            return if (t.len == 0) "(Empty text)" else t;
+        };
+        if (i + len > text.len) {
+            const t = std.mem.trim(u8, text[0..@min(text.len, max_title_bytes)], " \t");
+            return if (t.len == 0) "(Empty text)" else t;
+        }
+        const cp = text[i .. i + len];
+        if (len > 1) {
+            _ = std.unicode.utf8Decode(cp) catch {
+                const t = std.mem.trim(u8, text[0..@min(text.len, max_title_bytes)], " \t");
+                return if (t.len == 0) "(Empty text)" else t;
+            };
+        }
+        i += len;
+        const breaks = (len == 1 and (cp[0] == '\n' or cp[0] == '\r')) or
+            (len == 2 and cp[0] == 0xC2 and cp[1] == 0x85) or
+            (len == 3 and cp[0] == 0xE2 and cp[1] == 0x80 and (cp[2] == 0xA8 or cp[2] == 0xA9));
         if (breaks) {
-            if (!in_break) out.append(arena, ' ') catch return text;
+            if (!in_break and out.items.len > 0) {
+                if (out.items.len + 1 > max_title_bytes) break;
+                out.append(arena, ' ') catch return text[0..@min(text.len, max_title_bytes)];
+            }
             in_break = true;
         } else {
-            out.appendSlice(arena, cp) catch return text;
+            if (out.items.len == 0 and len == 1 and (cp[0] == ' ' or cp[0] == '\t')) continue;
+            if (out.items.len + len > max_title_bytes) break;
+            out.appendSlice(arena, cp) catch return text[0..@min(text.len, max_title_bytes)];
             in_break = false;
         }
     }
-    const t = std.mem.trim(u8, out.items, " \t");
+    const t = std.mem.trimEnd(u8, out.items, " \t");
+    std.debug.assert(t.len <= max_title_bytes);
     return if (t.len == 0) "(Empty text)" else t;
 }
 

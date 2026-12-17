@@ -92,11 +92,11 @@ test "rows name an entry's age, source and place" {
 
     const file: clipboard.Entry = .{ .id = 1, .kind = .file, .text = "/Users/me/Docs/a.txt", .created_at = 1000, .source_name = "Finder" };
     try t.expectEqualStrings("a.txt", file.title(a));
-    try t.expectEqualStrings("Finder \u{00B7} 2m \u{00B7} Docs", file.subtitle(a, 1120));
+    try t.expectEqualStrings("Finder \u{00B7} 2m \u{00B7} Docs", file.subtitle(a, 1120, file.title(a)));
     const img: clipboard.Entry = .{ .id = 2, .kind = .image, .text = "PNG Image", .created_at = 1000, .width = 3, .height = 4 };
-    try t.expectEqualStrings("Clipboard \u{00B7} just now \u{00B7} 3\u{00D7}4", img.subtitle(a, 1001));
+    try t.expectEqualStrings("Clipboard \u{00B7} just now \u{00B7} 3\u{00D7}4", img.subtitle(a, 1001, img.title(a)));
     const shot: clipboard.Entry = .{ .id = 5, .kind = .image, .text = "Screenshot", .created_at = 1000, .source_name = "Screenshot", .width = 3, .height = 4 };
-    try t.expectEqualStrings("just now \u{00B7} 3\u{00D7}4", shot.subtitle(a, 1001));
+    try t.expectEqualStrings("just now \u{00B7} 3\u{00D7}4", shot.subtitle(a, 1001, shot.title(a)));
     const text: clipboard.Entry = .{ .id = 3, .kind = .text, .text = "a\n\nb\u{2028}c ", .created_at = 0 };
     try t.expectEqualStrings("a b c", text.title(a));
     const blank: clipboard.Entry = .{ .id = 4, .kind = .text, .text = "\n\n", .created_at = 0 };
@@ -728,7 +728,8 @@ test "the byte budget evicts past sixteen rows and corrects shared picture estim
     _ = try store2.add(.{ .text = &huge }, "", "Notes", 40);
     const rows2 = try store2.list(a, "");
     try t.expectEqual(@as(usize, 2), rows2.len);
-    try t.expectEqualStrings(&huge, rows2[0].text);
+    try t.expect(rows2[0].text.len <= clipboard.max_title_bytes);
+    try t.expectEqualStrings(&huge, store2.text(a, rows2[0].id).?);
     try t.expectEqualStrings(&small, rows2[1].text);
 }
 
@@ -941,4 +942,84 @@ test "changeToken is per Store and ignores failed compaction" {
     store1.finishCompaction(job, null);
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
+}
+
+test "oneLine stops at max_title_bytes without scanning invalid UTF-8 past the cap" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var buf: [2048]u8 = undefined;
+    @memset(buf[0..1024], 'a');
+    buf[1024] = 0xFF;
+    buf[1025] = 0xFE;
+    @memset(buf[1026..], 'b');
+
+    const preview = clipboard.oneLine(a, &buf);
+    try t.expectEqual(@as(usize, clipboard.max_title_bytes), preview.len);
+    try t.expect(std.unicode.utf8ValidateSlice(preview));
+}
+
+test "list and firstPage project compact previews and precomputed counts while Store.text loads full text" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const full = try a.alloc(u8, 20_000);
+    @memset(full, 'x');
+    @memcpy(full[0..12], "line1\nline2 ");
+    @memcpy(full[19_990..20_000], " TAILTOKEN");
+    try t.expect(try store.add(.{ .text = full }, "com.apple.Notes", "Notes", 100));
+
+    const rows = try store.list(a, "");
+    try t.expectEqual(@as(usize, 1), rows.len);
+    try t.expect(rows[0].text.len <= clipboard.max_title_bytes);
+    try t.expect(!rows[0].full_text);
+    try t.expect(rows[0].precomputed_title);
+    try t.expect(std.mem.startsWith(u8, rows[0].text, "line1 line2 "));
+    try t.expectEqual(clipboard.counts(full), rows[0].counts.?);
+
+    const fp = try store.firstPage(a, 10);
+    try t.expectEqual(@as(usize, 1), fp.rows.len);
+    try t.expect(fp.rows[0].text.len <= clipboard.max_title_bytes);
+    try t.expectEqual(clipboard.counts(full), fp.rows[0].counts.?);
+
+    // Search still matches tokens past the 512-byte preview via SQLite ns_match.
+    const found = try store.list(a, "tailtoken");
+    try t.expectEqual(@as(usize, 1), found.len);
+    try t.expectEqual(rows[0].id, found[0].id);
+
+    // Targeted Store.text lookup returns the complete 20 KB body.
+    try t.expectEqualStrings(full, store.text(a, rows[0].id).?);
+}
+
+test "legacy database with inline thumbnails and missing previews migrates cleanly on open" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    try raw_sqlite.run(ts.db, unclassified_schema ++
+        "INSERT INTO entries(kind, text, created_at, width, height, byte_count, thumbnail, png) VALUES" ++
+        "('text', 'hello\nworld', 100, 0, 0, 0, NULL, NULL)," ++
+        "('image', 'PNG Image', 200, 10, 10, 8, X'deadbeef', X'89504e470d0a1a0a');");
+
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rows = try store.list(a, "");
+    try t.expectEqual(@as(usize, 2), rows.len);
+    try t.expectEqual(clipboard.Kind.image, rows[0].kind);
+    try t.expectEqualSlices(u8, &.{ 0xde, 0xad, 0xbe, 0xef }, store.thumbnail(a, rows[0].id));
+    try t.expectEqualSlices(u8, &.{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a }, store.image(a, rows[0].id).?);
+
+    try t.expectEqual(clipboard.Kind.text, rows[1].kind);
+    try t.expectEqualStrings("hello world", rows[1].text);
+    try t.expect(!rows[1].full_text);
+    try t.expectEqual(clipboard.TextCounts{ .characters = 11, .words = 2, .lines = 2 }, rows[1].counts.?);
+    try t.expectEqualStrings("hello\nworld", store.text(a, rows[1].id).?);
 }

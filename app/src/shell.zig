@@ -680,8 +680,15 @@ pub const Shell = struct {
     fn writeEntry(s: *Shell, e: clipboard.Entry) void {
         _ = s.scratch_arena.reset(.retain_capacity);
         defer _ = s.scratch_arena.reset(.retain_capacity);
-        const png = if (e.kind == .image) if (s.store) |st| st.image(s.scratch_arena.allocator(), e.id) else null else null;
-        s.host.write_clipboard(s.host.ctx, e.kind, e.filePath() orelse e.text, png);
+        const a = s.scratch_arena.allocator();
+        const png = if (e.kind == .image) if (s.store) |st| st.image(a, e.id) else null else null;
+        const text = if (e.filePath()) |path|
+            path
+        else if (e.kind == .text)
+            (if (s.store) |st| st.text(a, e.id) orelse e.text else e.text)
+        else
+            e.text;
+        s.host.write_clipboard(s.host.ctx, e.kind, text, png);
         // The marker keeps capture from storing it again; this keeps the count current.
         s.change_count = s.host.pasteboard_change_count(s.host.ctx);
     }
