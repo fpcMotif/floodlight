@@ -143,8 +143,7 @@ fn waitExit(gpa: std.mem.Allocator, io: std.Io, pattern: []const u8, limit: u32)
     var tries: u32 = 0;
     while (tries < limit) : (tries += 1) {
         if (!try isProcessMatching(gpa, io, pattern)) return true;
-        var ts: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&ts, null);
+        try io.sleep(.fromMilliseconds(100), .awake);
     }
     return false;
 }
