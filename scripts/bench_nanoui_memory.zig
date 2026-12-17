@@ -1,4 +1,5 @@
 const std = @import("std");
+const process = @import("process.zig");
 const assert = std.debug.assert;
 
 const cycles: u32 = 3;
@@ -37,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
 
     const root = try std.process.currentPathAlloc(init.io, arena);
     const app_dir = try std.fs.path.join(arena, &.{ root, "app" });
-    try runBuildBundle(init.io, app_dir, zig_bin);
+    try process.runStep(init.io, app_dir, &.{ zig_bin, "build", "bundle", "--release" });
 
     const bin_path = try std.fs.path.join(
         arena,
@@ -101,19 +102,6 @@ fn parseEnvFloat(
     const raw = env.get(key) orelse return default_val;
     const v = std.fmt.parseFloat(f64, raw) catch return default_val;
     return if (std.math.isFinite(v) and v > 0) v else default_val;
-}
-
-fn runBuildBundle(io: std.Io, app_dir: []const u8, zig_bin: []const u8) !void {
-    assert(app_dir.len > 0);
-    assert(zig_bin.len > 0);
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ zig_bin, "build", "bundle", "--release" },
-        .cwd = .{ .path = app_dir },
-        .expand_arg0 = .expand,
-    });
-    errdefer child.kill(io);
-    const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
 }
 
 fn startSession(
