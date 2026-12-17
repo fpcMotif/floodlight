@@ -65,9 +65,13 @@ pub const Query = struct {
     terms: [max_terms][max_term_len]u8 = undefined,
     lens: [max_terms]u8 = undefined,
     has_slash: [max_terms]bool = undefined,
+    dir_prefix_len: [max_terms]u8 = @splat(0),
     term_mask: [max_terms]u32 = undefined,
     n: u8 = 0,
     path_mask: u32 = 0,
+    dir_prefix_mask: u32 = 0,
+    last_char_mask: u32 = 0,
+    max_slash_count: u8 = 0,
     any_slash: bool = false,
     one_miss_ceiling: i32 = 0,
 
@@ -78,17 +82,41 @@ pub const Query = struct {
         while (it.next()) |raw| {
             if (q.n == max_terms) break;
             const word = raw[0..@min(raw.len, max_term_len)];
-            for (word, 0..) |c, i| q.terms[q.n][i] = std.ascii.toLower(c);
+            var slash_count: u8 = 0;
+            var last_slash: ?usize = null;
+            for (word, 0..) |c, i| {
+                q.terms[q.n][i] = std.ascii.toLower(c);
+                if (c == '/') {
+                    slash_count += 1;
+                    last_slash = i;
+                }
+            }
             q.lens[q.n] = @intCast(word.len);
-            const has_slash = std.mem.indexOfScalar(u8, word, '/') != null;
+            const has_slash = last_slash != null;
             q.has_slash[q.n] = has_slash;
             q.any_slash = q.any_slash or has_slash;
+            if (last_slash) |ls| {
+                q.dir_prefix_len[q.n] = @intCast(ls);
+                q.dir_prefix_mask |= mask.of(word[0..ls]);
+                if (slash_count > q.max_slash_count) q.max_slash_count = slash_count;
+                if (q.n == 0 and ls + 1 < word.len) {
+                    q.last_char_mask = mask.of(word[word.len - 1 ..]);
+                }
+            }
             sum_ub += match.upperBoundAnywhere(word.len);
             q.term_mask[q.n] = mask.of(word);
             q.path_mask |= q.term_mask[q.n];
             q.n += 1;
         }
-        q.one_miss_ceiling = sum_ub - path_only_penalty;
+        if (q.n > 0) {
+            var max_miss: i32 = std.math.minInt(i32);
+            for (0..q.n) |ti| {
+                const len: usize = q.lens[ti];
+                const c = sum_ub - match.upperBoundAnywhere(len) + match.upperBoundPathOnly(len) - path_only_penalty;
+                if (c > max_miss) max_miss = c;
+            }
+            q.one_miss_ceiling = max_miss;
+        }
         assert(q.n <= max_terms);
         return q;
     }
@@ -97,6 +125,12 @@ pub const Query = struct {
         assert(i < q.n);
         assert(q.lens[i] <= max_term_len);
         return q.terms[i][0..q.lens[i]];
+    }
+
+    pub fn dirPrefix(q: *const Query, i: usize) []const u8 {
+        assert(i < q.n);
+        assert(q.dir_prefix_len[i] <= q.lens[i]);
+        return q.terms[i][0..q.dir_prefix_len[i]];
     }
 };
 
@@ -302,7 +336,8 @@ pub fn searchRange(v: *const index.View, q: *const Query, lo: u32, hi: u32, heap
 fn searchRangeScoped(v: *const index.View, scope: *const Scope, q: *const Query, lo: u32, hi: u32, heap: *TopK) void {
     assert(lo <= hi);
     assert(hi <= v.count());
-    var paths: PathCache = .{};
+    var paths: PathCache = undefined;
+    paths.initInPlace(q.any_slash);
     var floor_state: FloorState = .{ .local = heap.floor() };
     searchRangeWithFloor(v, scope, q, lo, hi, heap, &paths, &floor_state);
 }
@@ -357,31 +392,135 @@ fn searchRangeWithFloor(
     }
 }
 
-/// The last parent path built, so siblings reuse it. A scan appends a
-/// directory's children contiguously, so in a real index most candidates
-/// that need their path share a parent with the candidate before them.
+/// Fixed-size stack-allocated parent path and slash-verdict cache so
+/// interleaved directories reuse reconstructed paths and slash-prefix verdicts
+/// without repeated `v.relativePath` walks.
 const PathCache = struct {
-    parent: u32 = index.no_parent - 1,
-    buf: [4096]u8 = undefined,
-    dir_len: usize = 0,
+    const path_slots = 16;
+    const verdict_slots = 16384;
+    const slot_buf_len = 512;
+    const slot_dir_cap = 384;
+    const empty_parent: u32 = index.no_parent - 1;
+    const verdict_reject: i16 = std.math.minInt(i16);
+    const verdict_needs_name: i16 = std.math.minInt(i16) + 1;
+    const verdict_pass: i16 = std.math.minInt(i16) + 2;
+
+    const Slot = struct {
+        parent: u32,
+        start: u16,
+        buf: [slot_buf_len]u8,
+    };
+
+    slots: [path_slots]Slot,
+    verdict_parent: [verdict_slots]u32,
+    verdict_code: [verdict_slots]i16,
+    fallback_buf: [4096]u8,
+
+    comptime {
+        assert(@sizeOf(PathCache) <= 128 * 1024);
+        assert(slot_dir_cap + 1 < slot_buf_len);
+    }
+
+    fn initInPlace(c: *PathCache, init_verdicts: bool) void {
+        for (&c.slots) |*s| s.parent = empty_parent;
+        if (init_verdicts) {
+            @memset(&c.verdict_parent, empty_parent);
+        }
+    }
+
+    inline fn slotIndex(parent: u32) usize {
+        return @intCast((parent *% 2654435761) >> 28);
+    }
+
+    inline fn verdictIndex(parent: u32) usize {
+        return @intCast((parent *% 2654435761) >> 18);
+    }
+
+    const SlashVerdict = union(enum) {
+        reject,
+        fixed_score: i32,
+        needs_name,
+        unknown,
+    };
+
+    inline fn lookupSlash(c: *const PathCache, parent: u32) SlashVerdict {
+        const vi = verdictIndex(parent);
+        if (c.verdict_parent[vi] != parent) return .unknown;
+        const code = c.verdict_code[vi];
+        if (code == verdict_reject) return .reject;
+        if (code == verdict_needs_name) return .needs_name;
+        if (code == verdict_pass) return .unknown;
+        return .{ .fixed_score = code };
+    }
+
+    inline fn storeVerdict(c: *PathCache, parent: u32, code: i16) void {
+        const vi = verdictIndex(parent);
+        c.verdict_parent[vi] = parent;
+        c.verdict_code[vi] = code;
+    }
+
+    /// Loads `parent`'s relative path into a slot (zero-copy when `dir.len <= slot_dir_cap`)
+    /// or into `fallback_buf`. Returns the directory slice without trailing `/`.
+    fn dirOf(c: *PathCache, v: *const index.View, parent: u32) ?[]const u8 {
+        assert(parent < v.parent.len);
+        const slot = &c.slots[slotIndex(parent)];
+        if (slot.parent == parent) {
+            assert(slot.start <= slot_dir_cap);
+            return slot.buf[slot.start..slot_dir_cap];
+        }
+        if (v.relativePath(parent, slot.buf[0..slot_dir_cap])) |dir| {
+            const start = slot_dir_cap - dir.len;
+            slot.start = @intCast(start);
+            slot.buf[slot_dir_cap] = '/';
+            slot.parent = parent;
+            return dir;
+        }
+        return v.relativePath(parent, &c.fallback_buf);
+    }
 
     fn of(c: *PathCache, v: *const index.View, id: u32, name: []const u8) ?[]const u8 {
         assert(id < v.parent.len);
         const parent = v.parent[id];
         if (parent == index.no_parent) return name;
-        if (parent != c.parent) {
-            var tmp: [4096]u8 = undefined;
-            const dir = v.relativePath(parent, &tmp) orelse return null;
-            if (dir.len + 1 > c.buf.len) return null;
-            @memcpy(c.buf[0..dir.len], dir);
-            c.buf[dir.len] = '/';
-            c.dir_len = dir.len + 1;
-            c.parent = parent;
+        const slot = &c.slots[slotIndex(parent)];
+        if (slot.parent == parent) {
+            const start: usize = slot.start;
+            assert(start <= slot_dir_cap);
+            const name_pos = slot_dir_cap + 1;
+            if (name_pos + name.len <= slot_buf_len) {
+                @memcpy(slot.buf[name_pos..][0..name.len], name);
+                return slot.buf[start .. name_pos + name.len];
+            }
+            const dlen = slot_dir_cap - start;
+            if (dlen + 1 + name.len > c.fallback_buf.len) return null;
+            @memcpy(c.fallback_buf[0 .. dlen + 1], slot.buf[start..name_pos]);
+            @memcpy(c.fallback_buf[dlen + 1 ..][0..name.len], name);
+            return c.fallback_buf[0 .. dlen + 1 + name.len];
         }
-        assert(c.dir_len <= c.buf.len);
-        if (c.dir_len + name.len > c.buf.len) return null;
-        @memcpy(c.buf[c.dir_len..][0..name.len], name);
-        return c.buf[0 .. c.dir_len + name.len];
+
+        // Fast zero-copy path: write `dir` directly into the tail of `slot.buf[0..slot_dir_cap]`.
+        if (v.relativePath(parent, slot.buf[0..slot_dir_cap])) |dir| {
+            const start = slot_dir_cap - dir.len;
+            slot.start = @intCast(start);
+            slot.buf[slot_dir_cap] = '/';
+            slot.parent = parent;
+            const name_pos = slot_dir_cap + 1;
+            if (name_pos + name.len <= slot_buf_len) {
+                @memcpy(slot.buf[name_pos..][0..name.len], name);
+                return slot.buf[start .. name_pos + name.len];
+            }
+            if (dir.len + 1 + name.len > c.fallback_buf.len) return null;
+            @memcpy(c.fallback_buf[0 .. dir.len + 1], slot.buf[start..name_pos]);
+            @memcpy(c.fallback_buf[dir.len + 1 ..][0..name.len], name);
+            return c.fallback_buf[0 .. dir.len + 1 + name.len];
+        }
+
+        const dir = v.relativePath(parent, &c.fallback_buf) orelse return null;
+        if (dir.len + 1 + name.len > c.fallback_buf.len) return null;
+        std.mem.copyForwards(u8, c.fallback_buf[0..dir.len], dir);
+        c.fallback_buf[dir.len] = '/';
+        @memcpy(c.fallback_buf[dir.len + 1 ..][0..name.len], name);
+        return c.fallback_buf[0 .. dir.len + 1 + name.len];
     }
 };
 
@@ -390,6 +529,27 @@ const PathCache = struct {
 /// Spotlight orders them, and which lets the path fallback be pruned once the
 /// top k holds name matches.
 pub const path_only_penalty: i32 = 1000;
+
+fn offerHit(
+    v: *const index.View,
+    scope: *const Scope,
+    id: u32,
+    name_len: usize,
+    total: i32,
+    heap: *TopK,
+    floor_state: *FloorState,
+) void {
+    // Fewer path components and a shorter name break ties, so `Documents`
+    // beats `Documents/old/Documents` for the query "documents". The id comes
+    // last so equal hits order the same however the table was split.
+    const tagged = id | scope.tag;
+    const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(name_len, 0xffff)) << 32 | tagged;
+    // Checked only for a candidate that would place, so hidden entries cost
+    // nothing on the way in and an empty scope costs one branch.
+    if (!scope.empty() and heap.admits(total, tie) and scope.hides(v, id)) return;
+    heap.offer(.{ .id = tagged, .score = total }, tie);
+    if (heap.floor()) |f| floor_state.raise(f);
+}
 
 fn scoreOne(
     v: *const index.View,
@@ -402,25 +562,101 @@ fn scoreOne(
 ) void {
     assert(id < v.name_mask.len);
     assert(q.n <= max_terms);
-    const name_mask = v.name_mask[id];
     const active_floor = floor_state.local;
+    const name_mask = v.name_mask[id];
+
+    if (q.any_slash) {
+        if (v.depth[id] <= q.max_slash_count) return;
+        const parent = v.parent[id];
+        if (parent == index.no_parent) return;
+        if (v.path_mask[parent] & q.dir_prefix_mask != q.dir_prefix_mask) return;
+
+        if (q.n == 1) {
+            const term = q.term(0);
+            const has_last = (name_mask & q.last_char_mask) == q.last_char_mask;
+            switch (paths.lookupSlash(parent)) {
+                .reject => return,
+                .fixed_score => |s| {
+                    if (active_floor) |f| if (s < f) return;
+                    offerHit(v, scope, id, v.name_len[id], s, heap, floor_state);
+                    return;
+                },
+                .needs_name => {
+                    if (!has_last) return;
+                },
+                .unknown => {
+                    if (!has_last) {
+                        // Last char is not in `name`, so `term` must match inside `parent` alone.
+                        const dir = paths.dirOf(v, parent) orelse {
+                            paths.storeVerdict(parent, PathCache.verdict_reject);
+                            return;
+                        };
+                        if (match.score(dir, term, dir.len)) |s| {
+                            paths.storeVerdict(parent, @intCast(s));
+                            if (active_floor) |f| if (s < f) return;
+                            offerHit(v, scope, id, v.name_len[id], s, heap, floor_state);
+                            return;
+                        }
+                        const prefix = q.dirPrefix(0);
+                        const code: i16 = if (prefix.len > 0 and !match.isSubsequenceFold(dir, prefix))
+                            PathCache.verdict_reject
+                        else
+                            PathCache.verdict_needs_name;
+                        paths.storeVerdict(parent, code);
+                        return;
+                    }
+                },
+            }
+            const name = v.name(id);
+            if (active_floor) |floor| {
+                if (match.upperBoundSlash(term.len) < floor) return;
+            }
+            const p = paths.of(v, id, name) orelse return;
+            const name_start = p.len - name.len;
+            const res = match.scoreWithEnd(p, term, name_start) orelse {
+                const dir = p[0 .. name_start - 1];
+                const prefix = q.dirPrefix(0);
+                const code: i16 = if (prefix.len > 0 and !match.isSubsequenceFold(dir, prefix))
+                    PathCache.verdict_reject
+                else
+                    PathCache.verdict_needs_name;
+                paths.storeVerdict(parent, code);
+                return;
+            };
+            const dir_len = name_start - 1;
+            if (res.end < dir_len) {
+                paths.storeVerdict(parent, @intCast(res.score));
+            } else {
+                paths.storeVerdict(parent, PathCache.verdict_needs_name);
+            }
+            if (active_floor) |f| if (res.score < f) return;
+            offerHit(v, scope, id, name.len, res.score, heap, floor_state);
+            return;
+        }
+
+        if (paths.lookupSlash(parent) == .reject) return;
+    }
+
     if (q.n == 1 and !q.has_slash[0] and name_mask & q.path_mask != q.path_mask) {
         if (active_floor) |f| if (q.one_miss_ceiling < f) return;
     }
 
     const name = v.name(id);
+    var term_ub: [max_terms]i32 = undefined;
+    var ceiling: i32 = 0;
     if (active_floor) |floor| {
-        var bound: i32 = 0;
         for (0..q.n) |ti| {
             const term = q.term(ti);
-            bound += if (q.has_slash[ti])
-                match.upperBoundAnywhere(term.len)
+            const ub = if (q.has_slash[ti])
+                match.upperBoundSlash(term.len)
             else if (name_mask & q.term_mask[ti] == q.term_mask[ti])
                 match.upperBound(name, term)
             else
-                match.upperBoundAnywhere(term.len) - path_only_penalty;
+                match.upperBoundPathOnly(term.len) - path_only_penalty;
+            term_ub[ti] = ub;
+            ceiling += ub;
         }
-        if (bound < floor) return;
+        if (ceiling < floor) return;
     }
 
     var path: ?[]const u8 = null;
@@ -430,30 +666,42 @@ fn scoreOne(
         if (!q.has_slash[ti] and name_mask & q.term_mask[ti] == q.term_mask[ti]) {
             if (match.score(name, term, 0)) |s| {
                 total += s;
+                if (active_floor) |floor| {
+                    ceiling = ceiling - term_ub[ti] + s;
+                    if (ceiling < floor) return;
+                }
                 continue;
+            }
+            if (active_floor) |floor| {
+                const fallback_ub = match.upperBoundPathOnly(term.len) - path_only_penalty;
+                ceiling = ceiling - term_ub[ti] + fallback_ub;
+                if (ceiling < floor) return;
+                term_ub[ti] = fallback_ub;
             }
         }
         if (path == null) {
-            if (v.parent[id] == index.no_parent) {
-                if (q.has_slash[ti]) path = name else return;
-            } else {
-                path = paths.of(v, id, name) orelse return;
-            }
+            if (v.parent[id] == index.no_parent) return;
+            path = paths.of(v, id, name) orelse return;
         }
         const p = path.?;
-        total += match.score(p, term, p.len - name.len) orelse return;
-        if (!q.has_slash[ti]) total -= path_only_penalty;
+        const raw = match.score(p, term, p.len - name.len) orelse {
+            if (q.has_slash[ti]) {
+                const dir = p[0 .. p.len - name.len - 1];
+                const prefix = q.dirPrefix(ti);
+                if (prefix.len > 0 and !match.isSubsequenceFold(dir, prefix)) {
+                    paths.storeVerdict(v.parent[id], PathCache.verdict_reject);
+                }
+            }
+            return;
+        };
+        const s = if (q.has_slash[ti]) raw else raw - path_only_penalty;
+        total += s;
+        if (active_floor) |floor| {
+            ceiling = ceiling - term_ub[ti] + s;
+            if (ceiling < floor) return;
+        }
     }
-    // Fewer path components and a shorter name break ties, so `Documents`
-    // beats `Documents/old/Documents` for the query "documents". The id comes
-    // last so equal hits order the same however the table was split.
-    const tagged = id | scope.tag;
-    const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(name.len, 0xffff)) << 32 | tagged;
-    // Checked only for a candidate that would place, so hidden entries cost
-    // nothing on the way in and an empty scope costs one branch.
-    if (!scope.empty() and heap.admits(total, tie) and scope.hides(v, id)) return;
-    heap.offer(.{ .id = tagged, .score = total }, tie);
-    if (heap.floor()) |f| floor_state.raise(f);
+    offerHit(v, scope, id, name.len, total, heap, floor_state);
 }
 
 const WorkerCtx = struct {
@@ -470,7 +718,8 @@ const WorkerCtx = struct {
 fn searchWorker(ctx: WorkerCtx) void {
     assert(ctx.n <= ctx.v.count());
     if (ctx.qos != null) Qos.apply(ctx.qos);
-    var paths: PathCache = .{};
+    var paths: PathCache = undefined;
+    paths.initInPlace(ctx.q.any_slash);
     var floor_state: FloorState = .{ .shared = ctx.shared_floor };
     const max_chunks: u32 = @divFloor(ctx.n, chunk_size) + 2;
     for (0..max_chunks) |_| {
@@ -715,6 +964,90 @@ test "SIMD tightening and PathCache pruning match brute-force results identicall
 
     const v = b.view();
     const queries = [_][]const u8{ "item", "lib/x", "a//b", "doc tax", "lib/beta", "x" };
+    for (queries) |qtext| {
+        const q = Query.parse(qtext);
+        var got_heap = TopK.init(16);
+        searchRange(&v, &q, 0, v.count(), &got_heap);
+        var got: [16]Hit = undefined;
+        const ng = got_heap.sorted(&got);
+
+        var want_heap = TopK.init(16);
+        var id: u32 = 0;
+        while (id < v.count()) : (id += 1) {
+            if (bruteScore(v, &q, id)) |s| {
+                const nm = v.name(id);
+                const tie = @as(u64, v.depth[id]) << 48 | @as(u64, @min(nm.len, 0xffff)) << 32 | id;
+                want_heap.offer(.{ .id = id, .score = s }, tie);
+            }
+        }
+        var want: [16]Hit = undefined;
+        const nw = want_heap.sorted(&want);
+        try t.expectEqual(nw, ng);
+        for (got[0..ng], want[0..nw]) |a, c| try t.expectEqual(c, a);
+    }
+}
+
+test "interleaved directories, multi-slash queries, and mid-loop pruning match brute-force" {
+    var b = index.Builder.init(t.allocator);
+    defer b.deinit();
+
+    // Build > 20 directories so PathCache slots and slash verdict cache are both exercised.
+    var dirs: [24]u32 = undefined;
+    const lib = try b.add(index.no_parent, "lib", .{ .dir = true });
+    const src = try b.add(index.no_parent, "src", .{ .dir = true });
+    const build_dir = try b.add(src, "build", .{ .dir = true });
+    const internal = try b.add(build_dir, "internal", .{ .dir = true });
+    const docs = try b.add(index.no_parent, "doc", .{ .dir = true });
+    const tax = try b.add(docs, "tax", .{ .dir = true });
+    const deep = try b.add(tax, "2025", .{ .dir = true });
+    dirs[0] = lib;
+    dirs[1] = src;
+    dirs[2] = build_dir;
+    dirs[3] = internal;
+    dirs[4] = docs;
+    dirs[5] = tax;
+    dirs[6] = deep;
+    var dbuf: [32]u8 = undefined;
+    for (7..dirs.len) |i| {
+        const parent = if (i % 3 == 0) lib else if (i % 3 == 1) internal else deep;
+        const nm = try std.fmt.bufPrint(&dbuf, "sub_{d}", .{i});
+        dirs[i] = try b.add(parent, nm, .{ .dir = true });
+    }
+
+    // Seed strong name matches first so the TopK floor rises early and exercises mid-loop pruning.
+    var nbuf: [48]u8 = undefined;
+    for (0..32) |i| {
+        const nm = try std.fmt.bufPrint(&nbuf, "png_{d}.png", .{i});
+        _ = try b.add(docs, nm, .{});
+    }
+    // Interleave children across all 24 directories, including names that pass name_mask
+    // (e.g. "gnp_..." for "png", "xat_cod_..." for "doc tax") but miss subsequence order.
+    for (0..480) |i| {
+        const parent = dirs[i % dirs.len];
+        const nm = switch (i % 6) {
+            0 => try std.fmt.bufPrint(&nbuf, "gnp_miss_{d}.txt", .{i}),
+            1 => try std.fmt.bufPrint(&nbuf, "xat_cod_{d}.md", .{i}),
+            2 => try std.fmt.bufPrint(&nbuf, "x_item_{d}.zig", .{i}),
+            3 => try std.fmt.bufPrint(&nbuf, "doc_tax_{d}.pdf", .{i}),
+            4 => try std.fmt.bufPrint(&nbuf, "sub_x_{d}.png", .{i}),
+            else => try std.fmt.bufPrint(&nbuf, "plain_{d}.bin", .{i}),
+        };
+        _ = try b.add(parent, nm, .{});
+    }
+
+    const v = b.view();
+    const queries = [_][]const u8{
+        "lib/x",
+        "lib/sub/x",
+        "doc/tax/2025",
+        "doc//2025",
+        "/x",
+        "lib/",
+        "doc lib/x",
+        "doc tax",
+        "png",
+        "src/build/internal/x",
+    };
     for (queries) |qtext| {
         const q = Query.parse(qtext);
         var got_heap = TopK.init(16);
