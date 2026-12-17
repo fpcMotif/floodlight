@@ -61,6 +61,7 @@ const AppShell = struct {
     drag: ?*mac.FileDragSource = null,
     settings: settings_mod.Settings = .{},
     settings_window: ?*nanoui.Window = null,
+    settings_height: f64 = settings_mod.metrics.window_h,
     settings_flush_pending: std.atomic.Value(bool) = .init(false),
     compacting: bool = false,
     compact_job: CompactJob = .{},
@@ -159,9 +160,30 @@ const AppShell = struct {
         if (out.open_settings) s.showSettings();
     }
 
+    fn refreshSettingsState(s: *AppShell) bool {
+        const login = mac.loginItem();
+        const fda = mac.fullDiskAccessGranted();
+        const accessibility = mac.canDeliverPaste();
+        const login_changed = login != s.settings.login;
+        const changed = login_changed or fda != s.settings.full_disk_access or accessibility != s.settings.accessibility;
+        s.settings.login = login;
+        if (login_changed) s.settings.clearLoginError();
+        s.settings.full_disk_access = fda;
+        s.settings.accessibility = accessibility;
+        return changed;
+    }
+
+    fn syncSettingsWindowSize(s: *AppShell, w: *nanoui.Window) void {
+        const want_h = s.settings.windowHeight();
+        if (@abs(s.settings_height - want_h) < 0.5) return;
+        s.settings_height = want_h;
+        w.setSize(settings_mod.metrics.window_w, want_h);
+    }
+
     fn showSettings(s: *AppShell) void {
-        s.settings.login = mac.loginItem();
+        _ = s.refreshSettingsState();
         const w = s.ensureSettingsWindow() orelse return;
+        s.syncSettingsWindowSize(w);
         if (!w.isVisible()) {
             const f = mac.frameOf(w);
             mac.setFrameOrigin(w, settings_mod.centredFrame(mac.pointerScreenVisibleFrame(), f.w, f.h));
@@ -174,12 +196,14 @@ const AppShell = struct {
         if (s.settings_window) |w| return w;
         s.settings.ctx = s;
         s.settings.on_request = onSettingsRequest;
+        const initial_h = s.settings.windowHeight();
+        s.settings_height = initial_h;
         const w = s.app.newWindow(.{
             .title = "Nanospot Settings",
             .width = settings_mod.metrics.window_w,
-            .height = settings_mod.metrics.window_h,
+            .height = initial_h,
             .min_width = settings_mod.metrics.window_w,
-            .min_height = settings_mod.metrics.window_h,
+            .min_height = settings_mod.metrics.min_window_h,
             .resizable = false,
             .visible = false,
             .should_close = .{ .ctx = s, .func = settingsShouldClose },
@@ -202,9 +226,8 @@ const AppShell = struct {
     fn settingsKeyChanged(ctx: *anyopaque, w: *nanoui.Window) void {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
         if (!w.isFocused()) return;
-        const login = mac.loginItem();
-        if (login == s.settings.login) return;
-        s.settings.login = login;
+        if (!s.refreshSettingsState()) return;
+        s.syncSettingsWindowSize(w);
         w.redraw();
     }
 
@@ -229,7 +252,7 @@ const AppShell = struct {
         switch (request) {
             .toggle_open_at_login => {
                 const was = s.settings.login;
-                s.settings.login = mac.setOpenAtLogin(!was.isWanted());
+                s.settings.applyLoginUpdate(mac.setOpenAtLogin(!was.isWanted()));
                 if (s.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, s.settings.login.isWanted());
             },
             .toggle_web_suggestions => {
@@ -240,9 +263,15 @@ const AppShell = struct {
                 storeFlag(settings_mod.web_suggestions_key, s.settings.web_suggestions);
             },
             .open_login_items => mac.openLoginItemsSettings(),
+            .dismiss_login_error => s.settings.clearLoginError(),
+            .open_full_disk_access => mac.openFullDiskAccessSettings(),
+            .request_accessibility => mac.promptAccessibility(),
             .close => s.hideSettings(),
         }
-        if (s.settings_window) |w| w.redraw();
+        if (s.settings_window) |w| {
+            s.syncSettingsWindowSize(w);
+            w.redraw();
+        }
     }
 
     fn traySearch(s: *AppShell, _: *nanoui.menu.Item) void {
@@ -805,7 +834,7 @@ fn applyOpenAtLoginDefault(shell: *AppShell) void {
     shell.settings.login = mac.loginItem();
     const installed = settings_mod.isInstalledBundle(mac.bundlePath());
     if (!installed) return;
-    if (settings_mod.registersAtLaunch(stored, shell.settings.login, installed)) shell.settings.login = mac.setOpenAtLogin(true);
+    if (settings_mod.registersAtLaunch(stored, shell.settings.login, installed)) shell.settings.applyLoginUpdate(mac.setOpenAtLogin(true));
     if (stored == null and shell.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, shell.settings.login.isWanted());
 }
 

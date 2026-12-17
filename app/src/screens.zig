@@ -136,7 +136,7 @@ const Stage = struct {
     fn settingsWindow(s: *Stage, dark: bool, login: settings.LoginItem, name: []const u8) !void {
         var st: settings.Settings = .{ .login = login };
         var t: ui.Tester = undefined;
-        try t.init(gpa, st.view(), .{ .width = settings.metrics.window_w, .height = settings.metrics.window_h, .dark = dark });
+        try t.init(gpa, st.view(), .{ .width = settings.metrics.window_w, .height = st.windowHeight(), .dark = dark });
         defer t.deinit();
         try s.write(&t, name, dark);
     }
