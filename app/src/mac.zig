@@ -34,7 +34,12 @@ pub const pngBytes = pasteboard.pngBytes;
 pub const compactImage = pasteboard.compactImage;
 pub const previewVisible = pasteboard.previewVisible;
 pub const togglePreview = pasteboard.togglePreview;
+pub const toggleManagedPreview = pasteboard.toggleManagedPreview;
+pub const closePreview = pasteboard.closePreview;
 pub const previewFile = pasteboard.previewFile;
+pub const sweepPreviews = pasteboard.sweepPreviews;
+pub const cleanupPreviews = pasteboard.cleanupPreviews;
+pub const installPreviewTerminationCleanup = pasteboard.installPreviewTerminationCleanup;
 pub const relativeDate = pasteboard.relativeDate;
 pub const detailedDate = pasteboard.detailedDate;
 

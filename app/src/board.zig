@@ -129,6 +129,10 @@ pub const Board = struct {
     answered_changes: ?u64 = null,
     total_counts: ?[Filter.options.len]usize = null,
     truncated: bool = false,
+    on_delete_ctx: ?*anyopaque = null,
+    on_delete: *const fn (?*anyopaque, i64) void = noDeleteHook,
+
+    fn noDeleteHook(_: ?*anyopaque, _: i64) void {}
 
     pub fn init(gpa: std.mem.Allocator, store: ?*clipboard.Store, clock: clipboard.Clock) Board {
         var b: Board = undefined;
@@ -347,6 +351,7 @@ pub const Board = struct {
         if (b.hasPartialRows()) b.ensureFullRows();
         const store = b.store orelse return;
         store.delete(id) catch return;
+        b.on_delete(b.on_delete_ctx, id);
         b.warm_changes = null;
         b.answered_changes = store.changeToken();
         _ = b.thumbnails.remove(id);

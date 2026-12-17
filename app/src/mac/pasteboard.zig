@@ -272,7 +272,42 @@ pub fn compactImage(arena: std.mem.Allocator, png: []const u8) ?[]const u8 {
 
 // Quick Look: one item, from a data source the shell points at a file.
 
+extern "c" fn NSTemporaryDirectory() ?objc.Object;
+
+const preview_dir_name = "NanospotPreviews";
+const preview_dir_mode: std.c.mode_t = 0o700;
+const preview_file_mode: std.c.mode_t = 0o600;
+const max_sweep_entries: u32 = 100_000;
+
+/// Tracks the currently active temporary preview file owned by `NanospotPreviews`.
+/// User-owned file paths passed to `togglePreview` are never stored here or unlinked.
+pub const ActivePreview = struct {
+    buf: [std.posix.PATH_MAX]u8 = undefined,
+    len: usize = 0,
+
+    pub fn activePath(a: *const ActivePreview) ?[]const u8 {
+        if (a.len == 0) return null;
+        return a.buf[0..a.len];
+    }
+
+    pub fn replace(a: *ActivePreview, path: []const u8, managed: bool) void {
+        a.clear();
+        if (!managed or path.len == 0 or path.len >= a.buf.len) return;
+        @memcpy(a.buf[0..path.len], path);
+        a.buf[path.len] = 0;
+        a.len = path.len;
+    }
+
+    pub fn clear(a: *ActivePreview) void {
+        if (a.len == 0) return;
+        const path_z: [:0]const u8 = a.buf[0..a.len :0];
+        _ = std.c.unlink(path_z);
+        a.len = 0;
+    }
+};
+
 var preview_url: ?objc.Object = null;
+var active_preview: ActivePreview = .{};
 
 fn previewCount(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) objc.NSInteger {
     return if (preview_url != null) 1 else 0;
@@ -280,6 +315,70 @@ fn previewCount(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) objc.N
 
 fn previewItem(_: objc.Object, _: objc.SEL, _: objc.Object, _: objc.NSInteger) callconv(.c) ?objc.Object {
     return preview_url;
+}
+
+fn clearPreviewState() void {
+    if (preview_url) |old| {
+        objc.release(old);
+        preview_url = null;
+    }
+    active_preview.clear();
+}
+
+fn unlinkPath(path: []const u8) void {
+    if (path.len == 0 or path.len >= std.posix.PATH_MAX) return;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return;
+    _ = std.c.unlink(path_z);
+}
+
+fn previewWillClose(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+    clearPreviewState();
+}
+
+fn appWillTerminate(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+    cleanupPreviews();
+}
+
+fn observePreviewPanelClose(panel: objc.Object) void {
+    const cls = objc.defineClass(.{ .name = "NanospotPreviewCloseObserver", .methods = &.{
+        .{ .name = "previewWillClose:", .imp = &previewWillClose, .types = "v@:@" },
+    } });
+    const S = struct {
+        var observer: ?objc.Object = null;
+        var observed_panel: ?objc.Object = null;
+    };
+    if (S.observer == null) S.observer = objc.msg(objc.Object, cls, "new", .{});
+    if (S.observed_panel == panel) return;
+    const center = objc.msg(objc.Object, objc.class("NSNotificationCenter"), "defaultCenter", .{});
+    objc.msg(void, center, "addObserver:selector:name:object:", .{
+        S.observer.?,
+        objc.sel("previewWillClose:"),
+        objc.nsString("NSWindowWillCloseNotification"),
+        @as(?objc.Object, panel),
+    });
+    S.observed_panel = panel;
+}
+
+/// Registers an app termination observer that cleans up managed Quick Look previews.
+pub fn installPreviewTerminationCleanup() void {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const cls = objc.defineClass(.{ .name = "NanospotPreviewTerminateObserver", .methods = &.{
+        .{ .name = "appWillTerminate:", .imp = &appWillTerminate, .types = "v@:@" },
+    } });
+    const S = struct {
+        var observer: ?objc.Object = null;
+    };
+    if (S.observer != null) return;
+    S.observer = objc.msg(objc.Object, cls, "new", .{});
+    const center = objc.msg(objc.Object, objc.class("NSNotificationCenter"), "defaultCenter", .{});
+    objc.msg(void, center, "addObserver:selector:name:object:", .{
+        S.observer.?,
+        objc.sel("appWillTerminate:"),
+        objc.nsString("NSApplicationWillTerminateNotification"),
+        @as(?objc.Object, null),
+    });
 }
 
 fn previewPanel() ?objc.Object {
@@ -294,14 +393,35 @@ pub fn previewVisible() bool {
     return objc.msg(objc.BOOL, panel, "isVisible", .{});
 }
 
-/// Shows `path` in Quick Look, or closes Quick Look when it is up.
-pub fn togglePreview(path: []const u8) void {
+/// Closes Quick Look if visible and unlinks any active managed preview file.
+pub fn closePreview() void {
     const pool = objc.Pool.push();
     defer pool.pop();
-    const panel = previewPanel() orelse return;
-    if (objc.msg(objc.BOOL, panel, "isVisible", .{})) return objc.msg(void, panel, "orderOut:", .{@as(?objc.Object, null)});
-    if (preview_url) |old| objc.release(old);
+    if (previewVisible()) {
+        if (previewPanel()) |panel| {
+            objc.msg(void, panel, "orderOut:", .{@as(?objc.Object, null)});
+        }
+    }
+    clearPreviewState();
+}
+
+fn togglePreviewPath(path: []const u8, managed: bool) void {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const panel = previewPanel() orelse {
+        if (managed) unlinkPath(path);
+        return;
+    };
+    if (objc.msg(objc.BOOL, panel, "isVisible", .{})) {
+        objc.msg(void, panel, "orderOut:", .{@as(?objc.Object, null)});
+        clearPreviewState();
+        if (managed) unlinkPath(path);
+        return;
+    }
+    clearPreviewState();
+    active_preview.replace(path, managed);
     preview_url = objc.retain(fileURL(path));
+    observePreviewPanelClose(panel);
     const cls = objc.defineClass(.{ .name = "NanospotPreviewSource", .methods = &.{
         .{ .name = "numberOfPreviewItemsInPreviewPanel:", .imp = &previewCount, .types = "q@:@" },
         .{ .name = "previewPanel:previewItemAtIndex:", .imp = &previewItem, .types = "@@:@q" },
@@ -315,20 +435,81 @@ pub fn togglePreview(path: []const u8) void {
     objc.msg(void, panel, "makeKeyAndOrderFront:", .{@as(?objc.Object, null)});
 }
 
-/// An image entry's bytes as a file Quick Look can open.
-pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8 {
-    if (png.len == 0) return null;
-    const tmp = std.mem.trimEnd(u8, std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), "/");
-    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
-    const dir_z = std.fmt.bufPrintSentinel(&dir_buf, "{s}/NanospotPreviews", .{tmp}, 0) catch return null;
-    _ = std.c.mkdir(dir_z, 0o700);
-    const path = std.fmt.allocPrintSentinel(gpa, "{s}/{d}.png", .{ dir_z, id }, 0) catch return null;
-    errdefer gpa.free(path);
-    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) {
-        gpa.free(path);
+/// Shows a user-owned file `path` in Quick Look, or closes Quick Look when it is up.
+/// Never unlinks `path`.
+pub fn togglePreview(path: []const u8) void {
+    togglePreviewPath(path, false);
+}
+
+/// Shows a temporary preview file created in `NanospotPreviews` in Quick Look,
+/// tracking it so it is unlinked when switching items or closing Quick Look.
+pub fn toggleManagedPreview(path: []const u8) void {
+    togglePreviewPath(path, true);
+}
+
+pub fn isPrivatePreviewRoot(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    if (std.mem.eql(u8, path, "/tmp") or std.mem.startsWith(u8, path, "/tmp/")) return false;
+    if (std.mem.eql(u8, path, "/private/tmp") or std.mem.startsWith(u8, path, "/private/tmp/")) return false;
+    return true;
+}
+
+fn previewRoot(buf: *[std.posix.PATH_MAX]u8) ?[]const u8 {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const ns_tmp = std.mem.trimEnd(u8, objc.fromNSString(NSTemporaryDirectory()), "/");
+    if (isPrivatePreviewRoot(ns_tmp)) {
+        return std.fmt.bufPrint(buf, "{s}", .{ns_tmp}) catch null;
+    }
+    const home_raw = std.c.getenv("HOME") orelse return null;
+    const home = std.mem.trimEnd(u8, std.mem.span(home_raw), "/");
+    if (home.len == 0 or home[0] != '/') return null;
+    const support = std.fmt.bufPrintSentinel(buf, "{s}/Library/Application Support/Nanospot", .{home}, 0) catch return null;
+    const mk_rc = std.c.mkdir(support, preview_dir_mode);
+    if (mk_rc != 0 and std.c.errno(mk_rc) != .EXIST) return null;
+    return support;
+}
+
+fn isVerifiedPreviewDirFd(dir_fd: std.c.fd_t) bool {
+    std.debug.assert(dir_fd >= 0);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(dir_fd, &st) != 0) return false;
+    const is_dir = (st.mode & std.c.S.IFMT) == std.c.S.IFDIR;
+    const perms = st.mode & 0o7777;
+    return is_dir and st.uid == std.c.getuid() and perms == preview_dir_mode;
+}
+
+pub fn openExistingVerifiedPreviewDir(dir_z: [:0]const u8) ?std.c.fd_t {
+    const dir_fd = std.c.open(dir_z, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    });
+    if (dir_fd < 0) return null;
+    if (!isVerifiedPreviewDirFd(dir_fd)) {
+        _ = std.c.close(dir_fd);
         return null;
     }
+    return dir_fd;
+}
+
+pub fn openOrCreateVerifiedPreviewDir(dir_z: [:0]const u8) ?std.c.fd_t {
+    const mk_rc = std.c.mkdir(dir_z, preview_dir_mode);
+    if (mk_rc != 0 and std.c.errno(mk_rc) != .EXIST) return null;
+    return openExistingVerifiedPreviewDir(dir_z);
+}
+
+pub fn writePreviewFileAt(dir_fd: std.c.fd_t, name_z: [:0]const u8, png: []const u8) bool {
+    std.debug.assert(dir_fd >= 0);
+    if (png.len == 0 or name_z.len == 0) return false;
+    const fd = std.c.openat(
+        dir_fd,
+        name_z,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+        preview_file_mode,
+    );
+    if (fd < 0) return false;
     var ok = true;
     var written: usize = 0;
     var spins: u32 = 0;
@@ -347,12 +528,82 @@ pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8
     }
     _ = std.c.close(fd);
     if (!ok) {
-        _ = std.c.unlink(path);
-        gpa.free(path);
-        return null;
+        _ = std.c.unlinkat(dir_fd, name_z, 0);
+        return false;
     }
     std.debug.assert(written == png.len);
-    return path;
+    return true;
+}
+
+/// Writes an image entry's PNG bytes into a verified `0o700` `NanospotPreviews`
+/// subdirectory under `root` using a unique random filename opened with
+/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0o600`.
+pub fn previewFileIn(gpa: std.mem.Allocator, root: []const u8, id: i64, png: []const u8) ?[]const u8 {
+    if (png.len == 0 or root.len == 0) return null;
+    const trimmed = std.mem.trimEnd(u8, root, "/");
+    if (trimmed.len == 0) return null;
+    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir_z = std.fmt.bufPrintSentinel(&dir_buf, "{s}/{s}", .{ trimmed, preview_dir_name }, 0) catch return null;
+    const dir_fd = openOrCreateVerifiedPreviewDir(dir_z) orelse return null;
+    defer _ = std.c.close(dir_fd);
+
+    var rand_bytes: [16]u8 = undefined;
+    std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    var name_buf: [128]u8 = undefined;
+    const name_z = std.fmt.bufPrintSentinel(&name_buf, "preview-{d}-{s}.png", .{ id, &hex }, 0) catch return null;
+
+    if (!writePreviewFileAt(dir_fd, name_z, png)) return null;
+    return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir_z, name_z }, 0) catch {
+        _ = std.c.unlinkat(dir_fd, name_z, 0);
+        return null;
+    };
+}
+
+/// An image entry's bytes as a file Quick Look can open, in a private per-user directory.
+pub fn previewFile(gpa: std.mem.Allocator, id: i64, png: []const u8) ?[]const u8 {
+    if (png.len == 0) return null;
+    var root_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = previewRoot(&root_buf) orelse return null;
+    return previewFileIn(gpa, root, id, png);
+}
+
+/// Removes leftover files in a verified `NanospotPreviews` directory under `root`.
+pub fn sweepPreviewsIn(root: []const u8) void {
+    const trimmed = std.mem.trimEnd(u8, root, "/");
+    if (trimmed.len == 0) return;
+    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir_z = std.fmt.bufPrintSentinel(&dir_buf, "{s}/{s}", .{ trimmed, preview_dir_name }, 0) catch return;
+    const dir_fd = openExistingVerifiedPreviewDir(dir_z) orelse return;
+    const dir = std.c.fdopendir(dir_fd) orelse {
+        _ = std.c.close(dir_fd);
+        return;
+    };
+    defer _ = std.c.closedir(dir);
+
+    var scanned: u32 = 0;
+    while (scanned < max_sweep_entries) : (scanned += 1) {
+        const ent = std.c.readdir(dir) orelse break;
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        var name_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const name_z = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{name}, 0) catch continue;
+        _ = std.c.unlinkat(dir_fd, name_z, 0);
+    }
+}
+
+/// Sweeps leftover preview files from the private per-user `NanospotPreviews` directory.
+pub fn sweepPreviews() void {
+    var root_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = previewRoot(&root_buf) orelse return;
+    sweepPreviewsIn(root);
+}
+
+/// Closes any active managed Quick Look preview and sweeps leftover preview files.
+/// Leaves Quick Look untouched when previewing a user-owned file path.
+pub fn cleanupPreviews() void {
+    if (active_preview.activePath() != null) closePreview();
+    sweepPreviews();
 }
 
 const DateFormatters = struct {

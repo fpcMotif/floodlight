@@ -156,6 +156,7 @@ pub const Host = struct {
     read_pasteboard: ReadPasteboardFn = noReadPasteboard,
     preview_path: *const fn (ctx: ?*anyopaque, path: []const u8) void = noTarget,
     preview_image: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, id: i64, stored: []const u8, fallback_png: []const u8) void = noPreviewImage,
+    cleanup_previews: *const fn (ctx: ?*anyopaque) void = noOp,
     icon_pixels: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8, px: f64) ?mac.Icon = noIcon,
     decode_pixels: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h: u32) ?mac.Icon = noDecode,
     relative_date: *const fn (ctx: ?*anyopaque, secs: i64, arena: std.mem.Allocator) []const u8 = stubDateI64,
@@ -229,6 +230,10 @@ fn macHostPreviewPath(_: ?*anyopaque, path: []const u8) void {
     mac.togglePreview(path);
 }
 fn macHostPreviewImage(_: ?*anyopaque, gpa: std.mem.Allocator, id: i64, stored: []const u8, fallback_png: []const u8) void {
+    if (mac.previewVisible()) {
+        mac.closePreview();
+        return;
+    }
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
 
@@ -236,7 +241,10 @@ fn macHostPreviewImage(_: ?*anyopaque, gpa: std.mem.Allocator, id: i64, stored: 
     const path = mac.previewFile(gpa, id, png) orelse return;
     defer gpa.free(path);
 
-    mac.togglePreview(path);
+    mac.toggleManagedPreview(path);
+}
+fn macHostCleanupPreviews(_: ?*anyopaque) void {
+    mac.cleanupPreviews();
 }
 fn macHostIconPixels(_: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8, px: f64) ?mac.Icon {
     return mac.iconPixels(gpa, path, px);
@@ -276,6 +284,7 @@ pub fn macHost(
         .read_pasteboard = macHostReadPasteboard,
         .preview_path = macHostPreviewPath,
         .preview_image = macHostPreviewImage,
+        .cleanup_previews = macHostCleanupPreviews,
         .icon_pixels = macHostIconPixels,
         .decode_pixels = macHostDecodePixels,
         .relative_date = macHostRelativeDate,
@@ -336,6 +345,8 @@ pub const Shell = struct {
             .detailed_date = detailedDate,
             .suggest = suggestHook,
         });
+        s.panel.board.on_delete_ctx = s;
+        s.panel.board.on_delete = onBoardDelete;
         s.icons.initInPlace(gpa, metrics.top_hit_icon_size * default_display_scale);
         std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
@@ -635,6 +646,7 @@ pub const Shell = struct {
         store.prune(s.host.clock.now(), clipboard.retention_days) catch |err| {
             if (!@import("builtin").is_test) std.log.err("clipboard prune: {s}", .{@errorName(err)});
         };
+        s.host.cleanup_previews(s.host.ctx);
         s.panel.board.list.markStale();
         if (s.isHidden() or s.panel.mode != .clipboard) {
             s.warmBoard();
@@ -844,6 +856,11 @@ pub const Shell = struct {
     fn suggestHook(ctx: ?*anyopaque, seq: u64, query: []const u8) void {
         const s: *Shell = @ptrCast(@alignCast(ctx));
         s.host.on_suggest(s.host.ctx, seq, query);
+    }
+
+    fn onBoardDelete(ctx: ?*anyopaque, _: i64) void {
+        const s: *Shell = @ptrCast(@alignCast(ctx));
+        s.host.cleanup_previews(s.host.ctx);
     }
 
     fn detailedDate(ctx: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []const u8 {
