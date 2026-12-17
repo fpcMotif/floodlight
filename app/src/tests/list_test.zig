@@ -155,3 +155,33 @@ test "only the rows in view and a margin are built, within the list" {
     try t.expectEqual(@as(usize, 8), huge.first);
     try t.expectEqual(@as(usize, 10), huge.end);
 }
+
+test "applyFilter aliases rows without copying when filter is .all and caches counts across updates" {
+    var l: ToyList = .init(t.allocator);
+    defer l.deinit();
+
+    try answer(&l, "q", 0, 6);
+    try t.expectEqual(l.rows.ptr, l.visible.ptr);
+    try t.expectEqual(@as(usize, 6), l.count(.all));
+    try t.expectEqual(@as(usize, 3), l.count(.odd));
+
+    // replaceRows updates cached counts and preserves zero-copy aliasing on .all.
+    const next = try l.allocator().alloc(Toy, 4);
+    next[0] = .{ .id = 1, .odd = true };
+    next[1] = .{ .id = 3, .odd = true };
+    next[2] = .{ .id = 5, .odd = true };
+    next[3] = .{ .id = 2, .odd = false };
+    l.replaceRows(next);
+    try t.expectEqual(l.rows.ptr, l.visible.ptr);
+    try t.expectEqual(@as(usize, 4), l.count(.all));
+    try t.expectEqual(@as(usize, 3), l.count(.odd));
+
+    l.selectFilter(.odd);
+    try t.expectEqual(@as(usize, 3), l.visible.len);
+    l.selectFilter(.all);
+    try t.expectEqual(l.rows.ptr, l.visible.ptr);
+
+    l.fail();
+    try t.expectEqual(@as(usize, 0), l.count(.all));
+    try t.expectEqual(@as(usize, 0), l.count(.odd));
+}

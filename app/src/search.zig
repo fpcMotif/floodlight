@@ -87,8 +87,19 @@ pub const app_prefix_bonus: i32 = core.match.bonus_exact_name - core.match.bonus
 pub const max_rows = 80;
 pub const max_file_hits = 2 * max_rows;
 pub const max_suggestions = 4;
+/// Trailing slots reserved in base row buffers for web suggestions and engines.
+pub const max_trailing_rows: usize = max_suggestions + web_engines.len;
 /// Apps listed under Suggestions on an empty query: ⌘2 to ⌘6 plus the selected first row.
 pub const max_suggested_apps = 6;
+
+pub const RowBuffer = struct {
+    buf: []Row = &.{},
+    len: usize = 0,
+
+    pub fn items(r: RowBuffer) []Row {
+        return r.buf[0..r.len];
+    }
+};
 
 pub const Wake = struct {
     ctx: ?*anyopaque = null,
@@ -102,6 +113,7 @@ pub const Session = union(enum) {
     live: struct {
         arena: std.mem.Allocator,
         query: []const u8,
+        trailing: usize = 0,
     },
     retained,
     idle,
@@ -110,7 +122,7 @@ pub const Session = union(enum) {
 pub const Poll = union(enum) {
     none,
     redraw,
-    merged: []Row,
+    merged: RowBuffer,
     stale,
     failed: anyerror,
 };
@@ -283,15 +295,21 @@ pub const Catalog = struct {
     /// The best rows for `text`, best first, in `arena`'s memory. With a worker
     /// running, file search is dispatched asynchronously and lands on `poll`.
     pub fn query(cat: *Catalog, arena: std.mem.Allocator, text: []const u8) ![]Row {
+        return (try cat.queryBuffer(arena, text, 0)).items();
+    }
+
+    /// Like `query`, reserving `trailing` extra row slots after the base rows so
+    /// callers can append suggestions and web engines without copying.
+    pub fn queryBuffer(cat: *Catalog, arena: std.mem.Allocator, text: []const u8, trailing: usize) !RowBuffer {
         const trimmed = std.mem.trim(u8, text, " ");
         if (trimmed.len == 0) {
             cat.cancel();
-            return &.{};
+            return .{};
         }
         cat.inline_adopted = false;
         const v = (if (cat.files) |*fi| fi.layers() else null) orelse {
             cat.cancel();
-            return cat.rank(arena, text, null, &.{});
+            return cat.rankBuffer(arena, text, null, &.{}, trailing);
         };
         if (cat.worker_started) {
             try cat.pending_query.ensureTotalCapacity(cat.gpa, text.len);
@@ -300,12 +318,12 @@ pub const Catalog = struct {
             cat.next_seq += 1;
             cat.pending_seq = cat.next_seq;
             cat.searcher.submit(cat.pending_seq, &v, text);
-            return cat.rank(arena, text, null, &.{});
+            return cat.rankBuffer(arena, text, null, &.{}, trailing);
         }
         cat.cancel();
         var hits: [max_file_hits]core.search.Hit = undefined;
         const n = searchFiles(&v, text, &hits);
-        return cat.rank(arena, text, &v, hits[0..n]);
+        return cat.rankBuffer(arena, text, &v, hits[0..n], trailing);
     }
 
     pub fn poll(cat: *Catalog, session: Session) Poll {
@@ -343,7 +361,7 @@ pub const Catalog = struct {
                 switch (session) {
                     .live => |live| {
                         if (!std.mem.eql(u8, live.query, answered_query)) return .stale;
-                        const rows = cat.rank(live.arena, live.query, &res.view, res.slice()) catch |err| return .{ .failed = err };
+                        const rows = cat.rankBuffer(live.arena, live.query, &res.view, res.slice(), live.trailing) catch |err| return .{ .failed = err };
                         return .{ .merged = rows };
                     },
                     .retained => return .stale,
@@ -426,10 +444,10 @@ pub const Catalog = struct {
         }
     }
 
-    fn rank(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.live.Layers, hits: []const core.search.Hit) ![]Row {
+    fn rankBuffer(cat: *const Catalog, arena: std.mem.Allocator, text: []const u8, file_view: ?*const core.live.Layers, hits: []const core.search.Hit, trailing: usize) !RowBuffer {
         var rows: std.ArrayList(Row) = .empty;
         const trimmed = std.mem.trim(u8, text, " ");
-        if (trimmed.len == 0) return rows.items;
+        if (trimmed.len == 0) return .{};
 
         const terms = core.search.Query.parse(trimmed);
         try rows.ensureTotalCapacity(arena, cat.apps.items.len + max_rows);
@@ -439,7 +457,9 @@ pub const Catalog = struct {
         const link = try detectLink(arena, trimmed);
         const extra: usize = if (link != null) 2 else 1;
         const ranked_len = @min(rows.items.len, max_rows - extra);
-        var out = try arena.alloc(Row, ranked_len + extra);
+        const base_len = ranked_len + extra;
+        var buf = try arena.alloc(Row, base_len + trailing);
+        const out = buf[0..base_len];
         if (link) |url| {
             try rankTop(arena, rows.items, out[1 .. 1 + ranked_len]);
             const link_row: Row = .{
@@ -460,14 +480,14 @@ pub const Catalog = struct {
         } else {
             try rankTop(arena, rows.items, out[0..ranked_len]);
         }
-        out[ranked_len + extra - 1] = .{
+        out[base_len - 1] = .{
             .kind = .web,
             .title = "Google",
             .subtitle = "google.com",
             .path = try webSearchUrl(arena, trimmed),
             .score = 0,
         };
-        return out;
+        return .{ .buf = buf, .len = base_len };
     }
 };
 

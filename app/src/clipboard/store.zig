@@ -184,12 +184,47 @@ pub fn recompress(images: []const u8, arena: std.mem.Allocator, job: Compaction,
     return bytes.len;
 }
 
+const QueryEntry = struct {
+    id: i64,
+    scope: QueryScope,
+    norm: []u8,
+    query: []u8,
+    uses: i64,
+    last_used: f64,
+};
+
+const query_alloc = std.heap.c_allocator;
+
+fn queryRank(uses: i64, last_used: f64, now: f64) f64 {
+    return @as(f64, @floatFromInt(uses)) / (1.0 + @max(0.0, now - last_used) / 3600.0);
+}
+
+fn isBetterQuery(a: QueryEntry, b: QueryEntry, now: f64) bool {
+    const ra = queryRank(a.uses, a.last_used, now);
+    const rb = queryRank(b.uses, b.last_used, now);
+    if (ra != rb) return ra > rb;
+    if (a.last_used != b.last_used) return a.last_used > b.last_used;
+    return a.id > b.id;
+}
+
+fn querySortDesc(now: f64, a: QueryEntry, b: QueryEntry) bool {
+    return isBetterQuery(a, b, now);
+}
+
+fn asciiLowerDup(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+    const out = try gpa.alloc(u8, s.len);
+    for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
+}
+
 pub const Store = struct {
     db: *lite.Db,
     /// The folder that holds full pictures, one file per picture.
     images: []const u8,
     generation: std.atomic.Value(u64) = .init(1),
     budget: Budget = .{},
+    queries: std.ArrayList(QueryEntry) = .empty,
+    next_query_id: i64 = 1,
 
     /// `path` may be `:memory:`; pictures still go to `images`.
     pub fn open(path: [:0]const u8, images: []const u8) !Store {
@@ -212,6 +247,7 @@ pub const Store = struct {
         s.clearStrayFiles(dir_z);
         if (moved or s.int("PRAGMA auto_vacuum", .{}) != 2)
             _ = lite.sqlite3_exec(s.db, "PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);", null, null, null);
+        try s.loadQueries();
         return s;
     }
 
@@ -382,7 +418,86 @@ pub const Store = struct {
     }
 
     pub fn close(s: *Store) void {
+        s.freeQueries();
+        s.queries.deinit(query_alloc);
         _ = lite.sqlite3_close_v2(s.db);
+    }
+
+    fn freeQueries(s: *Store) void {
+        for (s.queries.items) |e| {
+            query_alloc.free(e.norm);
+            query_alloc.free(e.query);
+        }
+        s.queries.clearRetainingCapacity();
+    }
+
+    fn loadQueries(s: *Store) !void {
+        s.freeQueries();
+        s.next_query_id = 1;
+        const stmt = try s.prepare("SELECT id, scope, norm, query, uses, last_used FROM queries ORDER BY id DESC LIMIT ?");
+        defer _ = lite.sqlite3_finalize(stmt);
+        bindAll(stmt, .{@as(i64, s.budget.queries)});
+        while (lite.sqlite3_step(stmt) == lite.row) {
+            const id = lite.sqlite3_column_int64(stmt, 0);
+            if (id >= s.next_query_id) s.next_query_id = id + 1;
+            const scope = std.meta.stringToEnum(QueryScope, columnText(stmt, 1)) orelse continue;
+            const norm = try query_alloc.dupe(u8, columnText(stmt, 2));
+            errdefer query_alloc.free(norm);
+            const query = try query_alloc.dupe(u8, columnText(stmt, 3));
+            errdefer query_alloc.free(query);
+            try s.queries.append(query_alloc, .{
+                .id = id,
+                .scope = scope,
+                .norm = norm,
+                .query = query,
+                .uses = lite.sqlite3_column_int64(stmt, 4),
+                .last_used = lite.sqlite3_column_double(stmt, 5),
+            });
+        }
+        std.debug.assert(s.queries.items.len <= s.budget.queries);
+    }
+
+    fn upsertQueryInMemory(s: *Store, scope: QueryScope, q: []const u8, now: f64) !void {
+        const norm = try asciiLowerDup(query_alloc, q);
+        var norm_owned = true;
+        defer if (norm_owned) query_alloc.free(norm);
+
+        for (s.queries.items) |*e| {
+            if (e.scope == scope and std.mem.eql(u8, e.norm, norm)) {
+                const next_q = try query_alloc.dupe(u8, q);
+                query_alloc.free(e.query);
+                e.query = next_q;
+                e.uses += 1;
+                e.last_used = now;
+                s.enforceQueryBudget(now);
+                return;
+            }
+        }
+        const query_copy = try query_alloc.dupe(u8, q);
+        errdefer query_alloc.free(query_copy);
+        try s.queries.append(query_alloc, .{
+            .id = s.next_query_id,
+            .scope = scope,
+            .norm = norm,
+            .query = query_copy,
+            .uses = 1,
+            .last_used = now,
+        });
+        norm_owned = false;
+        s.next_query_id += 1;
+        s.enforceQueryBudget(now);
+    }
+
+    fn enforceQueryBudget(s: *Store, now: f64) void {
+        const limit: usize = s.budget.queries;
+        if (s.queries.items.len <= limit) return;
+        std.sort.pdq(QueryEntry, s.queries.items, now, querySortDesc);
+        for (s.queries.items[limit..]) |e| {
+            query_alloc.free(e.norm);
+            query_alloc.free(e.query);
+        }
+        s.queries.items.len = limit;
+        std.debug.assert(s.queries.items.len <= limit);
     }
 
     pub fn releaseMemory(s: *const Store) void {
@@ -584,50 +699,30 @@ pub const Store = struct {
             "DELETE FROM queries WHERE id NOT IN (SELECT id FROM queries ORDER BY (CAST(uses AS REAL) / (1.0 + max(0.0, ? - last_used) / 3600.0)) DESC, last_used DESC, id DESC LIMIT ?)",
             .{ now, @as(i64, s.budget.queries) },
         );
+        try s.upsertQueryInMemory(scope, q, now);
     }
 
     pub fn completeQuery(s: *const Store, buf: []u8, scope: QueryScope, prefix: []const u8, now: f64) ?[]const u8 {
         if (prefix.len == 0 or prefix.len >= buf.len) return null;
-        var lo_buf: [512]u8 = undefined;
-        var hi_buf: [512]u8 = undefined;
-        var ranged = prefix.len <= lo_buf.len;
-        if (ranged) {
-            for (prefix, 0..) |c, i| {
-                const lc = std.ascii.toLower(c);
-                lo_buf[i] = lc;
-                hi_buf[i] = lc;
+        var best: ?QueryEntry = null;
+        for (s.queries.items) |e| {
+            if (e.scope != scope) continue;
+            if (e.query.len <= prefix.len) continue;
+            if (!std.ascii.startsWithIgnoreCase(e.query, prefix)) continue;
+            if (best) |cur| {
+                if (!isBetterQuery(e, cur, now)) continue;
             }
-            if (hi_buf[prefix.len - 1] < 0xff) {
-                hi_buf[prefix.len - 1] += 1;
-            } else {
-                ranged = false;
-            }
+            best = e;
         }
-        const stmt = if (ranged)
-            (s.prepare(
-                "SELECT query FROM queries WHERE scope = ? AND norm > ? AND norm < ? " ++
-                    "ORDER BY (CAST(uses AS REAL) / (1.0 + max(0.0, ? - last_used) / 3600.0)) DESC, last_used DESC, id DESC LIMIT 1",
-            ) catch return null)
-        else
-            (s.prepare(
-                "SELECT query FROM queries WHERE scope = ? AND length(norm) > length(?) AND substr(norm, 1, length(?)) = lower(?) " ++
-                    "ORDER BY (CAST(uses AS REAL) / (1.0 + max(0.0, ? - last_used) / 3600.0)) DESC, last_used DESC, id DESC LIMIT 1",
-            ) catch return null);
-        defer _ = lite.sqlite3_finalize(stmt);
-        if (ranged) {
-            bindAll(stmt, .{ @tagName(scope), lo_buf[0..prefix.len], hi_buf[0..prefix.len], now });
-        } else {
-            bindAll(stmt, .{ @tagName(scope), prefix, prefix, prefix, now });
-        }
-        if (lite.sqlite3_step(stmt) != lite.row) return null;
-        const q = columnText(stmt, 0);
-        if (q.len <= prefix.len or q.len > buf.len or !std.ascii.startsWithIgnoreCase(q, prefix)) return null;
-        @memcpy(buf[0..q.len], q);
-        return buf[0..q.len];
+        const match = best orelse return null;
+        if (match.query.len > buf.len) return null;
+        @memcpy(buf[0..match.query.len], match.query);
+        return buf[0..match.query.len];
     }
 
     pub fn clearQueries(s: *Store) !void {
         try s.run("DELETE FROM queries", .{});
+        s.freeQueries();
     }
 
     pub fn recordAppOpen(s: *Store, path: []const u8, now: f64) !void {
@@ -658,7 +753,7 @@ pub const Store = struct {
     }
 
     pub fn queryCount(s: *const Store) usize {
-        return std.math.cast(usize, @max(0, s.int("SELECT count(*) FROM queries", .{}) orelse 0)) orelse 0;
+        return s.queries.items.len;
     }
 };
 
@@ -723,4 +818,50 @@ fn nsMatch(ctx: *lite.Context, argc: c_int, argv: [*]*lite.Value) callconv(.c) v
     const width: u32 = if (is_image) (std.math.cast(u32, @max(0, lite.sqlite3_value_int64(argv[2]))) orelse std.math.maxInt(u32)) else 0;
     const height: u32 = if (is_image) (std.math.cast(u32, @max(0, lite.sqlite3_value_int64(argv[3]))) orelse std.math.maxInt(u32)) else 0;
     lite.sqlite3_result_int(ctx, @intFromBool(model.matchesFields(text, is_image, width, height, query)));
+}
+
+test "in-memory query history ranks by decay, isolates scopes, persists on reopen, enforces budget, and clears" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(t.io, &root_buf)];
+    const db_path = try std.fs.path.joinZ(t.allocator, &.{ root, "clip.sqlite3" });
+    defer t.allocator.free(db_path);
+    const img_dir = try std.fs.path.join(t.allocator, &.{ root, "images" });
+    defer t.allocator.free(img_dir);
+
+    var buf: [256]u8 = undefined;
+    {
+        var store = try Store.open(db_path, img_dir);
+        defer store.close();
+        store.budget.queries = 3;
+
+        try store.recordQuery(.search, "calendar", 1000);
+        try store.recordQuery(.search, "calculator", 1001);
+        try store.recordQuery(.search, "calculator", 1002);
+        try store.recordQuery(.clipboard, "calzone", 1003);
+
+        try t.expectEqual(@as(usize, 3), store.queryCount());
+        try t.expectEqualStrings("calculator", store.completeQuery(&buf, .search, "cal", 1005).?);
+        try t.expectEqualStrings("calzone", store.completeQuery(&buf, .clipboard, "CAL", 1005).?);
+        try t.expect(store.completeQuery(&buf, .search, "calculator", 1005) == null);
+
+        // Recording a 4th query evicts the lowest-ranked entry ("calendar").
+        try store.recordQuery(.search, "safari", 2000);
+        try t.expectEqual(@as(usize, 3), store.queryCount());
+        try t.expectEqualStrings("safari", store.completeQuery(&buf, .search, "saf", 2001).?);
+    }
+
+    // Reopening loads persisted queries into memory.
+    {
+        var store = try Store.open(db_path, img_dir);
+        defer store.close();
+        try t.expectEqual(@as(usize, 3), store.queryCount());
+        try t.expectEqualStrings("calculator", store.completeQuery(&buf, .search, "cal", 2005).?);
+        try t.expectEqualStrings("calzone", store.completeQuery(&buf, .clipboard, "cal", 2005).?);
+        try store.clearQueries();
+        try t.expectEqual(@as(usize, 0), store.queryCount());
+        try t.expect(store.completeQuery(&buf, .search, "cal", 2005) == null);
+    }
 }

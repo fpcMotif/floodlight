@@ -70,6 +70,7 @@ const AppShell = struct {
     paste_timer_armed: bool = false,
     search_wake_pending: std.atomic.Value(bool) = .init(false),
     icons_wake_pending: std.atomic.Value(bool) = .init(false),
+    row_meta_wake_pending: std.atomic.Value(bool) = .init(false),
     panel_apply_pending: std.atomic.Value(bool) = .init(false),
     grant_flush_pending: std.atomic.Value(bool) = .init(false),
     memory_step: u32 = 0,
@@ -347,6 +348,17 @@ const AppShell = struct {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
         s.icons_wake_pending.store(false, .release);
         s.apply(s.shell.pollIcons());
+    }
+
+    fn rowMetaWake(ctx: ?*anyopaque) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (!s.row_meta_wake_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, rowMetaLanded);
+    }
+
+    fn rowMetaLanded(ctx: ?*anyopaque) callconv(.c) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        s.row_meta_wake_pending.store(false, .release);
+        s.apply(s.shell.pollRowMeta());
     }
 
     fn entranceTimedOut(ctx: ?*anyopaque) callconv(.c) void {
@@ -779,6 +791,7 @@ fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
         shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
         shell.catalog.watchFiles();
         shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
+        shell.shell.startRowMetaWorker(io, .{ .ctx = shell, .wake = AppShell.rowMetaWake });
         shell.shell.prefetchFrequentIcons();
         // The first ⌥⇧C after launch read the board cold: 14-19 ms in round 0
         // of the latency session, 11 us after (#173). warmBoard also warms the host.
