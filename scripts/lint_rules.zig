@@ -381,12 +381,12 @@ fn checkBoundaryAssertions(c: *Checker) !void {
         "core/src/c_api.zig",
         "core/src/file_index.zig",
         "core/src/index.zig",
+        "core/src/live.zig",
         "core/src/mask.zig",
         "core/src/match.zig",
         "core/src/properties.zig",
         "core/src/scan.zig",
         "core/src/search.zig",
-        "core/src/slash.zig",
         "core/src/sys.zig",
         "app/src/presence.zig",
         "app/src/panel.zig",
@@ -396,14 +396,16 @@ fn checkBoundaryAssertions(c: *Checker) !void {
         "app/src/board.zig",
         "app/src/clipboard/model.zig",
         "app/src/clipboard/store.zig",
-        "app/src/mac/bundle_info.zig",
-        "app/src/mac/folder_watch.zig",
+        "app/src/mac/fsevents.zig",
         "app/src/mac/pasteboard.zig",
         "app/src/mac/system.zig",
         "app/src/mac/window.zig",
     };
     for (required_modules) |rel| {
-        const content = (try c.readRel(rel)) orelse continue;
+        const content = (try c.readRel(rel)) orelse {
+            try c.add(rel, 1, "boundary-assertions", "required boundary/state module missing");
+            continue;
+        };
         defer c.gpa.free(content);
         const count = countWordCalls(content, "assert(");
         if (count < 2) {
