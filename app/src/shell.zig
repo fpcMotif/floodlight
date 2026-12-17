@@ -161,6 +161,8 @@ pub const Host = struct {
     relative_date: *const fn (ctx: ?*anyopaque, secs: i64, arena: std.mem.Allocator) []const u8 = stubDateI64,
     detailed_date: *const fn (ctx: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []const u8 = stubDateF64,
     retention_seconds: ?*const fn (ctx: ?*anyopaque, default_seconds: f64) f64 = null,
+    dark_appearance: ?*const fn (ctx: ?*anyopaque) bool = null,
+    display_scale: ?*const fn (ctx: ?*anyopaque) f32 = null,
 };
 
 pub fn noOp(_: ?*anyopaque) void {}
@@ -253,6 +255,12 @@ fn macHostDetailedDate(_: ?*anyopaque, secs: f64, arena: std.mem.Allocator) []co
 fn macHostRetentionSeconds(_: ?*anyopaque, default_seconds: f64) f64 {
     return mac.retentionSeconds(default_seconds);
 }
+fn macHostDarkAppearance(_: ?*anyopaque) bool {
+    return mac.systemDarkAppearance();
+}
+fn macHostDisplayScale(_: ?*anyopaque) f32 {
+    return mac.pointerScreenScale();
+}
 
 /// Production macOS host adapter delegating to `mac.*`.
 pub fn macHost(
@@ -281,6 +289,8 @@ pub fn macHost(
         .relative_date = macHostRelativeDate,
         .detailed_date = macHostDetailedDate,
         .retention_seconds = macHostRetentionSeconds,
+        .dark_appearance = macHostDarkAppearance,
+        .display_scale = macHostDisplayScale,
     };
 }
 
@@ -356,9 +366,15 @@ pub const Shell = struct {
     }
 
     fn renderView(s: *Shell, c: *ui.Context) void {
-        s.display_scale = @max(1, c.scale);
+        s.syncDisplay(c.theme.dark, c.scale);
         panel_mod.Panel.view(&s.panel, c);
         if (s.panel.mode == .clipboard) s.syncBoardFirstPage();
+    }
+
+    pub fn syncDisplay(s: *Shell, dark: bool, scale: f32) void {
+        const clamped = if (std.math.isFinite(scale) and scale >= 1) scale else 1;
+        s.display_scale = clamped;
+        s.panel.syncDisplay(dark, clamped);
     }
 
     pub fn isHidden(s: *const Shell) bool {
@@ -703,7 +719,7 @@ pub const Shell = struct {
         const out = s.active_out;
         switch (e) {
             .note_paste_target => s.notePasteTarget(),
-            .place => {},
+            .place => s.syncDisplayFromHost(),
             .open_search => {
                 const was_board = s.panel.mode == .clipboard;
                 s.syncRetention();
@@ -751,6 +767,12 @@ pub const Shell = struct {
         if (s.host.retention_seconds) |f| {
             s.panel.retention_seconds = f(s.host.ctx, panel_mod.default_retention_seconds);
         }
+    }
+
+    fn syncDisplayFromHost(s: *Shell) void {
+        const dark = if (s.host.dark_appearance) |f| f(s.host.ctx) else s.panel.dark_appearance;
+        const scale = if (s.host.display_scale) |f| f(s.host.ctx) else s.display_scale;
+        s.syncDisplay(dark, scale);
     }
 
     fn notePasteTarget(s: *Shell) void {

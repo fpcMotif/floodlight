@@ -1881,3 +1881,58 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
 }
+
+test "lastFrameValid invalidates when appearance, display scale, or clipboard paste target changes" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "clipboard item" }, "com.apple.Notes", "Notes", 100);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calculator.app"));
+
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
+    defer p.deinit();
+
+    p.showSearch();
+    p.syncDisplay(false, 2);
+    p.notePresented();
+    try t.expect(p.lastFrameValid());
+
+    p.syncDisplay(true, 2);
+    try t.expect(!p.lastFrameValid());
+    p.syncDisplay(false, 2);
+    try t.expect(p.lastFrameValid());
+
+    p.syncDisplay(false, 1);
+    try t.expect(!p.lastFrameValid());
+    p.syncDisplay(false, 2);
+    try t.expect(p.lastFrameValid());
+
+    // Search mode does not render paste_target, so changing it does not invalidate search frames.
+    p.board.paste_target = "Notes";
+    try t.expect(p.lastFrameValid());
+
+    p.showClipboard();
+    p.board.paste_target = "Safari";
+    p.syncDisplay(false, 2);
+    p.notePresented();
+    try t.expect(p.lastFrameValid());
+
+    p.board.paste_target = "Notes";
+    try t.expect(!p.lastFrameValid());
+    p.board.paste_target = "";
+    try t.expect(!p.lastFrameValid());
+    p.board.paste_target = "Safari";
+    try t.expect(p.lastFrameValid());
+
+    p.syncDisplay(true, 2);
+    try t.expect(!p.lastFrameValid());
+    p.syncDisplay(false, 1);
+    try t.expect(!p.lastFrameValid());
+    p.syncDisplay(false, 2);
+    try t.expect(p.lastFrameValid());
+}
