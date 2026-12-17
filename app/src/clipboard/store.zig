@@ -67,6 +67,7 @@ const schema =
     \\PRAGMA journal_mode=WAL;
     \\PRAGMA synchronous=NORMAL;
     \\PRAGMA cache_size=-256;
+    \\PRAGMA secure_delete=ON;
     \\CREATE TABLE IF NOT EXISTS entries(
     \\  id INTEGER PRIMARY KEY,
     \\  kind TEXT NOT NULL,
@@ -319,7 +320,11 @@ pub const Store = struct {
             }
         }
         s.run("DELETE FROM released", .{}) catch {};
-        _ = lite.sqlite3_exec(s.db, "PRAGMA incremental_vacuum", null, null, null);
+        s.purgeDeleted();
+    }
+
+    fn purgeDeleted(s: *const Store) void {
+        _ = lite.sqlite3_exec(s.db, "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);", null, null, null);
     }
 
     fn keepWithinBudget(s: *Store, defer_release: bool) !void {
@@ -382,6 +387,7 @@ pub const Store = struct {
     }
 
     pub fn close(s: *Store) void {
+        s.purgeDeleted();
         _ = lite.sqlite3_close_v2(s.db);
     }
 
@@ -628,6 +634,7 @@ pub const Store = struct {
 
     pub fn clearQueries(s: *Store) !void {
         try s.run("DELETE FROM queries", .{});
+        s.purgeDeleted();
     }
 
     pub fn recordAppOpen(s: *Store, path: []const u8, now: f64) !void {
@@ -655,6 +662,7 @@ pub const Store = struct {
 
     pub fn clearAppOpens(s: *Store) !void {
         try s.run("DELETE FROM app_opens", .{});
+        s.purgeDeleted();
     }
 
     pub fn queryCount(s: *const Store) usize {
