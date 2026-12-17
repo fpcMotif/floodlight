@@ -39,6 +39,8 @@ pub const relativeDate = pasteboard.relativeDate;
 pub const detailedDate = pasteboard.detailedDate;
 
 pub const HotKey = system.HotKey;
+pub const HotKeyStatus = system.HotKeyStatus;
+pub const registerHotKey = system.registerHotKey;
 pub const registerHotKeys = system.registerHotKeys;
 pub const handleReopen = system.handleReopen;
 pub const becomeAccessory = system.becomeAccessory;
@@ -61,6 +63,7 @@ pub const full_disk_access_probe = system.full_disk_access_probe;
 pub const fullDiskAccessGranted = system.fullDiskAccessGranted;
 pub const openFullDiskAccessSettings = system.openFullDiskAccessSettings;
 pub const loginItem = system.loginItem;
+pub const LoginUpdate = system.LoginUpdate;
 pub const setOpenAtLogin = system.setOpenAtLogin;
 pub const openLoginItemsSettings = system.openLoginItemsSettings;
 pub const bundlePath = system.bundlePath;

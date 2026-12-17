@@ -161,6 +161,8 @@ const AppShell = struct {
 
     fn showSettings(s: *AppShell) void {
         s.settings.login = mac.loginItem();
+        s.settings.full_disk_access = mac.fullDiskAccessGranted();
+        s.settings.accessibility = mac.canDeliverPaste();
         const w = s.ensureSettingsWindow() orelse return;
         if (!w.isVisible()) {
             const f = mac.frameOf(w);
@@ -203,8 +205,15 @@ const AppShell = struct {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
         if (!w.isFocused()) return;
         const login = mac.loginItem();
-        if (login == s.settings.login) return;
-        s.settings.login = login;
+        const fda = mac.fullDiskAccessGranted();
+        const ax = mac.canDeliverPaste();
+        if (login == s.settings.login and fda == s.settings.full_disk_access and ax == s.settings.accessibility) return;
+        if (login != s.settings.login) {
+            s.settings.login = login;
+            s.settings.setLoginError(null);
+        }
+        s.settings.full_disk_access = fda;
+        s.settings.accessibility = ax;
         w.redraw();
     }
 
@@ -229,8 +238,10 @@ const AppShell = struct {
         switch (request) {
             .toggle_open_at_login => {
                 const was = s.settings.login;
-                s.settings.login = mac.setOpenAtLogin(!was.isWanted());
-                if (s.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, s.settings.login.isWanted());
+                const res = mac.setOpenAtLogin(!was.isWanted());
+                s.settings.login = res.status;
+                s.settings.setLoginError(res.errMsg());
+                if (s.settings.login != .unavailable and res.errMsg() == null) storeFlag(settings_mod.open_at_login_key, s.settings.login.isWanted());
             },
             .toggle_web_suggestions => {
                 const was = s.settings.web_suggestions;
@@ -240,9 +251,35 @@ const AppShell = struct {
                 storeFlag(settings_mod.web_suggestions_key, s.settings.web_suggestions);
             },
             .open_login_items => mac.openLoginItemsSettings(),
+            .update_search_hotkey => s.applyHotKey(.search, settings_mod.search_hotkey_key, s.settings.search_hotkey),
+            .update_clipboard_hotkey => s.applyHotKey(.clipboard, settings_mod.clipboard_hotkey_key, s.settings.clipboard_hotkey),
+            .reset_hotkeys => {
+                s.applyHotKey(.search, settings_mod.search_hotkey_key, s.settings.search_hotkey);
+                s.applyHotKey(.clipboard, settings_mod.clipboard_hotkey_key, s.settings.clipboard_hotkey);
+            },
+            .grant_full_disk_access => {
+                const granted = mac.fullDiskAccessGranted();
+                s.settings.full_disk_access = granted;
+                s.applyGrant(s.grant.begin(granted));
+            },
+            .open_full_disk_access_settings => mac.openFullDiskAccessSettings(),
+            .prompt_accessibility => mac.promptAccessibility(),
             .close => s.hideSettings(),
         }
         if (s.settings_window) |w| w.redraw();
+    }
+
+    fn applyHotKey(s: *AppShell, which: mac.HotKey, kv_key: []const u8, binding: settings_mod.HotKeyBinding) void {
+        const slot: settings_mod.HotKeySlot = switch (which) {
+            .search => .search,
+            .clipboard => .clipboard,
+        };
+        if (mac.registerHotKey(which, binding)) {
+            s.settings.setHotkeyConflict(slot, null);
+            storeHotKey(kv_key, binding);
+        } else {
+            setHotKeyConflictMessage(&s.settings, slot, binding);
+        }
     }
 
     fn traySearch(s: *AppShell, _: *nanoui.menu.Item) void {
@@ -800,12 +837,37 @@ fn storeFlag(key: []const u8, on: bool) void {
     nanoui.kv.standard().set(key, settings_mod.flagValue(on)) catch |err| std.log.err("settings: {s} not saved: {s}", .{ key, @errorName(err) });
 }
 
+fn readHotKey(key: []const u8) ?settings_mod.HotKeyBinding {
+    const v = nanoui.kv.standard().get(gpa, key) catch return null;
+    defer if (v) |b| gpa.free(b);
+    return settings_mod.HotKeyBinding.parseStored(v);
+}
+
+fn storeHotKey(key: []const u8, binding: settings_mod.HotKeyBinding) void {
+    var buf: [32]u8 = undefined;
+    const encoded = binding.formatStored(&buf);
+    if (encoded.len == 0) return;
+    nanoui.kv.standard().set(key, encoded) catch |err| std.log.err("settings: {s} not saved: {s}", .{ key, @errorName(err) });
+}
+
+fn setHotKeyConflictMessage(s: *settings_mod.Settings, slot: settings_mod.HotKeySlot, binding: settings_mod.HotKeyBinding) void {
+    var key_buf: [32]u8 = undefined;
+    var msg_buf: [settings_mod.max_message_bytes]u8 = undefined;
+    const display = binding.formatDisplay(&key_buf);
+    const msg = std.fmt.bufPrint(&msg_buf, "{s} is already in use by another app.", .{display}) catch "Shortcut is already in use by another app.";
+    s.setHotkeyConflict(slot, msg);
+}
+
 fn applyOpenAtLoginDefault(shell: *AppShell) void {
     const stored = readFlag(settings_mod.open_at_login_key);
     shell.settings.login = mac.loginItem();
     const installed = settings_mod.isInstalledBundle(mac.bundlePath());
     if (!installed) return;
-    if (settings_mod.registersAtLaunch(stored, shell.settings.login, installed)) shell.settings.login = mac.setOpenAtLogin(true);
+    if (settings_mod.registersAtLaunch(stored, shell.settings.login, installed)) {
+        const res = mac.setOpenAtLogin(true);
+        shell.settings.login = res.status;
+        shell.settings.setLoginError(res.errMsg());
+    }
     if (stored == null and shell.settings.login != .unavailable) storeFlag(settings_mod.open_at_login_key, shell.settings.login.isWanted());
 }
 
@@ -846,9 +908,13 @@ fn recordLaunchTimings(
 
 fn startInteractiveSession(shell: *AppShell, headless: bool, memory_session: bool, latency_session: bool) !u64 {
     if (headless) return 0;
+    if (readHotKey(settings_mod.search_hotkey_key)) |b| shell.settings.search_hotkey = b;
+    if (readHotKey(settings_mod.clipboard_hotkey_key)) |b| shell.settings.clipboard_hotkey = b;
     const t_hotkeys0 = latency_probe.nowNs();
-    try mac.registerHotKeys(shell, AppShell.hotKey);
+    const hk_status = try mac.registerHotKeys(shell, AppShell.hotKey, shell.settings.search_hotkey, shell.settings.clipboard_hotkey);
     const hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;
+    if (!hk_status.search_ok) setHotKeyConflictMessage(&shell.settings, .search, shell.settings.search_hotkey);
+    if (!hk_status.clipboard_ok) setHotKeyConflictMessage(&shell.settings, .clipboard, shell.settings.clipboard_hotkey);
     shell.shell.syncPasteboardCount();
     nanoui.App.after(clipboard_poll_ms, shell, AppShell.captureTick);
     nanoui.App.after(compact_next_ms, shell, AppShell.compactTick);

@@ -15,15 +15,16 @@ const carbon = struct {
     extern "c" fn GetApplicationEventTarget() ?*anyopaque;
     extern "c" fn InstallEventHandler(target: ?*anyopaque, handler: Handler, n: usize, list: *const EventTypeSpec, user: ?*anyopaque, out: ?*?*anyopaque) i32;
     extern "c" fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: ?*anyopaque, options: u32, out: *?*anyopaque) i32;
+    extern "c" fn UnregisterEventHotKey(ref: ?*anyopaque) i32;
     extern "c" fn GetEventParameter(event: ?*anyopaque, name: u32, kind: u32, actual_kind: ?*u32, size: usize, actual_size: ?*usize, out: *anyopaque) i32;
     const keyboard_class: u32 = 0x6b657962; // 'keyb'
     const hot_key_pressed: u32 = 5;
     const direct_object: u32 = 0x2d2d2d2d; // '----'
     const hot_key_id_type: u32 = 0x686b6964; // 'hkid'
+    const cmd_key: u32 = 1 << 8;
     const shift_key: u32 = 1 << 9;
     const option_key: u32 = 1 << 11;
-    const space: u32 = 49;
-    const c_key: u32 = 8;
+    const control_key: u32 = 1 << 12;
 };
 
 comptime {
@@ -40,6 +41,29 @@ pub const HotKey = enum(u32) {
 
 var hotkey_fn: ?*const fn (?*anyopaque, HotKey) void = null;
 var hotkey_ctx: ?*anyopaque = null;
+var hotkey_refs: [2]?*anyopaque = .{ null, null };
+var hotkey_handler_installed: bool = false;
+
+pub const HotKeyStatus = struct {
+    search_ok: bool,
+    clipboard_ok: bool,
+};
+
+fn hotKeyIndex(which: HotKey) usize {
+    return switch (which) {
+        .search => 0,
+        .clipboard => 1,
+    };
+}
+
+fn carbonModifiers(binding: settings.HotKeyBinding) u32 {
+    var mods: u32 = 0;
+    if (binding.cmd) mods |= carbon.cmd_key;
+    if (binding.shift) mods |= carbon.shift_key;
+    if (binding.alt) mods |= carbon.option_key;
+    if (binding.ctrl) mods |= carbon.control_key;
+    return mods;
+}
 
 fn onHotKey(_: ?*anyopaque, event: ?*anyopaque, _: ?*anyopaque) callconv(.c) i32 {
     if (event == null) return 0;
@@ -65,22 +89,45 @@ fn onHotKey(_: ?*anyopaque, event: ?*anyopaque, _: ?*anyopaque) callconv(.c) i32
     return 0;
 }
 
-/// Registers both hotkeys. Runs `f` on the main thread.
-pub fn registerHotKeys(ctx: ?*anyopaque, f: *const fn (?*anyopaque, HotKey) void) !void {
+/// Unregisters any existing hotkey for `which` and registers `binding`.
+/// Returns false when macOS reports a registration conflict.
+pub fn registerHotKey(which: HotKey, binding: settings.HotKeyBinding) bool {
+    const idx = hotKeyIndex(which);
+    std.debug.assert(idx < hotkey_refs.len);
+    if (hotkey_refs[idx]) |old_ref| {
+        _ = carbon.UnregisterEventHotKey(old_ref);
+        hotkey_refs[idx] = null;
+    }
+    const target = carbon.GetApplicationEventTarget();
+    var ref: ?*anyopaque = null;
+    const id: carbon.HotKeyId = .{ .signature = 0x4e537074, .id = @backingInt(which) }; // 'NSpt'
+    if (carbon.RegisterEventHotKey(binding.key_code, carbonModifiers(binding), id, target, 0, &ref) != 0) {
+        std.log.warn("hotkey {s} is taken", .{@tagName(which)});
+        return false;
+    }
+    hotkey_refs[idx] = ref;
+    return true;
+}
+
+/// Installs the Carbon event handler and registers both hotkeys. Runs `f` on the main thread.
+pub fn registerHotKeys(
+    ctx: ?*anyopaque,
+    f: *const fn (?*anyopaque, HotKey) void,
+    search_key: settings.HotKeyBinding,
+    clipboard_key: settings.HotKeyBinding,
+) !HotKeyStatus {
     hotkey_fn = f;
     hotkey_ctx = ctx;
-    const target = carbon.GetApplicationEventTarget();
-    const spec: carbon.EventTypeSpec = .{ .class = carbon.keyboard_class, .kind = carbon.hot_key_pressed };
-    if (carbon.InstallEventHandler(target, &onHotKey, 1, &spec, null, null) != 0) return error.HotKeyHandler;
-    const keys = [_]struct { HotKey, u32, u32 }{
-        .{ .search, carbon.space, carbon.option_key },
-        .{ .clipboard, carbon.c_key, carbon.option_key | carbon.shift_key },
-    };
-    for (keys) |k| {
-        var ref: ?*anyopaque = null;
-        const id: carbon.HotKeyId = .{ .signature = 0x4e537074, .id = @backingInt(k[0]) }; // 'NSpt'
-        if (carbon.RegisterEventHotKey(k[1], k[2], id, target, 0, &ref) != 0) std.log.warn("hotkey {s} is taken", .{@tagName(k[0])});
+    if (!hotkey_handler_installed) {
+        const target = carbon.GetApplicationEventTarget();
+        const spec: carbon.EventTypeSpec = .{ .class = carbon.keyboard_class, .kind = carbon.hot_key_pressed };
+        if (carbon.InstallEventHandler(target, &onHotKey, 1, &spec, null, null) != 0) return error.HotKeyHandler;
+        hotkey_handler_installed = true;
     }
+    return .{
+        .search_ok = registerHotKey(.search, search_key),
+        .clipboard_ok = registerHotKey(.clipboard, clipboard_key),
+    };
 }
 
 var reopen_fn: ?*const fn (?*anyopaque) void = null;
@@ -385,19 +432,36 @@ pub fn loginItem() settings.LoginItem {
     return settings.LoginItem.fromServiceStatus(objc.msg(objc.NSInteger, service, "status", .{}));
 }
 
-pub fn setOpenAtLogin(on: bool) settings.LoginItem {
+pub const LoginUpdate = struct {
+    status: settings.LoginItem,
+    err_buf: [settings.max_message_bytes]u8 = undefined,
+    err_len: usize = 0,
+
+    pub fn errMsg(self: *const LoginUpdate) ?[]const u8 {
+        if (self.err_len == 0) return null;
+        return self.err_buf[0..self.err_len];
+    }
+};
+
+pub fn setOpenAtLogin(on: bool) LoginUpdate {
+    var result: LoginUpdate = .{ .status = .unavailable };
     {
         const pool = objc.Pool.push();
         defer pool.pop();
-        const service = mainAppService() orelse return .unavailable;
+        const service = mainAppService() orelse return result;
         var err: ?objc.Object = null;
         const sel = if (on) "registerAndReturnError:" else "unregisterAndReturnError:";
         if (!objc.msg(objc.BOOL, service, sel, .{&err})) {
-            const reason = if (err) |e| objc.fromNSString(objc.msg(?objc.Object, e, "localizedDescription", .{})) else "";
+            const raw = if (err) |e| objc.fromNSString(objc.msg(?objc.Object, e, "localizedDescription", .{})) else "";
+            const reason = if (raw.len > 0) raw else "Could not update Login Items.";
             std.log.err("open at login: {s} failed: {s}", .{ sel, reason });
+            const n = @min(reason.len, result.err_buf.len);
+            @memcpy(result.err_buf[0..n], reason[0..n]);
+            result.err_len = n;
         }
     }
-    return loginItem();
+    result.status = loginItem();
+    return result;
 }
 
 pub fn openLoginItemsSettings() void {
