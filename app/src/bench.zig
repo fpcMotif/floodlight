@@ -15,15 +15,12 @@ const shell_mod = @import("shell.zig");
 const mac = @import("mac.zig");
 const chrome = @import("chrome.zig");
 const icons_mod = @import("icons.zig");
+const stage_clock = @import("stage_clock.zig");
 
-extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
 const qos_class_user_interactive: c_uint = 0x21;
-const clock_uptime_raw: c_int = 8;
 
-fn nowNs() u64 {
-    return clock_gettime_nsec_np(clock_uptime_raw);
-}
+const nowNs = stage_clock.nowNs;
 
 pub const catalog_app_count: usize = 200;
 pub const default_runs: usize = 2000;
@@ -133,13 +130,11 @@ pub fn populateCatalog(cat: *search.Catalog, count: usize) !void {
 
 fn summarize(samples: []u64) Stats {
     std.debug.assert(samples.len > 0);
-    std.sort.pdq(u64, samples, {}, std.sort.asc(u64));
-    const n = samples.len;
-    const p99_idx = @min(n - 1, @divFloor(n * 99, 100));
+    const s = stage_clock.summarize(samples);
     return .{
-        .p50_ns = samples[@divFloor(n, 2)],
-        .p99_ns = samples[p99_idx],
-        .runs = n,
+        .p50_ns = s.p50_ns,
+        .p99_ns = s.p99_ns,
+        .runs = s.runs,
     };
 }
 
@@ -173,7 +168,7 @@ pub fn measureKeystrokeToPublication(gpa: std.mem.Allocator, runs: usize) !Stats
     return summarize(samples);
 }
 
-pub fn measureHotKeyToLaidOutFrame(gpa: std.mem.Allocator, runs: usize) !Stats {
+fn measureHotKey(gpa: std.mem.Allocator, runs: usize, comptime build_frame: bool) !Stats {
     var cat: search.Catalog = .{ .gpa = gpa };
     defer cat.deinit();
     try populateCatalog(&cat, catalog_app_count);
@@ -193,6 +188,7 @@ pub fn measureHotKeyToLaidOutFrame(gpa: std.mem.Allocator, runs: usize) !Stats {
     for (keystroke_queries) |q| {
         try presentThenHide(&sh, &tester, q);
         _ = sh.hotKey(.search, false);
+        if (build_frame) tester.frame();
         if (sh.presence.phase != .shown) return error.EntranceWaited;
     }
 
@@ -202,10 +198,15 @@ pub fn measureHotKeyToLaidOutFrame(gpa: std.mem.Allocator, runs: usize) !Stats {
         try presentThenHide(&sh, &tester, keystroke_queries[i % keystroke_queries.len]);
         const t0 = nowNs();
         _ = sh.hotKey(.search, false);
+        if (build_frame) tester.frame();
         s.* = nowNs() - t0;
         if (sh.presence.phase != .shown) return error.EntranceWaited;
     }
     return summarize(samples);
+}
+
+pub fn measureHotKeyToLaidOutFrame(gpa: std.mem.Allocator, runs: usize) !Stats {
+    return measureHotKey(gpa, runs, false);
 }
 
 fn presentThenHide(sh: *shell_mod.Shell, tester: *ui.Tester, query: []const u8) !void {
@@ -336,7 +337,7 @@ const Fixture = struct {
     }
 };
 
-fn measureBuiltFrame(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
+pub fn measureKeystrokeToBuiltFrame(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
     var fx: Fixture = undefined;
     const count: usize = if (builtin.is_test) 2_000 else file_count;
     try fx.init(gpa, io, count);
@@ -374,10 +375,6 @@ fn measureBuiltFrame(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
     return summarize(samples);
 }
 
-pub fn measureKeystrokeToBuiltFrame(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
-    return measureBuiltFrame(gpa, io, runs);
-}
-
 pub fn measureFirstFrameWithIcons(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
     var fx: Fixture = undefined;
     const count: usize = if (builtin.is_test) 2_000 else file_count;
@@ -413,39 +410,7 @@ pub fn measureFirstFrameWithIcons(gpa: std.mem.Allocator, io: std.Io, runs: usiz
 }
 
 pub fn measureHotKeyToBuiltFrame(gpa: std.mem.Allocator, runs: usize) !Stats {
-    var cat: search.Catalog = .{ .gpa = gpa };
-    defer cat.deinit();
-    try populateCatalog(&cat, catalog_app_count);
-
-    var sh: shell_mod.Shell = undefined;
-    sh.init(gpa, &cat, null, .{});
-    defer sh.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(gpa, sh.view(), .{
-        .width = chrome.metrics.width,
-        .height = chrome.metrics.expanded_height,
-    });
-    defer tester.deinit();
-
-    for (keystroke_queries) |q| {
-        try presentThenHide(&sh, &tester, q);
-        _ = sh.hotKey(.search, false);
-        tester.frame();
-        if (sh.presence.phase != .shown) return error.EntranceWaited;
-    }
-
-    const samples = try gpa.alloc(u64, runs);
-    defer gpa.free(samples);
-    for (samples, 0..) |*s, i| {
-        try presentThenHide(&sh, &tester, keystroke_queries[i % keystroke_queries.len]);
-        const t0 = nowNs();
-        _ = sh.hotKey(.search, false);
-        tester.frame();
-        s.* = nowNs() - t0;
-        if (sh.presence.phase != .shown) return error.EntranceWaited;
-    }
-    return summarize(samples);
+    return measureHotKey(gpa, runs, true);
 }
 
 pub const board_entries: usize = 5000;
