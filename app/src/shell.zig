@@ -782,27 +782,32 @@ pub const Shell = struct {
             const release_caches = s.panel.retention_seconds <= 0;
             s.evictIdleSession(false, release_caches);
             if (!release_caches) s.prefetchFrequentIcons();
-            s.warmBoard();
             if (out) |o| o.release_idle = true;
             return;
         }
+        s.panel.forgetPresented();
         s.prefetchFrequentIcons();
-        s.warmBoard();
         const ms = s.panel.armExpiry();
-        if (out) |o| o.expiry_ms = ms;
+        if (out) |o| {
+            o.release_idle = true;
+            o.expiry_ms = ms;
+        }
     }
 
     fn evictIdleSession(s: *Shell, release_ephemeral: bool, release_caches: bool) void {
         s.panel.forgetPresented();
-        s.clearIcons();
+        if (release_caches) s.icons.clearAll() else s.clearIcons();
         s.panel.releaseIdle(release_ephemeral, release_caches);
         _ = s.scratch_arena.reset(.free_all);
+        _ = s.menu_arena.reset(.free_all);
         if (release_ephemeral) s.freePasteTarget();
+        if (release_caches) s.panel.catalog.evictIndexPages();
     }
 
     pub fn releaseIdleArenas(s: *Shell) void {
         s.panel.releaseAction();
         _ = s.scratch_arena.reset(.free_all);
+        _ = s.menu_arena.reset(.free_all);
         s.freePasteTarget();
     }
 

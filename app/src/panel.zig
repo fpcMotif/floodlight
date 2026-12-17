@@ -287,6 +287,7 @@ pub const Panel = struct {
             _ = p.frequent_arena.reset(.free_all);
             p.frequent_rows = &.{};
             p.frequent_dirty = true;
+            p.board.releaseWarm();
         }
         if (reset_action_arena) p.releaseAction();
         p.field.deinit();
@@ -478,7 +479,10 @@ pub const Panel = struct {
             }
             l.reveal = true;
         } else {
-            p.forgetBoard();
+            p.retained_board.clear();
+            p.board.resetSession();
+            p.completer.invalidateHistory();
+            p.field.clear();
             p.field.focus();
             p.board_presence_ns = stage_clock.nowNs();
             p.board.refresh("");

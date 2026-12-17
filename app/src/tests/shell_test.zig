@@ -902,7 +902,7 @@ test "icon worker drops results from a forgotten session and null fetches do not
     try t.expectEqual(before_null + 1, spy.icon_calls.load(.seq_cst));
 }
 
-test "board thumbnails decode on the worker in one batch and only the first page survives hide and expiry" {
+test "board thumbnails decode on the worker in one batch, first page survives hide, and expiry evicts kept thumbnails" {
     var ts = try h.TmpStore.init();
     defer ts.deinit();
     var store = try h.openMemory(&ts);
@@ -961,10 +961,30 @@ test "board thumbnails decode on the worker in one batch and only the first page
     const before_hide = spy.decode_calls.load(.seq_cst);
     try t.expectEqual(@as(usize, 13), before_hide);
 
+    const hide_out = sh.hotKey(.clipboard, true);
+    try t.expect(hide_out.release_idle);
+    try t.expect(sh.icons.keptCount() >= chrome.metrics.max_visible_rows);
+
+    var warm: ui.Tester = undefined;
+    try warm.init(t.allocator, sh.view(), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height, .scale = 2 });
+    defer warm.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    warm.frame();
+    try t.expectEqual(@as(u32, 8), warm.ctx.text.images.decodes_left);
+    try t.expectEqual(@as(usize, chrome.metrics.max_visible_rows), warm.ctx.text.images.entries.count());
+    while (sh.icons.hasPending()) {
+        wake.sem.waitUncancelable(t.io);
+        _ = sh.pollIcons();
+    }
+    try t.expectEqual(before_hide + 1, spy.decode_calls.load(.seq_cst));
+
     _ = sh.hotKey(.clipboard, true);
     spy.clock.advance(6 * 60);
     const exp = sh.expireRetention();
     try t.expect(exp.release_idle);
+    try t.expectEqual(@as(usize, 0), sh.icons.keptCount());
+    try t.expectEqual(@as(usize, 0), sh.icons.keptBytes());
 
     var fresh: ui.Tester = undefined;
     try fresh.init(t.allocator, sh.view(), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height, .scale = 2 });
@@ -973,20 +993,14 @@ test "board thumbnails decode on the worker in one batch and only the first page
     _ = sh.hotKey(.clipboard, false);
     fresh.frame();
     try t.expectEqual(@as(u32, 8), fresh.ctx.text.images.decodes_left);
+    try t.expectEqual(@as(usize, 0), fresh.ctx.text.images.entries.count());
+    while (sh.icons.hasPending()) {
+        wake.sem.waitUncancelable(t.io);
+        _ = sh.pollIcons();
+    }
+    try t.expect(sh.icons.keptCount() > 0);
+    fresh.frame();
     try t.expectEqual(@as(usize, chrome.metrics.max_visible_rows), fresh.ctx.text.images.entries.count());
-    while (sh.icons.hasPending()) {
-        wake.sem.waitUncancelable(t.io);
-        _ = sh.pollIcons();
-    }
-    try t.expectEqual(before_hide + 1, spy.decode_calls.load(.seq_cst));
-
-    fresh.scroll(150, 300, -1e6);
-    fresh.settle(1);
-    while (sh.icons.hasPending()) {
-        wake.sem.waitUncancelable(t.io);
-        _ = sh.pollIcons();
-    }
-    try t.expectEqual(before_hide + 3, spy.decode_calls.load(.seq_cst));
 }
 
 test "warming the board while hidden prepares first-page rows and thumbnails, refreshes on capture, and loads older rows on scroll" {
@@ -1249,4 +1263,140 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "hiding with active retention releases surfaces while preserving retained search metadata without warming the board" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "clipboard entry" }, "com.apple.Notes", "Notes", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calendar.app"));
+
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.search, false);
+    sh.panel.field.set("cal");
+    sh.panel.refresh();
+    _ = sh.framePresented(true);
+    try t.expect(sh.panel.lastFrameValid());
+
+    const hide_out = sh.hotKey(.search, true);
+    try t.expectEqual(shell_mod.WindowOp.hide, hide_out.window);
+    try t.expect(hide_out.release_idle);
+    try t.expect(hide_out.expiry_ms != null);
+    try t.expect(!sh.panel.lastFrameValid());
+    try t.expect(sh.panel.board.warm_changes == null);
+    try t.expectEqualStrings("cal", sh.panel.retained_search.query.items);
+
+    spy.clock.advance(60);
+    const reopen_out = sh.hotKey(.search, false);
+    try t.expect(reopen_out.window == .place_unseen);
+    try t.expectEqualStrings("cal", sh.panel.field.text());
+}
+
+test "full idle eviction frees warm_arena, menu_arena, kept_images, and advises MADV_DONTNEED without breaking subsequent search" {
+    const core = @import("nanospot_core");
+    const EvictSpy = struct {
+        main_thread: std.Thread.Id,
+        will_need_calls: std.atomic.Value(usize) = .init(0),
+        dont_need_calls: std.atomic.Value(usize) = .init(0),
+        main_thread_calls: std.atomic.Value(usize) = .init(0),
+
+        fn adviseWillNeed(ctx: ?*anyopaque, mapped: core.index.Mapped, offset: usize, len: usize) void {
+            const spy: *@This() = @ptrCast(@alignCast(ctx));
+            _ = spy.will_need_calls.fetchAdd(1, .seq_cst);
+            if (std.Thread.getCurrentId() == spy.main_thread) _ = spy.main_thread_calls.fetchAdd(1, .seq_cst);
+            mapped.adviseWillNeed(offset, len);
+        }
+
+        fn adviseDontNeed(ctx: ?*anyopaque, mapped: core.index.Mapped) void {
+            const spy: *@This() = @ptrCast(@alignCast(ctx));
+            _ = spy.dont_need_calls.fetchAdd(1, .seq_cst);
+            if (std.Thread.getCurrentId() == spy.main_thread) _ = spy.main_thread_calls.fetchAdd(1, .seq_cst);
+            mapped.adviseDontNeed();
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "alpha.txt", .data = "" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+    defer t.allocator.free(idx);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.buildIndex(idx, root);
+    var evict_spy: EvictSpy = .{ .main_thread = std.Thread.getCurrentId() };
+    cat.searcher.advise_ctx = &evict_spy;
+    cat.searcher.advise_fn = EvictSpy.adviseWillNeed;
+    cat.searcher.dont_need_ctx = &evict_spy;
+    cat.searcher.dont_need_fn = EvictSpy.adviseDontNeed;
+    var search_wake: h.WakeSignal = .{};
+    cat.startWorker(t.io, search_wake.binding());
+
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .image = .{ .name = "Shot", .png = "img-1", .thumbnail = &h.valid_png, .width = 64, .height = 64 } }, "com.apple.Preview", "Preview", 900);
+
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var icon_wake: h.WakeSignal = .{};
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+    sh.startIconWorker(t.io, icon_wake.iconBinding());
+
+    sh.warmBoard();
+    while (sh.icons.hasPending()) {
+        icon_wake.wait();
+        _ = sh.pollIcons();
+    }
+    try t.expect(sh.panel.board.warm_changes != null);
+    try t.expectEqual(@as(usize, 1), sh.icons.keptCount());
+
+    _ = sh.hotKey(.clipboard, false);
+    const chosen = sh.panel.board.list.selection().?;
+    sh.panel.ask(.{ .clipboard = .{ .actions = chosen } });
+    try t.expect(sh.applyPending().actions_menu != null);
+    try t.expect(sh.menu_arena.queryCapacity() > 0);
+
+    sh.panel.retention_seconds = 0;
+    const hide_out = sh.hotKey(.clipboard, true);
+    try t.expect(hide_out.release_idle);
+    try t.expect(hide_out.expiry_ms == null);
+    try t.expect(sh.panel.board.warm_changes == null);
+    try t.expectEqual(@as(usize, 0), sh.panel.board.warm_rows.len);
+    try t.expectEqual(@as(usize, 0), sh.panel.board.warm_arena.queryCapacity());
+    try t.expectEqual(@as(usize, 0), sh.menu_arena.queryCapacity());
+    try t.expectEqual(@as(usize, 0), sh.icons.keptCount());
+    try t.expectEqual(@as(usize, 0), sh.icons.keptBytes());
+
+    search_wake.wait();
+    try t.expectEqual(@as(usize, 1), evict_spy.dont_need_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 0), evict_spy.main_thread_calls.load(.seq_cst));
+
+    _ = sh.hotKey(.search, false);
+    search_wake.wait();
+    try t.expect(evict_spy.will_need_calls.load(.seq_cst) > 0);
+    sh.panel.field.set("alpha");
+    sh.panel.refresh();
+    search_wake.wait();
+    _ = sh.pollSearch();
+    var found_alpha = false;
+    for (sh.panel.list.visible) |r| {
+        if (std.mem.endsWith(u8, r.path, "alpha.txt")) found_alpha = true;
+    }
+    try t.expect(found_alpha);
 }
