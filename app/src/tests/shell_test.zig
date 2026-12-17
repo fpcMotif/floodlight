@@ -26,6 +26,7 @@ const HostSpy = struct {
     own_pid_val: i32 = 42,
     opened: std.ArrayList([]u8) = .empty,
     revealed: std.ArrayList([]u8) = .empty,
+    last_written_text: std.ArrayList(u8) = .empty,
     clipboard_writes: usize = 0,
     deliver_checks: usize = 0,
     read_board_calls: usize = 0,
@@ -44,6 +45,7 @@ const HostSpy = struct {
         spy.opened.deinit(t.allocator);
         for (spy.revealed.items) |s| t.allocator.free(s);
         spy.revealed.deinit(t.allocator);
+        spy.last_written_text.deinit(t.allocator);
     }
 
     fn openTarget(ctx: ?*anyopaque, target: []const u8) void {
@@ -58,9 +60,11 @@ const HostSpy = struct {
         spy.revealed.append(t.allocator, copy) catch t.allocator.free(copy);
     }
 
-    fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) void {
+    fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, text: []const u8, _: ?[]const u8) void {
         const spy: *HostSpy = @ptrCast(@alignCast(ctx));
         spy.clipboard_writes += 1;
+        spy.last_written_text.clearRetainingCapacity();
+        spy.last_written_text.appendSlice(t.allocator, text) catch {};
     }
 
     fn frontmost(ctx: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
@@ -1249,4 +1253,35 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "pasting a 32 KB text entry writes the complete original text, not the 512-byte preview" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+
+    const full = try t.allocator.alloc(u8, clipboard.max_text_bytes);
+    defer t.allocator.free(full);
+    @memset(full, 'z');
+    @memcpy(full[0..10], "head\nline ");
+    @memcpy(full[clipboard.max_text_bytes - 8 ..], "END_FULL");
+    try t.expect(try store.add(.{ .text = full }, "com.apple.Notes", "Notes", 900));
+
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    const sel = sh.panel.board.list.selection().?;
+    try t.expect(sel.text.len <= clipboard.max_title_bytes);
+    sh.panel.ask(.{ .clipboard = .{ .paste = sel } });
+    _ = sh.applyPending();
+
+    try t.expectEqual(@as(usize, 1), spy.clipboard_writes);
+    try t.expectEqualStrings(full, spy.last_written_text.items);
 }

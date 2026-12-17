@@ -681,3 +681,34 @@ test "holding cmd or copying keeps partial first page while switching filter loa
     try t.expect(!f.p.board.hasPartialRows());
     try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
 }
+
+test "selecting a long text loads full detail lazily, shows precomputed counts, and narrows via SQLite" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var big_buf: [2048]u8 = undefined;
+    @memset(&big_buf, 'a');
+    @memcpy(big_buf[0..12], "prefix line\n");
+    @memcpy(big_buf[1800..1812], " needle_tail");
+    _ = try f.store.add(.{ .text = &big_buf }, "com.apple.Notes", "Notes", 1000);
+    _ = try f.store.add(.{ .text = "prefix short" }, "com.apple.Notes", "Notes", 900);
+    try f.show();
+
+    const sel = f.p.board.list.selection().?;
+    try t.expect(sel.text.len <= clipboard.max_title_bytes);
+    try t.expect(!sel.full_text);
+    try t.expectEqualStrings("2048", besideText(&f.tester, "Characters").?);
+    try t.expectEqualStrings("2", besideText(&f.tester, "Lines").?);
+    try t.expect(f.p.board.payload == .text);
+    try t.expectEqualStrings(&big_buf, f.p.board.payload.text);
+
+    // Narrowing when a row is truncated falls back to SQLite so tail matches are not dropped.
+    f.tester.typeText("prefix");
+    f.tester.frame();
+    try t.expectEqual(@as(usize, 2), f.p.board.list.rows.len);
+    f.tester.typeText(" line");
+    f.tester.frame();
+    try t.expectEqual(@as(usize, 1), f.p.board.list.rows.len);
+    try t.expectEqual(sel.id, f.p.board.list.rows[0].id);
+}
