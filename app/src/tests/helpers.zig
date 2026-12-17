@@ -4,9 +4,11 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const search = @import("../search.zig");
 const panel_mod = @import("../panel.zig");
+const shell_mod = @import("../shell.zig");
 const permission = @import("../permission.zig");
 const clipboard = @import("../clipboard.zig");
 const board_mod = @import("../board.zig");
+const mac = @import("../mac.zig");
 const chrome = @import("../chrome.zig");
 const icons = @import("../icons.zig");
 const t = std.testing;
@@ -231,5 +233,357 @@ pub const BoardFixture = struct {
         f.cat.deinit();
         f.store.close();
         f.ts.deinit();
+    }
+};
+
+/// Search/board panel fixture with optional TmpDir catalog, in-memory store,
+/// custom hooks, and offscreen `ui.Tester`. The fixture must not move after `init`.
+pub const PanelFixture = struct {
+    pub const Options = struct {
+        tmp_catalog: bool = false,
+        extra_apps: []const []const u8 = &.{},
+        with_store: bool = false,
+        catalog: ?*search.Catalog = null,
+        store: ?*clipboard.Store = null,
+        hooks: ?panel_mod.Hooks = null,
+        clock_now: f64 = 0,
+        with_tester: bool = true,
+        width: f32 = chrome.metrics.width,
+        height: f32 = chrome.metrics.expanded_height,
+        settle: ?f32 = null,
+    };
+
+    tmp: std.testing.TmpDir = undefined,
+    has_tmp: bool = false,
+    ts: TmpStore = undefined,
+    store: clipboard.Store = undefined,
+    has_store: bool = false,
+    cat: search.Catalog = undefined,
+    owns_cat: bool = false,
+    hooks: StubHooks = .{},
+    p: panel_mod.Panel = undefined,
+    tester: ui.Tester = undefined,
+    has_tester: bool = false,
+
+    pub fn init(f: *PanelFixture, opts: Options) !void {
+        f.has_tmp = false;
+        f.has_store = false;
+        f.owns_cat = false;
+        f.has_tester = false;
+        f.hooks = .{ .clock = .{ .now = opts.clock_now } };
+
+        if (opts.catalog == null) {
+            if (opts.tmp_catalog or opts.extra_apps.len > 0) {
+                f.tmp = t.tmpDir(.{});
+                f.has_tmp = true;
+                errdefer f.tmp.cleanup();
+                for (opts.extra_apps) |app| try f.tmp.dir.createDirPath(t.io, app);
+                f.cat = try tmpCatalog(&f.tmp);
+            } else {
+                f.cat = .{ .gpa = t.allocator };
+            }
+            f.owns_cat = true;
+        }
+        errdefer {
+            if (f.owns_cat) f.cat.deinit();
+            if (f.has_tmp) f.tmp.cleanup();
+        }
+
+        if (opts.with_store) {
+            f.ts = try TmpStore.init();
+            errdefer f.ts.deinit();
+            f.store = try openMemory(&f.ts);
+            f.has_store = true;
+        }
+        errdefer if (f.has_store) {
+            f.store.close();
+            f.ts.deinit();
+        };
+
+        const cat_ptr = opts.catalog orelse &f.cat;
+        const store_ptr = opts.store orelse if (f.has_store) &f.store else null;
+        const hooks = opts.hooks orelse f.hooks.hooks();
+        f.p = panel_mod.Panel.init(t.allocator, cat_ptr, store_ptr, hooks);
+        errdefer f.p.deinit();
+
+        if (opts.with_tester) {
+            try f.startTester(opts.width, opts.height, opts.settle);
+        }
+    }
+
+    pub fn startTester(f: *PanelFixture, width: f32, height: f32, settle: ?f32) !void {
+        std.debug.assert(!f.has_tester);
+        try f.tester.init(t.allocator, .init(&f.p, panel_mod.Panel.view), .{ .width = width, .height = height });
+        f.has_tester = true;
+        if (settle) |dt| f.tester.settle(dt);
+    }
+
+    pub fn deinit(f: *PanelFixture) void {
+        if (f.has_tester) f.tester.deinit();
+        f.p.deinit();
+        if (f.owns_cat) f.cat.deinit();
+        if (f.has_store) {
+            f.store.close();
+            f.ts.deinit();
+        }
+        if (f.has_tmp) f.tmp.cleanup();
+    }
+};
+
+pub const HostSpy = struct {
+    clock: FakeClock = .{ .now = 1000 },
+    change_count: isize = 1,
+    clip_text: []const u8 = "",
+    fail_next_read: bool = false,
+    trusted: bool = true,
+    front_pid: i32 = 77,
+    front_bundle: []const u8 = "com.apple.Safari",
+    front_name: []const u8 = "Safari",
+    own_pid_val: i32 = 42,
+    opened: std.ArrayList([]u8) = .empty,
+    revealed: std.ArrayList([]u8) = .empty,
+    clipboard_writes: usize = 0,
+    deliver_checks: usize = 0,
+    read_board_calls: usize = 0,
+    pasteboard_reads: usize = 0,
+    icon_calls: std.atomic.Value(usize) = .init(0),
+    decode_calls: std.atomic.Value(usize) = .init(0),
+    main_thread_calls: std.atomic.Value(usize) = .init(0),
+    main_thread_id: ?std.Thread.Id = null,
+    entered: ?*std.Io.Semaphore = null,
+    gate: ?*std.Io.Semaphore = null,
+    finished: ?*std.Io.Semaphore = null,
+    null_icons: bool = false,
+
+    pub fn deinit(spy: *HostSpy) void {
+        for (spy.opened.items) |s| t.allocator.free(s);
+        spy.opened.deinit(t.allocator);
+        for (spy.revealed.items) |s| t.allocator.free(s);
+        spy.revealed.deinit(t.allocator);
+    }
+
+    fn openTarget(ctx: ?*anyopaque, target: []const u8) void {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        const copy = t.allocator.dupe(u8, target) catch return;
+        spy.opened.append(t.allocator, copy) catch t.allocator.free(copy);
+    }
+
+    fn revealTarget(ctx: ?*anyopaque, path: []const u8) void {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        const copy = t.allocator.dupe(u8, path) catch return;
+        spy.revealed.append(t.allocator, copy) catch t.allocator.free(copy);
+    }
+
+    fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) void {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        spy.clipboard_writes += 1;
+    }
+
+    fn frontmost(ctx: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        return .{
+            .pid = spy.front_pid,
+            .bundle_id = arena.dupe(u8, spy.front_bundle) catch "",
+            .name = arena.dupe(u8, spy.front_name) catch "",
+        };
+    }
+
+    fn ownPid(ctx: ?*anyopaque) i32 {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        return spy.own_pid_val;
+    }
+
+    fn canDeliver(ctx: ?*anyopaque) bool {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        spy.deliver_checks += 1;
+        return spy.trusted;
+    }
+
+    fn changeCount(ctx: ?*anyopaque) isize {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        return spy.change_count;
+    }
+
+    fn readBoard(ctx: ?*anyopaque, turn: ?*anyopaque, run: *const fn (?*anyopaque, clipboard.Pasteboard) anyerror!bool) anyerror!bool {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        if (spy.fail_next_read) {
+            spy.fail_next_read = false;
+            return error.SqliteBusy;
+        }
+        spy.read_board_calls += 1;
+        const pb: clipboard.Pasteboard = .{
+            .ctx = spy,
+            .has_type = struct {
+                fn f(c: ?*anyopaque, _: []const u8) bool {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
+                    return false;
+                }
+            }.f,
+            .file_paths = struct {
+                fn f(c: ?*anyopaque, _: std.mem.Allocator) []const []const u8 {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
+                    return &.{};
+                }
+            }.f,
+            .image_byte_count = struct {
+                fn f(c: ?*anyopaque) ?usize {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
+                    return null;
+                }
+            }.f,
+            .image = struct {
+                fn f(c: ?*anyopaque, _: std.mem.Allocator) ?clipboard.PastedImage {
+                    @as(*HostSpy, @ptrCast(@alignCast(c))).pasteboard_reads += 1;
+                    return null;
+                }
+            }.f,
+            .text = struct {
+                fn f(c: ?*anyopaque, _: std.mem.Allocator) []const u8 {
+                    const s: *HostSpy = @ptrCast(@alignCast(c));
+                    s.pasteboard_reads += 1;
+                    return s.clip_text;
+                }
+            }.f,
+        };
+        return run(turn, pb);
+    }
+
+    pub const sample_icon_bgra = [_]u8{
+        10, 20, 30, 255, 40,  50,  60,  200,
+        70, 80, 90, 150, 100, 110, 120, 255,
+    };
+
+    pub fn iconPixels(ctx: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8, _: f64) ?mac.Icon {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        const idx = spy.icon_calls.fetchAdd(1, .seq_cst);
+        if (spy.main_thread_id) |tid| {
+            if (std.Thread.getCurrentId() == tid) _ = spy.main_thread_calls.fetchAdd(1, .seq_cst);
+        }
+        if (idx == 0) {
+            if (spy.entered) |sem| sem.post(t.io);
+            if (spy.gate) |sem| sem.waitUncancelable(t.io);
+            if (spy.finished) |sem| sem.post(t.io);
+        }
+        if (spy.null_icons) return null;
+        const bgra = gpa.dupe(u8, &sample_icon_bgra) catch return null;
+        return .{ .bgra = bgra, .width = 2, .height = 2 };
+    }
+
+    pub fn decodePixels(ctx: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8, _: u32, _: u32) ?mac.Icon {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        const idx = spy.decode_calls.fetchAdd(1, .seq_cst);
+        if (spy.main_thread_id) |tid| {
+            if (std.Thread.getCurrentId() == tid) _ = spy.main_thread_calls.fetchAdd(1, .seq_cst);
+        }
+        if (idx == 0) {
+            if (spy.entered) |sem| sem.post(t.io);
+            if (spy.gate) |sem| sem.waitUncancelable(t.io);
+            if (spy.finished) |sem| sem.post(t.io);
+        }
+        if (spy.null_icons) return null;
+        const bgra = gpa.dupe(u8, &sample_icon_bgra) catch return null;
+        return .{ .bgra = bgra, .width = 2, .height = 2 };
+    }
+
+    pub fn host(spy: *HostSpy) shell_mod.Host {
+        return .{
+            .ctx = spy,
+            .clock = spy.clock.binding(),
+            .open = openTarget,
+            .reveal = revealTarget,
+            .write_clipboard = writeClipboard,
+            .frontmost_app = frontmost,
+            .own_pid = ownPid,
+            .can_deliver_paste = canDeliver,
+            .pasteboard_change_count = changeCount,
+            .read_pasteboard = readBoard,
+            .icon_pixels = iconPixels,
+            .decode_pixels = decodePixels,
+        };
+    }
+};
+
+/// Windowless Shell fixture with optional clipboard store, icon worker, and
+/// offscreen `ui.Tester`. The fixture must not move after `init`.
+pub const ShellFixture = struct {
+    pub const Options = struct {
+        with_store: bool = true,
+        catalog: ?*search.Catalog = null,
+        spy: HostSpy = .{},
+        with_icon_worker: bool = false,
+        icon_wake: ?icons.Wake = null,
+        with_tester: bool = false,
+        width: f32 = board_mod.board_metrics.width,
+        height: f32 = board_mod.board_metrics.height,
+        scale: f32 = 1,
+    };
+
+    ts: TmpStore = undefined,
+    store: clipboard.Store = undefined,
+    has_store: bool = false,
+    cat: search.Catalog = undefined,
+    owns_cat: bool = false,
+    spy: HostSpy = .{},
+    wake: WakeSignal = .{},
+    sh: shell_mod.Shell = undefined,
+    tester: ui.Tester = undefined,
+    has_tester: bool = false,
+
+    pub fn init(f: *ShellFixture, opts: Options) !void {
+        f.has_store = false;
+        f.owns_cat = false;
+        f.has_tester = false;
+        f.spy = opts.spy;
+        f.wake = .{};
+        errdefer f.spy.deinit();
+
+        if (opts.with_store) {
+            f.ts = try TmpStore.init();
+            errdefer f.ts.deinit();
+            f.store = try openMemory(&f.ts);
+            f.has_store = true;
+        }
+        errdefer if (f.has_store) {
+            f.store.close();
+            f.ts.deinit();
+        };
+
+        if (opts.catalog == null) {
+            f.cat = .{ .gpa = t.allocator };
+            f.owns_cat = true;
+        }
+        errdefer if (f.owns_cat) f.cat.deinit();
+
+        const cat_ptr = opts.catalog orelse &f.cat;
+        const store_ptr = if (f.has_store) &f.store else null;
+        f.sh.init(t.allocator, cat_ptr, store_ptr, f.spy.host());
+        errdefer f.sh.deinit();
+
+        if (opts.icon_wake) |wake| {
+            f.sh.startIconWorker(t.io, wake);
+        } else if (opts.with_icon_worker) {
+            f.sh.startIconWorker(t.io, f.wake.iconBinding());
+        }
+
+        if (opts.with_tester) {
+            try f.startTester(opts.width, opts.height, opts.scale);
+        }
+    }
+
+    pub fn startTester(f: *ShellFixture, width: f32, height: f32, scale: f32) !void {
+        std.debug.assert(!f.has_tester);
+        try f.tester.init(t.allocator, f.sh.view(), .{ .width = width, .height = height, .scale = scale });
+        f.has_tester = true;
+    }
+
+    pub fn deinit(f: *ShellFixture) void {
+        if (f.has_tester) f.tester.deinit();
+        f.sh.deinit();
+        if (f.owns_cat) f.cat.deinit();
+        if (f.has_store) {
+            f.store.close();
+            f.ts.deinit();
+        }
+        f.spy.deinit();
     }
 };
