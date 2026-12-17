@@ -278,7 +278,7 @@ pub const Panel = struct {
         const gpa = p.list.arena.child_allocator;
         p.retained_search.deinit(gpa);
         p.retained_board.deinit(gpa);
-        p.board.paste_target = "";
+        p.board.paste_readiness = .no_target;
         p.completer.deinit(gpa);
         p.completer = .{};
         if (release_caches) {
@@ -545,6 +545,8 @@ pub const Panel = struct {
             },
             .clipboard => {
                 const l = &p.board.list;
+                hashEnum(&h, std.meta.activeTag(p.board.paste_readiness));
+                hashBytes(&h, p.board.paste_readiness.targetName());
                 hashEnum(&h, l.filter);
                 hashInt(&h, @as(u64, l.selected));
                 if (p.board.totalCounts()) |tc| {
@@ -971,7 +973,6 @@ pub const Panel = struct {
             return;
         }
         if (p.mode == .clipboard) {
-            if (p.field.text().len == 0 and hasPlainBackspace(c)) return p.leaveBoard();
             if (p.board.keys(c, p.field.text().len == 0)) |a| p.ask(.{ .clipboard = a });
             return;
         }
@@ -995,29 +996,11 @@ pub const Panel = struct {
         if (c.shortcut(.{ .key = S.enter, .alt = true }) or c.shortcut(.{ .key = 'c', .cmd = true })) p.ask(.{ .copy = row });
     }
 
-    /// ⌫ on an empty filter drops the board's session and switches to search in place.
-    fn leaveBoard(p: *Panel) void {
-        p.forgetBoard();
-        p.board.refresh("");
-        p.ask(.show_search);
-    }
-
     pub fn view(p: *Panel, c: *ui.Context) void {
         p.keys(c);
         panel_view.render(p, c);
     }
 };
-
-/// ⌫ alone, never ⌥⌫ or ⌘⌫. AppKit never offers a bare ⌫ as a shortcut:
-/// a focused field gets `deleteBackward:`, an unfocused window the key.
-fn hasPlainBackspace(c: *const ui.Context) bool {
-    const in = c.input;
-    if (in.key == .backspace) return !(in.cmd or in.ctrl or in.alt);
-    for (c.input.ops) |op| {
-        if (op == .command and op.command == .delete_backward) return true;
-    }
-    return false;
-}
 
 fn hashInt(h: *std.hash.Wyhash, v: anytype) void {
     comptime {

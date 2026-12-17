@@ -489,6 +489,8 @@ pub fn captures(arena: std.mem.Allocator, board: Pasteboard, source: []const u8)
 pub const Facts = struct {
     /// A file that exists, or an image with bytes to show.
     previewable: bool = false,
+    /// A file entry whose path currently exists on disk.
+    exists: bool = false,
     is_dir: bool = false,
     /// A non-empty file's size.
     size: ?u64 = null,
@@ -499,7 +501,7 @@ pub fn facts(e: *const Entry) Facts {
     if (e.kind == .image) return .{ .previewable = e.thumbnail.len > 0 or e.byte_count > 0 };
     const path = e.filePath() orelse return .{};
     const st = stat(path) orelse return .{};
-    return .{ .previewable = true, .is_dir = st.dir, .size = if (!st.dir and st.size > 0) st.size else null };
+    return .{ .previewable = true, .exists = true, .is_dir = st.dir, .size = if (!st.dir and st.size > 0) st.size else null };
 }
 
 /// What the inspector previews: a full picture, or a readable file's head.

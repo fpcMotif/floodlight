@@ -71,7 +71,7 @@ test "the board lists history, inspects the selection, and filters" {
     try t.expect(tester.hasText("Copy"));
     try t.expect(tester.hasText("Today at 9:41 AM"));
 
-    p.board.paste_target = "Notes";
+    p.board.paste_readiness = .{ .direct = "Notes" };
     tester.settle(1);
     try t.expect(tester.hasText("Paste to Notes"));
 
@@ -116,7 +116,7 @@ test "the board lists history, inspects the selection, and filters" {
     try t.expect(tester.hasText("No entries match \u{201C}zzz\u{201D}"));
 }
 
-test "⌫ on an empty board filter switches to search, and with text it edits the filter, never deleting an entry" {
+test "⌫ on an empty board filter keeps the board session intact, while ⌘⌫ deletes the selected entry" {
     var f: BoardFixture = undefined;
     try f.init();
     defer f.deinit();
@@ -138,38 +138,43 @@ test "⌫ on an empty board filter switches to search, and with text it edits th
     try t.expectEqualStrings("", p.field.text());
     try t.expect(p.pending == null);
 
-    try t.expect(!tester.shortcut(.{ .key = chrome.backspace, .alt = true }));
-    tester.textOps(&.{.{ .command = .delete_word_backward }});
-    try t.expect(!tester.shortcut(.{ .key = chrome.backspace, .cmd = true }));
-    tester.textOps(&.{.{ .command = .delete_to_line_start }});
-    try t.expect(p.pending == null);
-    // Unfocused, AppKit hands ⌥⌫ and ⌘⌫ over as the bare key, modifiers held.
-    tester.setMods(.{ .alt = true });
-    tester.key(.backspace);
-    tester.setMods(.{ .cmd = true });
-    tester.key(.backspace);
-    tester.setMods(.{});
-    try t.expect(p.pending == null);
-
     _ = tester.shortcut(.{ .key = '2', .cmd = true });
     _ = tester.shortcut(.{ .key = ui.Shortcut.down });
     tester.settle(1);
+    try t.expectEqual(clipboard.Filter.text, p.board.list.filter);
+    try t.expectEqual(@as(usize, 1), p.board.list.selected);
+
+    // Plain Backspace on an empty filter never leaves the board or drops its session.
     tester.textOps(&.{.{ .command = .delete_backward }});
-    try t.expect(p.pending.? == .show_search);
+    tester.key(.backspace);
+    tester.settle(1);
+    try t.expect(p.pending == null);
+    try t.expectEqual(panel_mod.Mode.clipboard, p.mode);
+    try t.expectEqual(clipboard.Filter.text, p.board.list.filter);
+    try t.expectEqual(@as(usize, 1), p.board.list.selected);
     try t.expect(tester.hasText("3 entries"));
 
-    p.pending = null;
-    p.showSearch();
-    tester.settle(1);
-    try t.expectEqual(panel_mod.Mode.search, p.mode);
-    try t.expect(tester.hasText("Nanospot"));
-    try t.expect(!tester.hasText("Filter clipboard"));
-    try t.expectEqual(board_mod.board_metrics.width, p.panelWidth());
+    // ⌥⌫ does not delete an entry.
+    try t.expect(!tester.shortcut(.{ .key = chrome.backspace, .alt = true }));
+    tester.textOps(&.{.{ .command = .delete_word_backward }});
+    tester.setMods(.{ .alt = true });
+    tester.key(.backspace);
+    tester.setMods(.{});
+    try t.expectEqual(@as(usize, 3), p.board.list.visible.len);
 
-    // The board's session went with it: ⌥⇧C opens a fresh board.
-    p.showClipboard();
+    // ⌘⌫ deletes the selected entry and clamps selection cleanly.
+    try t.expect(tester.shortcut(.{ .key = chrome.backspace, .cmd = true }));
     tester.settle(1);
-    try t.expectEqual(clipboard.Filter.all, p.board.list.filter);
+    try t.expectEqual(@as(usize, 2), p.board.list.visible.len);
+    try t.expectEqual(@as(usize, 1), p.board.list.selected);
+    try t.expectEqualStrings("entry number 0", p.board.list.selection().?.text);
+
+    // Deleting the last row via bare ⌘⌫ clamps selection to the new last index.
+    tester.setMods(.{ .cmd = true });
+    tester.key(.backspace);
+    tester.setMods(.{});
+    tester.settle(1);
+    try t.expectEqual(@as(usize, 1), p.board.list.visible.len);
     try t.expectEqual(@as(usize, 0), p.board.list.selected);
 }
 
@@ -185,7 +190,7 @@ test "⌫ during IME composition on the board edits the composition and stays on
     try t.expectEqual(panel_mod.Mode.clipboard, f.p.mode);
 }
 
-test "search → board → ⌫ brings the retained search query back, fully selected" {
+test "search → board → showSearch brings the retained search query back, fully selected" {
     var f: BoardFixture = undefined;
     try f.init();
     defer f.deinit();
@@ -200,8 +205,9 @@ test "search → board → ⌫ brings the retained search query back, fully sele
     p.showClipboard();
     f.tester.settle(1);
     f.tester.key(.backspace);
-    try t.expect(p.pending.? == .show_search);
-    p.pending = null;
+    try t.expect(p.pending == null);
+    try t.expectEqual(panel_mod.Mode.clipboard, p.mode);
+
     p.showSearch();
     f.tester.settle(1);
     try t.expectEqualStrings("zzz", p.field.text());
@@ -680,4 +686,123 @@ test "holding cmd or copying keeps partial first page while switching filter loa
     _ = f.tester.shortcut(.{ .key = '2', .cmd = true });
     try t.expect(!f.p.board.hasPartialRows());
     try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
+}
+
+fn inspectorScrollId(tester: *ui.Tester) ?u64 {
+    for (tester.ctx.nodes.items) |n| {
+        if (!n.style.scroll) continue;
+        const r = tester.ctx.rects.get(n.id) orelse continue;
+        if (r.x >= board_mod.board_metrics.list_width) return n.id;
+    }
+    return null;
+}
+
+test "inspector scrolls via Option-Up/Down and Page Up/Down within bounds and resets on selection change" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var long_buf: std.ArrayList(u8) = .empty;
+    defer long_buf.deinit(t.allocator);
+    for (0..38) |i| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "inspector long line {d} with extra words to wrap\n", .{i});
+        try long_buf.appendSlice(t.allocator, line);
+    }
+    _ = try f.store.add(.{ .text = "short second entry" }, "com.apple.Notes", "Notes", 100);
+    _ = try f.store.add(.{ .text = long_buf.items }, "com.apple.Notes", "Notes", 200);
+    try f.show();
+
+    const tester = &f.tester;
+    const pane_id = inspectorScrollId(tester) orelse return error.InspectorNotFound;
+    const max_scroll = tester.ctx.scroll_max.get(pane_id) orelse 0;
+    try t.expect(max_scroll > 0);
+    try t.expectEqual(@as(f32, 0), tester.ctx.scroll.get(pane_id) orelse 0);
+
+    // Option-Down scrolls down; Option-Up scrolls back up and clamps at 0.
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down, .alt = true }));
+    tester.frame();
+    const after_opt_down = tester.ctx.scroll.get(pane_id) orelse 0;
+    try t.expect(after_opt_down > 0);
+    try t.expect(after_opt_down <= max_scroll);
+
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.up, .alt = true }));
+    tester.frame();
+    try t.expectEqual(@as(f32, 0), tester.ctx.scroll.get(pane_id) orelse 0);
+
+    // Page Down scrolls down and clamps at max_scroll; Page Up returns toward 0.
+    tester.key(.page_down);
+    tester.frame();
+    const after_pg_down = tester.ctx.scroll.get(pane_id) orelse 0;
+    try t.expect(after_pg_down > 0);
+    try t.expect(after_pg_down <= max_scroll);
+
+    for (0..10) |_| {
+        tester.key(.page_down);
+        tester.frame();
+    }
+    try t.expectApproxEqAbs(max_scroll, tester.ctx.scroll.get(pane_id) orelse 0, 0.5);
+
+    tester.key(.page_up);
+    tester.frame();
+    try t.expect((tester.ctx.scroll.get(pane_id) orelse 0) < max_scroll);
+
+    // Scroll down again, then change selection: scroll resets to 0.
+    tester.key(.page_down);
+    tester.frame();
+    try t.expect((tester.ctx.scroll.get(pane_id) orelse 0) > 0);
+    _ = tester.shortcut(.{ .key = ui.Shortcut.down });
+    tester.settle(1);
+    try t.expectEqual(@as(f32, 0), tester.ctx.scroll.get(pane_id) orelse 0);
+}
+
+test "board footer Preview chip switches between Space and ⌘Y based on filter state" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ts.tmp.dir.writeFile(t.io, .{ .sub_path = "preview.txt", .data = "hello preview" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/preview.txt", .{std.fs.path.dirname(f.ts.images).?});
+    _ = try f.store.add(.{ .file = path }, "com.apple.Finder", "Finder", 100);
+    try f.show();
+
+    try t.expect(f.tester.hasText("Space"));
+    try t.expect(!f.tester.hasText("⌘Y"));
+
+    f.tester.typeText("preview");
+    f.tester.settle(1);
+    try t.expect(f.tester.hasText("⌘Y"));
+    try t.expect(!f.tester.hasText("Space"));
+
+    f.p.field.clear();
+    f.p.refresh();
+    f.tester.settle(1);
+    try t.expect(f.tester.hasText("Space"));
+    try t.expect(!f.tester.hasText("⌘Y"));
+}
+
+test "Show in Finder keyboard shortcut is disabled for deleted files and enabled for existing files" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ts.tmp.dir.writeFile(t.io, .{ .sub_path = "present.txt", .data = "ok" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const present = try std.fmt.bufPrint(&buf, "{s}/present.txt", .{std.fs.path.dirname(f.ts.images).?});
+    var missing_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buf, "{s}/deleted.txt", .{std.fs.path.dirname(f.ts.images).?});
+    _ = try f.store.add(.{ .file = present }, "com.apple.Finder", "Finder", 100);
+    _ = try f.store.add(.{ .file = missing }, "com.apple.Finder", "Finder", 200);
+    try f.show();
+
+    // Top entry is missing on disk: ⌘R and ⌘↵ must not emit reveal.
+    try t.expect(!f.tester.shortcut(.{ .key = 'r', .cmd = true }));
+    try t.expect(f.p.pending == null);
+    try t.expect(!f.tester.shortcut(.{ .key = ui.Shortcut.enter, .cmd = true }));
+    try t.expect(f.p.pending == null);
+
+    // Move to existing file: ⌘R emits reveal.
+    _ = f.tester.shortcut(.{ .key = ui.Shortcut.down });
+    f.tester.settle(1);
+    try t.expect(f.tester.shortcut(.{ .key = 'r', .cmd = true }));
+    try t.expectEqualStrings(present, f.p.pending.?.clipboard.reveal);
 }

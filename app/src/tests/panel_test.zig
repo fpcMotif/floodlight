@@ -1881,3 +1881,47 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
 }
+
+test "plain Backspace on an empty clipboard filter preserves the retained board session while Escape still hides" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var store = try openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "alpha clip" }, "com.apple.Notes", "Notes", 100);
+    _ = try store.add(.{ .text = "beta clip" }, "com.apple.Notes", "Notes", 200);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
+    defer tester.deinit();
+
+    p.showClipboard();
+    tester.settle(0.1);
+    _ = tester.shortcut(.{ .key = '2', .cmd = true });
+    _ = tester.shortcut(.{ .key = ui.Shortcut.down });
+    tester.settle(0.1);
+    const chosen_id = p.board.list.selection().?.id;
+
+    // Plain Backspace on an empty filter keeps clipboard mode and selection.
+    tester.key(.backspace);
+    tester.textOps(&.{.{ .command = .delete_backward }});
+    tester.settle(0.1);
+    try t.expect(p.pending == null);
+    try t.expectEqual(panel_mod.Mode.clipboard, p.mode);
+    try t.expectEqual(clipboard.Filter.text, p.board.list.filter);
+    try t.expectEqual(chosen_id, p.board.list.selection().?.id);
+
+    // Hide and reopen within retention window: retained board state is still intact.
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.escape }));
+    try t.expect(p.pending.? == .hide);
+    p.pending = null;
+    p.hide();
+    p.showClipboard();
+    tester.settle(0.1);
+    try t.expectEqual(clipboard.Filter.text, p.board.list.filter);
+    try t.expectEqual(chosen_id, p.board.list.selection().?.id);
+}

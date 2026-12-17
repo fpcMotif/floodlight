@@ -206,7 +206,7 @@ test "⌘K menu pins and deletes the opened Clipboard Entry across nested-run-lo
 
     const open_out = sh.hotKey(.clipboard, false);
     try t.expect(open_out.window == .place_unseen);
-    try t.expectEqualStrings("Safari", sh.panel.board.paste_target);
+    try t.expectEqualStrings("Safari", sh.panel.board.paste_readiness.targetName());
 
     const chosen = sh.panel.board.list.selection().?;
     try t.expectEqualStrings("chosen entry", chosen.text);
@@ -340,7 +340,7 @@ test "session expiry, self-frontmost summon, hidden suggest replies, and paste o
     spy.front_name = "Nanospot";
     _ = sh.hotKey(.clipboard, false);
     try t.expectEqual(@as(i32, 77), sh.paste_target.pid);
-    try t.expectEqualStrings("Safari", sh.panel.board.paste_target);
+    try t.expectEqualStrings("Safari", sh.panel.board.paste_readiness.targetName());
 
     // 2. Return on board pastes: hides window and emits `.deliver = 77` in one Outcome.
     tester.frame();
@@ -1249,4 +1249,146 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "without Accessibility permission Return copies without prompting, and actions menu exposes Enable Direct Paste with no duplicate Copy" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "plain note" }, "com.apple.Notes", "Notes", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{ .trusted = false, .front_pid = 77, .front_name = "Safari" };
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    try t.expectEqual(board_mod.PasteReadiness.needs_accessibility, sh.panel.board.paste_readiness);
+
+    const entry = sh.panel.board.list.selection().?;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const menu = sh.boardMenuItems(arena.allocator(), entry);
+    const items = menu.slice();
+    try t.expectEqual(@as(usize, 7), items.len);
+    try t.expectEqualStrings("Copy", items[0].title);
+    try t.expectEqualStrings("\r", items[0].key);
+    try t.expectEqual(shell_mod.BoardMenuChoice.paste, menu.choiceAt(0).?);
+    try t.expectEqualStrings("Enable Direct Paste", items[1].title);
+    try t.expectEqual(shell_mod.BoardMenuChoice.enable_direct_paste, menu.choiceAt(1).?);
+    var copy_count: usize = 0;
+    for (items) |it| if (std.mem.eql(u8, it.title, "Copy")) {
+        copy_count += 1;
+    };
+    try t.expectEqual(@as(usize, 1), copy_count);
+
+    // Explicit opt-in from actions menu produces PasteOp.prompt_accessibility.
+    const prompt_out = sh.applyBoardMenu(entry, .enable_direct_paste);
+    try t.expectEqual(shell_mod.PasteOp.prompt_accessibility, prompt_out.paste);
+
+    // Pressing Return writes clipboard, hides, and emits PasteOp.none (no dialog).
+    sh.panel.ask(.{ .clipboard = .{ .paste = entry } });
+    const ret_out = sh.applyPending();
+    try t.expectEqual(@as(usize, 1), spy.clipboard_writes);
+    try t.expectEqual(shell_mod.WindowOp.hide, ret_out.window);
+    try t.expectEqual(shell_mod.PasteOp.none, ret_out.paste);
+}
+
+test "with no target app paste_readiness is no_target and actions menu omits Enable Direct Paste and duplicate Copy" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .text = "plain note" }, "com.apple.Notes", "Notes", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{ .trusted = false, .front_pid = 0, .front_name = "" };
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    try t.expectEqual(board_mod.PasteReadiness.no_target, sh.panel.board.paste_readiness);
+
+    const entry = sh.panel.board.list.selection().?;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const menu = sh.boardMenuItems(arena.allocator(), entry);
+    const items = menu.slice();
+    try t.expectEqual(@as(usize, 6), items.len);
+    try t.expectEqualStrings("Copy", items[0].title);
+    for (items[1..]) |it| {
+        try t.expect(!std.mem.eql(u8, it.title, "Copy"));
+        try t.expect(!std.mem.eql(u8, it.title, "Enable Direct Paste"));
+    }
+}
+
+test "actions menu exposes Open Link for links, disables Show in Finder for deleted files, and updates Quick Look key when filtering" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    try ts.tmp.dir.writeFile(t.io, .{ .sub_path = "alive.txt", .data = "alive" });
+    var alive_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const alive_path = try std.fmt.bufPrint(&alive_buf, "{s}/alive.txt", .{std.fs.path.dirname(ts.images).?});
+    var gone_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const gone_path = try std.fmt.bufPrint(&gone_buf, "{s}/gone.txt", .{std.fs.path.dirname(ts.images).?});
+
+    _ = try store.add(.{ .file = alive_path }, "com.apple.Finder", "Finder", 900);
+    _ = try store.add(.{ .file = gone_path }, "com.apple.Finder", "Finder", 901);
+    _ = try store.add(.{ .text = "https://example.com/docs" }, "com.apple.Safari", "Safari", 902);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{ .trusted = true };
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+
+    // Link entry: Open Link enabled with ⌘O; Show in Finder disabled; Quick Look uses Space when filter empty.
+    const link_entry = sh.panel.board.list.visible[0];
+    const link_menu = sh.boardMenuItems(arena.allocator(), link_entry);
+    try t.expectEqualStrings("Paste to Safari", link_menu.slice()[0].title);
+    try t.expectEqualStrings("Copy", link_menu.slice()[1].title);
+    try t.expectEqualStrings(" ", link_menu.slice()[2].key);
+    try t.expectEqual(@as(usize, 0), link_menu.slice()[2].modifiers);
+    try t.expectEqualStrings("Open Link", link_menu.slice()[3].title);
+    try t.expectEqualStrings("o", link_menu.slice()[3].key);
+    try t.expectEqual(mac.command_modifier, link_menu.slice()[3].modifiers);
+    try t.expect(link_menu.slice()[3].enabled);
+    try t.expectEqualStrings("Show in Finder", link_menu.slice()[4].title);
+    try t.expect(!link_menu.slice()[4].enabled);
+
+    const open_out = sh.applyBoardMenu(link_entry, link_menu.choiceAt(3).?);
+    try t.expectEqual(shell_mod.WindowOp.hide, open_out.window);
+    try t.expectEqualStrings("https://example.com/docs", open_out.action.open);
+
+    // Reopen board and inspect deleted file vs existing file.
+    _ = sh.hotKey(.clipboard, false);
+    const gone_entry = sh.panel.board.list.visible[1];
+    const gone_menu = sh.boardMenuItems(arena.allocator(), gone_entry);
+    try t.expect(!gone_menu.slice()[3].enabled); // Open Link disabled
+    try t.expect(!gone_menu.slice()[4].enabled); // Show in Finder disabled for deleted file
+
+    const alive_entry = sh.panel.board.list.visible[2];
+    const alive_menu = sh.boardMenuItems(arena.allocator(), alive_entry);
+    try t.expect(!alive_menu.slice()[3].enabled); // Open Link disabled
+    try t.expect(alive_menu.slice()[4].enabled); // Show in Finder enabled for existing file
+
+    // Active filter updates Quick Look menu shortcut to ⌘Y.
+    sh.panel.field.set("alive");
+    const filtered_menu = sh.boardMenuItems(arena.allocator(), alive_entry);
+    try t.expectEqualStrings("y", filtered_menu.slice()[2].key);
+    try t.expectEqual(mac.command_modifier, filtered_menu.slice()[2].modifiers);
 }

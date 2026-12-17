@@ -72,6 +72,10 @@ pub const board_metrics = struct {
     pub const gutter_widths = [_]f32{ 10, 18, 26 };
     /// The plain text preview's line, as a multiple of its size plus leading.
     pub const body_line_height: f32 = type_size.body * 1.2 + space.text;
+    /// Vertical scroll step for Option-Up / Option-Down in the inspector.
+    pub const inspector_line_step: f32 = body_line_height * 3;
+    /// Vertical scroll step for Page Up / Page Down in the inspector.
+    pub const inspector_page_step: f32 = list_height - 2 * space.edge - body_line_height;
     pub const first_page_rows: usize = @as(usize, @intFromFloat(@ceil(list_height / metrics.row_height))) + margin_rows;
 };
 
@@ -92,6 +96,108 @@ pub fn shownHead(text: []const u8, lines: usize) []const u8 {
     return text[0..end];
 }
 
+/// Whether Return pastes into a target app or only copies to the pasteboard.
+pub const PasteReadiness = union(enum) {
+    /// Accessibility permission is granted and a target app is recorded.
+    direct: []const u8,
+    /// A target app is recorded, but Accessibility permission is missing.
+    needs_accessibility,
+    /// No external target app is recorded.
+    no_target,
+
+    pub fn isDirect(r: PasteReadiness) bool {
+        return r == .direct;
+    }
+
+    pub fn targetName(r: PasteReadiness) []const u8 {
+        return switch (r) {
+            .direct => |name| name,
+            .needs_accessibility, .no_target => "",
+        };
+    }
+
+    pub fn primaryLabel(r: PasteReadiness, arena: std.mem.Allocator) []const u8 {
+        return switch (r) {
+            .direct => |name| if (name.len > 0)
+                std.fmt.allocPrint(arena, "Paste to {s}", .{name}) catch "Paste"
+            else
+                "Paste",
+            .needs_accessibility, .no_target => "Copy",
+        };
+    }
+};
+
+/// Shared command identifiers for keyboard shortcuts, the footer, and the actions menu.
+pub const Command = enum {
+    primary,
+    copy,
+    enable_direct_paste,
+    preview,
+    open_link,
+    reveal,
+    toggle_pin,
+    delete,
+    actions,
+};
+
+/// Resolved capabilities for the selected clipboard entry and filter state.
+pub const Capabilities = struct {
+    paste_readiness: PasteReadiness = .no_target,
+    filter_empty: bool = true,
+    has_selection: bool = false,
+    can_preview: bool = false,
+    can_open_link: bool = false,
+    can_reveal: bool = false,
+    pinned: bool = false,
+
+    pub fn primaryLabel(caps: Capabilities, arena: std.mem.Allocator) []const u8 {
+        return caps.paste_readiness.primaryLabel(arena);
+    }
+
+    pub fn previewKeyLabel(caps: Capabilities) []const u8 {
+        return if (caps.filter_empty) "Space" else "⌘Y";
+    }
+
+    pub fn isEnabled(caps: Capabilities, cmd: Command) bool {
+        return switch (cmd) {
+            .primary, .copy, .toggle_pin, .delete, .actions => caps.has_selection,
+            .enable_direct_paste => caps.paste_readiness == .needs_accessibility,
+            .preview => caps.has_selection and caps.can_preview,
+            .open_link => caps.has_selection and caps.can_open_link,
+            .reveal => caps.has_selection and caps.can_reveal,
+        };
+    }
+};
+
+pub const max_menu_items = 7;
+
+pub const MenuSpec = struct {
+    pub const Item = struct {
+        command: Command,
+        title: []const u8,
+        key: []const u8 = "",
+        cmd_modifier: bool = false,
+        enabled: bool = true,
+        separator_before: bool = false,
+    };
+
+    items: [max_menu_items]Item = undefined,
+    len: usize = 0,
+
+    pub fn slice(m: *const MenuSpec) []const Item {
+        return m.items[0..m.len];
+    }
+
+    fn append(m: *MenuSpec, item: Item) void {
+        std.debug.assert(m.len < max_menu_items);
+        m.items[m.len] = item;
+        m.len += 1;
+    }
+};
+
+const page_up_key: u21 = 0xF72C;
+const page_down_key: u21 = 0xF72D;
+
 /// What the board asks of the shell. Pin and delete it does itself.
 pub const Action = union(enum) {
     paste: Entry,
@@ -109,13 +215,17 @@ pub const Board = struct {
     /// The selection's payload: a full image, a file's head.
     detail_arena: std.heap.ArenaAllocator,
     clock: clipboard.Clock = .wall_clock,
-    /// The app Return pastes into; empty when Return only copies.
-    paste_target: []const u8 = "",
+    /// Whether Return pastes directly into a target app or copies only.
+    paste_readiness: PasteReadiness = .no_target,
     detail_id: ?i64 = null,
     detail_at: f64 = 0,
     detail_passing: bool = false,
     detail_loaded: bool = false,
     payload: clipboard.Payload = .none,
+    /// Entry ID currently shown in the inspector; changing it resets scroll to 0.
+    inspected_id: ?i64 = null,
+    /// Queued vertical scroll delta from keyboard shortcuts, applied in `inspector`.
+    inspector_scroll_delta: f32 = 0,
     /// What the inspector found for the entry `facts_id` names.
     facts: clipboard.Facts = .{},
     facts_id: ?i64 = null,
@@ -165,6 +275,8 @@ pub const Board = struct {
         b.answered_changes = null;
         b.total_counts = null;
         b.truncated = false;
+        b.inspected_id = null;
+        b.inspector_scroll_delta = 0;
         b.releaseDetail();
         b.thumbnails.clearAndFree(b.thumb_arena.child_allocator);
         _ = b.thumb_arena.reset(.free_all);
@@ -316,12 +428,92 @@ pub const Board = struct {
 
     /// What Return does, for the footer chip and the actions menu.
     pub fn pasteLabel(b: *const Board, arena: std.mem.Allocator) []const u8 {
-        if (b.paste_target.len == 0) return "Copy";
-        return std.fmt.allocPrint(arena, "Paste to {s}", .{b.paste_target}) catch "Paste";
+        return b.paste_readiness.primaryLabel(arena);
     }
 
     pub fn previewable(b: *Board, e: *const Entry) bool {
         return b.factsOf(e).previewable;
+    }
+
+    pub fn capabilities(b: *Board, entry: ?*const Entry, filter_empty: bool) Capabilities {
+        const e = entry orelse return .{
+            .paste_readiness = b.paste_readiness,
+            .filter_empty = filter_empty,
+        };
+        const f = b.factsOf(e);
+        return .{
+            .paste_readiness = b.paste_readiness,
+            .filter_empty = filter_empty,
+            .has_selection = true,
+            .can_preview = f.previewable,
+            .can_open_link = e.linkUrl() != null,
+            .can_reveal = e.filePath() != null and f.exists,
+            .pinned = e.pinned_at != null,
+        };
+    }
+
+    pub fn menuSpec(b: *Board, arena: std.mem.Allocator, e: *const Entry, filter_empty: bool) MenuSpec {
+        const caps = b.capabilities(e, filter_empty);
+        var menu: MenuSpec = .{};
+        menu.append(.{
+            .command = .primary,
+            .title = caps.primaryLabel(arena),
+            .key = "\r",
+            .enabled = caps.isEnabled(.primary),
+        });
+        switch (caps.paste_readiness) {
+            .direct => menu.append(.{
+                .command = .copy,
+                .title = "Copy",
+                .key = "c",
+                .cmd_modifier = true,
+                .enabled = caps.isEnabled(.copy),
+            }),
+            .needs_accessibility => menu.append(.{
+                .command = .enable_direct_paste,
+                .title = "Enable Direct Paste",
+                .enabled = caps.isEnabled(.enable_direct_paste),
+            }),
+            .no_target => {},
+        }
+        menu.append(.{
+            .command = .preview,
+            .title = "Quick Look",
+            .key = if (caps.filter_empty) " " else "y",
+            .cmd_modifier = !caps.filter_empty,
+            .enabled = caps.isEnabled(.preview),
+            .separator_before = true,
+        });
+        menu.append(.{
+            .command = .open_link,
+            .title = "Open Link",
+            .key = "o",
+            .cmd_modifier = true,
+            .enabled = caps.isEnabled(.open_link),
+        });
+        menu.append(.{
+            .command = .reveal,
+            .title = "Show in Finder",
+            .key = "r",
+            .cmd_modifier = true,
+            .enabled = caps.isEnabled(.reveal),
+        });
+        menu.append(.{
+            .command = .toggle_pin,
+            .title = if (caps.pinned) "Unpin" else "Pin",
+            .key = ".",
+            .cmd_modifier = true,
+            .enabled = caps.isEnabled(.toggle_pin),
+            .separator_before = true,
+        });
+        menu.append(.{
+            .command = .delete,
+            .title = "Delete",
+            .key = "d",
+            .cmd_modifier = true,
+            .enabled = caps.isEnabled(.delete),
+        });
+        return menu;
     }
 
     pub fn togglePin(b: *Board) void {
@@ -409,6 +601,11 @@ pub const Board = struct {
         return b.facts;
     }
 
+    fn scrollInspector(b: *Board, c: *ui.Context, delta: f32) void {
+        b.inspector_scroll_delta += delta;
+        c.changed = true;
+    }
+
     pub fn keys(b: *Board, c: *ui.Context, field_empty: bool) ?Action {
         const S = ui.Shortcut;
         if (b.hasPartialRows()) {
@@ -421,18 +618,44 @@ pub const Board = struct {
         _ = chrome.listKeys(c, &b.list, &Filter.options);
         if (b.hasPartialRows() and b.list.filter != .all) b.ensureFullRows();
         const e = b.list.selection() orelse return null;
-        if (c.shortcut(.{ .key = 'o', .cmd = true })) {
-            if (e.linkUrl()) |u| return .{ .open = u };
+        const caps = b.capabilities(&e, field_empty);
+
+        const in = c.input;
+        const no_mods = !in.cmd and !in.alt and !in.ctrl and !in.shift;
+        if (c.shortcut(.{ .key = S.up, .alt = true }) or (in.key == .up and in.alt and !in.cmd and !in.ctrl and !in.shift)) {
+            b.scrollInspector(c, -board_metrics.inspector_line_step);
+            return null;
         }
-        if (c.shortcut(.{ .key = S.enter, .cmd = true }) or c.shortcut(.{ .key = 'r', .cmd = true })) {
-            if (e.filePath()) |p| return .{ .reveal = p };
+        if (c.shortcut(.{ .key = S.down, .alt = true }) or (in.key == .down and in.alt and !in.cmd and !in.ctrl and !in.shift)) {
+            b.scrollInspector(c, board_metrics.inspector_line_step);
+            return null;
+        }
+        if (c.shortcut(.{ .key = page_up_key }) or (in.key == .page_up and no_mods)) {
+            b.scrollInspector(c, -board_metrics.inspector_page_step);
+            return null;
+        }
+        if (c.shortcut(.{ .key = page_down_key }) or (in.key == .page_down and no_mods)) {
+            b.scrollInspector(c, board_metrics.inspector_page_step);
+            return null;
+        }
+
+        if (caps.isEnabled(.open_link) and c.shortcut(.{ .key = 'o', .cmd = true })) {
+            return .{ .open = e.linkUrl().? };
+        }
+        if (caps.isEnabled(.reveal) and (c.shortcut(.{ .key = S.enter, .cmd = true }) or c.shortcut(.{ .key = 'r', .cmd = true }))) {
+            return .{ .reveal = e.filePath().? };
         }
         if (c.shortcut(.{ .key = S.enter, .alt = true }) or c.shortcut(.{ .key = 'c', .cmd = true })) return .{ .copy = e };
         if (c.shortcut(.{ .key = '.', .cmd = true })) b.togglePin();
-        if (c.shortcut(.{ .key = 'd', .cmd = true })) b.delete();
+        if (c.shortcut(.{ .key = 'd', .cmd = true }) or
+            c.shortcut(.{ .key = chrome.backspace, .cmd = true }) or
+            (in.key == .backspace and in.cmd and !in.alt and !in.ctrl and !in.shift))
+        {
+            b.delete();
+        }
         if (c.shortcut(.{ .key = 'k', .cmd = true })) return .{ .actions = e };
-        if (c.shortcut(.{ .key = 'y', .cmd = true }) and b.previewable(&e)) return .{ .preview = e };
-        if (field_empty and c.shortcut(.{ .key = ' ' }) and b.previewable(&e)) return .{ .preview = e };
+        if (caps.isEnabled(.preview) and c.shortcut(.{ .key = 'y', .cmd = true })) return .{ .preview = e };
+        if (field_empty and caps.isEnabled(.preview) and c.shortcut(.{ .key = ' ' })) return .{ .preview = e };
         return null;
     }
 
@@ -443,6 +666,8 @@ pub const Board = struct {
         defer well.end();
         b.filterBar(c);
         if (b.list.visible.len == 0) {
+            b.inspected_id = null;
+            b.inspector_scroll_delta = 0;
             chrome.emptyState(c, m.content_height, b.emptyMessage(c, host.query));
             return null;
         }
@@ -454,7 +679,7 @@ pub const Board = struct {
             chrome.divider(c, .down);
             b.inspector(c, host);
         }
-        if (b.footer(c)) |a| asked = a;
+        if (b.footer(c, host.query.len == 0)) |a| asked = a;
         return asked;
     }
 
@@ -599,11 +824,34 @@ pub const Board = struct {
         const th = c.theme;
         const pane = ui.div(c).column().grow().hFull().bg(th.text.alpha(fill.inspector)).scrollY().p(space.edge).gap(space.edge);
         defer pane.end();
-        chrome.boundOverscroll(c, pane.id());
+        const pane_id = pane.id();
+        chrome.boundOverscroll(c, pane_id);
         const e = b.list.selection() orelse {
+            if (b.inspected_id != null) {
+                b.inspected_id = null;
+                b.inspector_scroll_delta = 0;
+                c.setScroll(pane_id, .y, 0);
+                if (c.overscroll.getPtr(pane_id)) |ov| ov.* = 0;
+            }
             ui.text(c, "Select an entry", .{ .size = type_size.empty_state, .weight = .medium, .color = chrome.tone(th).tertiary });
             return;
         };
+        if (b.inspected_id != e.id) {
+            b.inspected_id = e.id;
+            b.inspector_scroll_delta = 0;
+            c.setScroll(pane_id, .y, 0);
+            if (c.overscroll.getPtr(pane_id)) |ov| ov.* = 0;
+        } else if (b.inspector_scroll_delta != 0) {
+            const cur = c.scroll.get(pane_id) orelse 0;
+            const target = cur + b.inspector_scroll_delta;
+            const next = if (c.scroll_max.get(pane_id)) |max_scroll|
+                std.math.clamp(target, 0, max_scroll)
+            else
+                @max(0, target);
+            b.inspector_scroll_delta = 0;
+            c.setScroll(pane_id, .y, next);
+            if (c.overscroll.getPtr(pane_id)) |ov| ov.* = 0;
+        }
         b.loadDetail(c, &e);
         b.preview(c, host, &e);
         chrome.divider(c, .across);
@@ -728,16 +976,16 @@ pub const Board = struct {
         if (e.filePath()) |path| infoRow(c, "Path", path);
     }
 
-    fn footer(b: *Board, c: *ui.Context) ?Action {
+    fn footer(b: *Board, c: *ui.Context, filter_empty: bool) ?Action {
         const n = b.totalVisibleCount();
         const bar = chrome.footerBar(c, c.print("{d} {s}", .{ n, if (n == 1) "entry" else "entries" }));
         defer bar.end();
         const e = b.list.selection();
+        const caps = b.capabilities(if (e) |*x| x else null, filter_empty);
         var asked: ?Action = null;
-        if (chrome.footerChip(c, b.pasteLabel(c.arena.allocator()), "↵", e != null)) asked = .{ .paste = e.? };
-        const can_preview = if (e) |*x| b.previewable(x) else false;
-        if (chrome.footerChip(c, "Preview", "Space", can_preview)) asked = .{ .preview = e.? };
-        if (chrome.footerChip(c, "Actions", "⌘K", e != null)) asked = .{ .actions = e.? };
+        if (chrome.footerChip(c, caps.primaryLabel(c.arena.allocator()), "↵", caps.isEnabled(.primary))) asked = .{ .paste = e.? };
+        if (chrome.footerChip(c, "Preview", caps.previewKeyLabel(), caps.isEnabled(.preview))) asked = .{ .preview = e.? };
+        if (chrome.footerChip(c, "Actions", "⌘K", caps.isEnabled(.actions))) asked = .{ .actions = e.? };
         return asked;
     }
 };

@@ -46,7 +46,7 @@ pub fn render(p: anytype, c: *ui.Context) void {
 /// Return on the board pastes; Space on an empty filter triggers Quick Look.
 fn boardField(p: anytype, r: anytype) void {
     if (r.changed) {
-        if (std.mem.eql(u8, p.field.text(), " ")) if (p.board.list.selection()) |e| if (p.board.previewable(&e)) {
+        if (std.mem.eql(u8, p.field.text(), " ")) if (p.board.list.selection()) |e| if (p.board.capabilities(&e, true).isEnabled(.preview)) {
             p.field.clear();
             return p.ask(.{ .clipboard = .{ .preview = e } });
         };
