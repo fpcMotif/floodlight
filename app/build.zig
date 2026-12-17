@@ -70,13 +70,6 @@ pub fn build(b: *std.Build) void {
         "--identifier",
         "com.nanospot.app",
     });
-    const ad_hoc_requirement_naming_bundle_not_cdhash: []const []const u8 = &.{
-        "--requirements",
-        "=designated => identifier \"com.nanospot.app\"",
-    };
-    if (std.mem.eql(u8, identity, "-")) {
-        sign.addArgs(ad_hoc_requirement_naming_bundle_not_cdhash);
-    }
     sign.addDirectoryArg(b.graph.path(.install_prefix, "Nanospot.app"));
     sign.step.dependOn(&install_bundle.step);
     sign.has_side_effects = true;

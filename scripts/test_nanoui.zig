@@ -1,8 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const expected_req = "designated => identifier \"com.nanospot.app\"";
-
 pub fn main(init: std.process.Init) !void {
     const gpa = std.heap.smp_allocator;
     const arena = init.arena.allocator();
@@ -48,6 +46,7 @@ fn verifyCodesign(
 ) !void {
     assert(cwd.len > 0);
     assert(bundle_path.len > 0);
+    try runStep(io, cwd, &.{ "codesign", "--verify", "--deep", "--strict", bundle_path });
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ "codesign", "-d", "-r-", bundle_path },
         .cwd = .{ .path = cwd },
@@ -56,15 +55,36 @@ fn verifyCodesign(
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
 
-    const has_in_out = std.mem.indexOf(u8, res.stdout, expected_req) != null;
-    const has_in_err = std.mem.indexOf(u8, res.stderr, expected_req) != null;
-    if (!res.term.success() or (!has_in_out and !has_in_err)) {
+    const designated = findLineStarting(res.stdout, "designated => ") orelse
+        findLineStarting(res.stderr, "designated => ");
+    if (!res.term.success() or designated == null or !hasCryptographicRequirement(designated.?)) {
         std.debug.print(
-            "test-nanoui: bundle designated requirement must name com.nanospot.app:\n{s}{s}",
+            "test-nanoui: bundle designated requirement must include a cryptographic anchor (cdhash, certificate leaf, or anchor):\n{s}{s}",
             .{ res.stdout, res.stderr },
         );
         std.process.exit(1);
     }
+}
+
+fn findLineStarting(text: []const u8, prefix: []const u8) ?[]const u8 {
+    assert(prefix.len > 0);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var count: u32 = 0;
+    while (count < 4096) : (count += 1) {
+        const raw = it.next() orelse break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, prefix)) return line;
+    }
+    assert(count <= 4096);
+    return null;
+}
+
+fn hasCryptographicRequirement(designated: []const u8) bool {
+    if (!std.mem.startsWith(u8, designated, "designated => ")) return false;
+    const expr = designated["designated => ".len..];
+    return std.mem.indexOf(u8, expr, "cdhash") != null or
+        std.mem.indexOf(u8, expr, "certificate leaf") != null or
+        std.mem.indexOf(u8, expr, "anchor ") != null;
 }
 
 fn verifyNonEmptyFile(io: std.Io, path: []const u8) !void {
@@ -85,4 +105,33 @@ fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
     errdefer child.kill(io);
     const term = try child.wait(io);
     if (!term.success()) std.process.exit(1);
+}
+
+test "hasCryptographicRequirement enforces cryptographic anchor" {
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+    ));
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\" and certificate leaf = H\"deadbeef\"",
+    ));
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\" and anchor apple generic and certificate leaf[subject.OU] = TEAMID",
+    ));
+    try std.testing.expect(!hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\"",
+    ));
+    try std.testing.expect(!hasCryptographicRequirement(
+        "# designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+    ));
+}
+
+test "findLineStarting locates designated requirement line" {
+    const sample =
+        "Executable=/tmp/Nanospot.app/Contents/MacOS/nanospot\n" ++
+        "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"\n";
+    try std.testing.expectEqualStrings(
+        "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+        findLineStarting(sample, "designated => ").?,
+    );
+    try std.testing.expect(findLineStarting("# designated => cdhash H\"00\"\n", "designated => ") == null);
 }

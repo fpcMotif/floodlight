@@ -4,11 +4,11 @@ const assert = std.debug.assert;
 const lsregister_bin =
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/" ++
     "LaunchServices.framework/Support/lsregister";
-const expected_req = "designated => identifier \"com.nanospot.app\"";
 
 const Options = struct {
     zig_bin: []const u8 = "zig",
     dest: []const u8 = "/Applications/Nanospot.app",
+    sign_identity: ?[]const u8 = null,
     prune_stale: bool = false,
     require_index: bool = false,
 };
@@ -30,7 +30,12 @@ pub fn main(init: std.process.Init) !void {
     const src_bundle = try std.fs.path.join(arena, &.{ app_dir, "zig-out/Nanospot.app" });
 
     std.Io.Dir.cwd().deleteTree(init.io, src_bundle) catch {};
-    try runStep(init.io, app_dir, &.{ opts.zig_bin, "build", "bundle", "--release" });
+    if (opts.sign_identity) |identity| {
+        const sign_arg = try std.fmt.allocPrint(arena, "-Dsign-identity={s}", .{identity});
+        try runStep(init.io, app_dir, &.{ opts.zig_bin, "build", "bundle", "--release", sign_arg });
+    } else {
+        try runStep(init.io, app_dir, &.{ opts.zig_bin, "build", "bundle", "--release" });
+    }
     if (!pathExists(src_bundle)) {
         std.debug.print("install-app: built bundle missing at {s}\n", .{src_bundle});
         std.process.exit(1);
@@ -49,8 +54,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn parseArgs(args: []const [:0]const u8, env: *const std.process.Environ.Map) Options {
+    const env_sign_identity = env.get("NANOSPOT_SIGN_IDENTITY");
     var opts: Options = .{
         .dest = env.get("NANOSPOT_INSTALL_DEST") orelse "/Applications/Nanospot.app",
+        .sign_identity = if (env_sign_identity) |id| if (id.len > 0) id else null else null,
         .require_index = std.mem.eql(u8, env.get("NANOSPOT_REQUIRE_FILE_INDEX") orelse "0", "1"),
     };
     var i: usize = 1;
@@ -70,6 +77,25 @@ fn parseArgs(args: []const [:0]const u8, env: *const std.process.Environ.Map) Op
             opts.dest = args[i];
         } else if (std.mem.startsWith(u8, arg, "--dest=")) {
             opts.dest = arg["--dest=".len..];
+        } else if (std.mem.eql(u8, arg, "--sign-identity")) {
+            if (i + 1 >= args.len) {
+                std.debug.print("install-app: --sign-identity requires an argument\n", .{});
+                std.process.exit(2);
+            }
+            i += 1;
+            const id: []const u8 = args[i];
+            if (id.len == 0) {
+                std.debug.print("install-app: --sign-identity must not be empty\n", .{});
+                std.process.exit(2);
+            }
+            opts.sign_identity = id;
+        } else if (std.mem.startsWith(u8, arg, "--sign-identity=")) {
+            const id = arg["--sign-identity=".len..];
+            if (id.len == 0) {
+                std.debug.print("install-app: --sign-identity must not be empty\n", .{});
+                std.process.exit(2);
+            }
+            opts.sign_identity = id;
         } else if (std.mem.eql(u8, arg, "--prune-stale")) {
             opts.prune_stale = true;
         } else if (std.mem.eql(u8, arg, "--require-index")) {
@@ -89,10 +115,11 @@ fn parseArgs(args: []const [:0]const u8, env: *const std.process.Environ.Map) Op
 
 fn printUsage() void {
     std.debug.print(
-        "usage: install-app [--dest PATH] [--prune-stale] [--require-index]\n" ++
-            "  --dest PATH      Install destination (default: /Applications/Nanospot.app)\n" ++
-            "  --prune-stale    Unregister stale LaunchServices records for deleted builds\n" ++
-            "  --require-index  Exit non-zero if names.flix is missing\n",
+        "usage: install-app [--dest PATH] [--sign-identity ID] [--prune-stale] [--require-index]\n" ++
+            "  --dest PATH         Install destination (default: /Applications/Nanospot.app)\n" ++
+            "  --sign-identity ID  codesign identity (or set NANOSPOT_SIGN_IDENTITY)\n" ++
+            "  --prune-stale       Unregister stale LaunchServices records for deleted builds\n" ++
+            "  --require-index     Exit non-zero if names.flix is missing\n",
         .{},
     );
 }
@@ -195,6 +222,15 @@ fn verifyInstalledBundle(
     const req_text = try std.mem.concat(gpa, u8, &.{ req.stdout, req.stderr });
     defer gpa.free(req_text);
 
+    if (!dv.term.success()) {
+        std.debug.print("install-app: codesign -dv failed:\n{s}", .{dv_text});
+        std.process.exit(1);
+    }
+    if (!req.term.success()) {
+        std.debug.print("install-app: codesign -d -r- failed:\n{s}", .{req_text});
+        std.process.exit(1);
+    }
+
     const bundle_id = findPrefixedLine(dv_text, "Identifier=") orelse "<missing>";
     const designated = findLineStarting(req_text, "designated => ") orelse "<missing>";
     try out.print("Installed: {s}\n", .{dest});
@@ -205,13 +241,21 @@ fn verifyInstalledBundle(
         std.debug.print("install-app: unexpected bundle identifier: {s}\n", .{bundle_id});
         std.process.exit(1);
     }
-    if (std.mem.indexOf(u8, req_text, expected_req) == null) {
+    if (!hasCryptographicRequirement(designated)) {
         std.debug.print(
-            "install-app: designated requirement must name com.nanospot.app:\n{s}",
+            "install-app: designated requirement must include a cryptographic anchor (cdhash, certificate leaf, or anchor):\n{s}",
             .{req_text},
         );
         std.process.exit(1);
     }
+}
+
+fn hasCryptographicRequirement(designated: []const u8) bool {
+    if (!std.mem.startsWith(u8, designated, "designated => ")) return false;
+    const expr = designated["designated => ".len..];
+    return std.mem.indexOf(u8, expr, "cdhash") != null or
+        std.mem.indexOf(u8, expr, "certificate leaf") != null or
+        std.mem.indexOf(u8, expr, "anchor ") != null;
 }
 
 fn verifySingleExecutable(io: std.Io, macos_dir: []const u8) !void {
@@ -400,4 +444,48 @@ fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
     errdefer child.kill(io);
     const term = try child.wait(io);
     if (!term.success()) std.process.exit(1);
+}
+
+test "hasCryptographicRequirement accepts cdhash and certificate anchors and rejects bare identifier" {
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+    ));
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\" and certificate leaf = H\"deadbeef\"",
+    ));
+    try std.testing.expect(hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[subject.OU] = TEAMID",
+    ));
+    try std.testing.expect(!hasCryptographicRequirement(
+        "designated => identifier \"com.nanospot.app\"",
+    ));
+    try std.testing.expect(!hasCryptographicRequirement(
+        "# designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"",
+    ));
+    try std.testing.expect(!hasCryptographicRequirement("<missing>"));
+}
+
+test "parseArgs handles NANOSPOT_SIGN_IDENTITY and --sign-identity" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+
+    const default_args = [_][:0]const u8{"install-app"};
+    const default_opts = parseArgs(&default_args, &env);
+    try std.testing.expect(default_opts.sign_identity == null);
+
+    try env.put("NANOSPOT_SIGN_IDENTITY", "");
+    const empty_env_opts = parseArgs(&default_args, &env);
+    try std.testing.expect(empty_env_opts.sign_identity == null);
+
+    try env.put("NANOSPOT_SIGN_IDENTITY", "Nanospot Local");
+    const env_opts = parseArgs(&default_args, &env);
+    try std.testing.expectEqualStrings("Nanospot Local", env_opts.sign_identity.?);
+
+    const flag_args = [_][:0]const u8{ "install-app", "zig", "--sign-identity", "Developer ID Application: Test" };
+    const flag_opts = parseArgs(&flag_args, &env);
+    try std.testing.expectEqualStrings("Developer ID Application: Test", flag_opts.sign_identity.?);
+
+    const eq_args = [_][:0]const u8{ "install-app", "--sign-identity=Local Cert" };
+    const eq_opts = parseArgs(&eq_args, &env);
+    try std.testing.expectEqualStrings("Local Cert", eq_opts.sign_identity.?);
 }
