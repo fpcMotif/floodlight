@@ -554,7 +554,7 @@ pub fn previewFileIn(gpa: std.mem.Allocator, root: []const u8, id: i64, png: []c
     const name_z = std.fmt.bufPrintSentinel(&name_buf, "preview-{d}-{s}.png", .{ id, &hex }, 0) catch return null;
 
     if (!writePreviewFileAt(dir_fd, name_z, png)) return null;
-    return std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir_z, name_z }, 0) catch {
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_z, name_z }) catch {
         _ = std.c.unlinkat(dir_fd, name_z, 0);
         return null;
     };
