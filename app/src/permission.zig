@@ -28,23 +28,73 @@ pub const Rect = struct {
     }
 };
 
-pub const panel_w: f64 = 380;
-pub const panel_h: f64 = 110;
+pub const Screen = struct {
+    frame: Rect,
+    visible: Rect,
+};
 
-/// Under System Settings' window when it is on screen, else under the
-/// panel that started the flow, else low on the screen; always inside it.
+pub const panel_w: f64 = 380;
+pub const panel_h: f64 = 128;
+pub const anchor_gap: f64 = 12;
+const screen_margin_x: f64 = 12;
+const screen_margin_y: f64 = 8;
+
+/// The visible frame of the display containing `rect` (largest overlap, or
+/// center match), or null if no display overlaps `rect`.
+pub fn screenContaining(rect: Rect, screens: []const Screen) ?Rect {
+    var best: ?Rect = null;
+    var best_area: f64 = 0;
+    const cx = rect.x + rect.w / 2;
+    const cy = rect.y + rect.h / 2;
+    for (screens) |s| {
+        const x0 = @max(rect.x, s.frame.x);
+        const y0 = @max(rect.y, s.frame.y);
+        const x1 = @min(rect.x + rect.w, s.frame.x + s.frame.w);
+        const y1 = @min(rect.y + rect.h, s.frame.y + s.frame.h);
+        const area = @max(0.0, x1 - x0) * @max(0.0, y1 - y0);
+        if (area > best_area) {
+            best_area = area;
+            best = s.visible;
+        } else if (best == null and cx >= s.frame.x and cx < s.frame.x + s.frame.w and cy >= s.frame.y and cy < s.frame.y + s.frame.h) {
+            best = s.visible;
+        }
+    }
+    return best;
+}
+
+fn anchorY(ref: Rect, screen: Rect) f64 {
+    const min_y = screen.y + screen_margin_y;
+    const max_y = @max(min_y, screen.y + screen.h - panel_h - screen_margin_y);
+    const below = ref.y - panel_h - anchor_gap;
+    if (below >= min_y) return std.math.clamp(below, min_y, max_y);
+    const above = ref.y + ref.h + anchor_gap;
+    if (above <= max_y) return @max(min_y, above);
+    const space_below = ref.y - screen.y;
+    const space_above = (screen.y + screen.h) - (ref.y + ref.h);
+    return std.math.clamp(if (space_above >= space_below) above else below, min_y, max_y);
+}
+
+/// Below System Settings' window with a positive gap (flipping above when
+/// bottom room is insufficient), else anchored to the parent panel, else low
+/// on the screen; always clamped inside `screen`.
 pub fn anchorFrame(target: ?Rect, parent: ?Rect, screen: Rect) Rect {
-    const r: Rect = if (target) |t|
-        .{ .x = t.midX() - panel_w / 2, .y = t.y - panel_h + 20, .w = panel_w, .h = panel_h }
-    else if (parent) |p|
-        .{ .x = p.midX() - panel_w / 2, .y = p.y - panel_h + 16, .w = panel_w, .h = panel_h }
-    else
-        .{ .x = screen.midX() - panel_w / 2, .y = screen.y + 80, .w = panel_w, .h = panel_h };
+    const min_x = screen.x + screen_margin_x;
+    const max_x = @max(min_x, screen.x + screen.w - panel_w - screen_margin_x);
+    const min_y = screen.y + screen_margin_y;
+    const max_y = @max(min_y, screen.y + screen.h - panel_h - screen_margin_y);
+    if (target orelse parent) |ref| {
+        return .{
+            .x = std.math.clamp(ref.midX() - panel_w / 2, min_x, max_x),
+            .y = anchorY(ref, screen),
+            .w = panel_w,
+            .h = panel_h,
+        };
+    }
     return .{
-        .x = std.math.clamp(r.x, screen.x + 12, screen.x + screen.w - r.w - 12),
-        .y = std.math.clamp(r.y, screen.y + 8, screen.y + screen.h - r.h - 8),
-        .w = r.w,
-        .h = r.h,
+        .x = std.math.clamp(screen.midX() - panel_w / 2, min_x, max_x),
+        .y = std.math.clamp(screen.y + 80, min_y, max_y),
+        .w = panel_w,
+        .h = panel_h,
     };
 }
 
@@ -94,6 +144,7 @@ pub const Outcome = struct {
     poll_ms: ?u32 = null,
     linger_ms: ?u32 = null,
     rebuild_index: bool = false,
+    open_search: bool = false,
 };
 
 pub fn noOp(_: ?*anyopaque) void {}
@@ -110,6 +161,8 @@ pub const Grant = struct {
     ctx: ?*anyopaque = null,
     /// Where the app card was laid out last frame; the window puts its native drag source there.
     card: ?ui.Rect = null,
+    card_hovered: bool = false,
+    card_pressed: bool = false,
 
     polls: u32 = 0,
     visible: bool = false,
@@ -121,6 +174,13 @@ pub const Grant = struct {
 
     pub fn view(g: *Grant) ui.View {
         return .init(g, draw);
+    }
+
+    pub fn setCardPointer(g: *Grant, hovered: bool, pressed: bool) bool {
+        if (g.card_hovered == hovered and g.card_pressed == pressed) return false;
+        g.card_hovered = hovered;
+        g.card_pressed = pressed;
+        return true;
     }
 
     pub fn isGuiding(g: *const Grant) bool {
@@ -141,6 +201,8 @@ pub const Grant = struct {
         g.close_requested = false;
         g.card = null;
         g.placed_card = null;
+        g.card_hovered = false;
+        g.card_pressed = false;
         var out: Outcome = .{ .rebuild_index = true };
         if (g.visible) {
             out.window = .redraw;
@@ -158,6 +220,8 @@ pub const Grant = struct {
         g.placed_frame = null;
         g.card = null;
         g.placed_card = null;
+        g.card_hovered = false;
+        g.card_pressed = false;
         return .{ .window = .hide, .drag = .clear };
     }
 
@@ -242,7 +306,12 @@ pub const Grant = struct {
 
     pub fn lingerTimedOut(g: *Grant) Outcome {
         g.lingering = false;
-        return if (g.phase == .granted and g.visible) g.hidePanel() else .{};
+        if (g.phase == .granted and g.visible) {
+            var out = g.hidePanel();
+            out.open_search = true;
+            return out;
+        }
+        return .{};
     }
 
     pub fn applyPending(g: *Grant) Outcome {
@@ -265,6 +334,10 @@ pub const Grant = struct {
         const before = g.card;
         const was_close = g.close_requested;
         defer if (!std.meta.eql(before, g.card) or g.close_requested != was_close) g.on_request(g.ctx);
+        const S = ui.Shortcut;
+        if ((g.phase == .guiding or g.phase == .granted) and (c.shortcut(.{ .key = S.escape }) or c.shortcut(.{ .key = 'w', .cmd = true }))) {
+            g.close_requested = true;
+        }
         if (g.phase != .guiding) g.card = null;
         // The window's glass slab is the material; this only draws its rim.
         const root = ui.div(c).column().sizeFull().px(space.edge).py(space.gap).gap(space.pad).rounded(metrics.radius).border(chrome.outline(th));
@@ -291,15 +364,25 @@ pub const Grant = struct {
             ui.spacer(c);
             const close = ui.div(c).w(metrics.close_hit_size).h(metrics.close_hit_size).center().roundedFull().control();
             const it = c.interact(close.index, .{});
+            c.addA11y(close.index, .button, "Close", "", false, true);
             _ = close.bg(th.muted.alpha(chrome.pointerAlpha(0, it)));
             ui.icon(c, "xmark", .{ .size = type_size.micro, .weight = .bold, .color = tone.secondary });
-            if (close.clicked()) g.close_requested = true;
+            if (it.clicked) {
+                c.changed = true;
+                g.close_requested = true;
+            }
             close.end();
         }
         {
-            const card = ui.div(c).row().wFull().h(metrics.card_height).px(space.gap).gap(space.pad).itemsCenter().rounded(metrics.card_radius).bg(th.muted.alpha(chrome.fill.card));
+            const card = ui.div(c).row().wFull().h(metrics.card_height).px(space.gap).gap(space.pad).itemsCenter().rounded(metrics.card_radius).control();
             defer card.end();
-            g.card = card.interaction().rect;
+            const card_it = card.interaction();
+            const hovered = g.card_hovered or card_it.hovered;
+            const pressed = g.card_pressed or card_it.pressed;
+            const card_alpha = chrome.fill.card + if (pressed) chrome.press_alpha_step else if (hovered) chrome.hover_alpha_step else 0;
+            _ = card.bg(th.muted.alpha(card_alpha));
+            if (hovered or pressed) _ = card.border(chrome.outline(th)).borderW(chrome.metrics.hairline);
+            g.card = card_it.rect;
             if (g.icon_png) |png| {
                 _ = ui.image(c, .{ .key = "app-icon", .bytes = png, .max_width = metrics.app_icon_size, .max_height = metrics.app_icon_size, .radius = space.snug });
             } else ui.icon(c, "app.fill", .{ .size = metrics.app_symbol_size, .color = blue });

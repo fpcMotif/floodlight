@@ -157,6 +157,7 @@ const AppShell = struct {
         }
         if (out.redraw) s.panel_window.redraw();
         if (out.open_settings) s.showSettings();
+        if (out.open_full_disk_access) s.applyGrant(s.grant.begin(mac.fullDiskAccessGranted()));
     }
 
     fn showSettings(s: *AppShell) void {
@@ -566,10 +567,20 @@ const AppShell = struct {
             return null;
         };
         if (mac.installSlab(w, permission.metrics.radius, .floating, .regular)) |guide_host| {
-            s.drag = mac.FileDragSource.create(guide_host, mac.bundlePath());
+            s.drag = mac.FileDragSource.create(guide_host, mac.bundlePath(), .{
+                .ctx = s,
+                .on_pointer = onDragPointer,
+            });
         }
         s.guide_window = w;
         return w;
+    }
+
+    fn onDragPointer(ctx: ?*anyopaque, hovered: bool, pressed: bool) void {
+        const s: *AppShell = @ptrCast(@alignCast(ctx));
+        if (s.grant.setCardPointer(hovered, pressed)) {
+            if (s.guide_window) |gw| gw.redraw();
+        }
     }
 
     fn applyGrant(s: *AppShell, out: permission.Outcome) void {
@@ -591,14 +602,21 @@ const AppShell = struct {
         if (out.poll_ms) |ms| nanoui.App.after(ms, s, grantPoll);
         if (out.linger_ms) |ms| nanoui.App.after(ms, s, grantLinger);
         if (out.rebuild_index) s.apply(s.shell.rebuildIndex());
+        if (out.open_search) s.apply(s.shell.grantCompleted());
     }
 
     fn grantAnchors(ctx: ?*anyopaque) permission.Anchors {
         const s: *AppShell = @ptrCast(@alignCast(ctx));
+        const settings = mac.systemSettingsWindow();
+        const parent = if (s.panel_window.isVisible()) mac.frameOf(s.panel_window) else null;
+        const screen = if (settings orelse parent) |ref|
+            mac.screenVisibleFrameFor(ref)
+        else
+            mac.mainScreenVisibleFrame();
         return .{
-            .settings = mac.systemSettingsWindow(),
-            .parent = if (s.panel_window.isVisible()) mac.frameOf(s.panel_window) else null,
-            .screen = mac.mainScreenVisibleFrame(),
+            .settings = settings,
+            .parent = parent,
+            .screen = screen,
         };
     }
 

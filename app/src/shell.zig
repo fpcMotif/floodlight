@@ -126,6 +126,7 @@ pub const Outcome = struct {
     /// Owned by `Shell.menu_arena` until the next `⌘K` menu opens or `Shell.deinit`.
     actions_menu: ?clipboard.Entry = null,
     open_settings: bool = false,
+    open_full_disk_access: bool = false,
 };
 
 pub const FrameOutcome = struct {
@@ -411,6 +412,17 @@ pub const Shell = struct {
         return out;
     }
 
+    pub fn grantCompleted(s: *Shell) Outcome {
+        var out: Outcome = .{};
+        const prev = s.active_out;
+        s.active_out = &out;
+        defer s.active_out = prev;
+
+        s.presence.grantCompleted();
+        if (!s.isHidden()) out.redraw = true;
+        return out;
+    }
+
     pub fn focusLost(s: *Shell, quick_look_open: bool) Outcome {
         var out: Outcome = .{};
         const prev = s.active_out;
@@ -463,6 +475,7 @@ pub const Shell = struct {
                 .copy => |row| s.host.copy(s.host.ctx, row.path),
                 .hide, .show_search => {},
                 .settings => out.open_settings = true,
+                .full_disk_access => out.open_full_disk_access = true,
                 .clipboard => |b| s.applyBoardAction(b, &out),
             }
             s.presence.settle(a);
@@ -830,7 +843,7 @@ pub const Shell = struct {
         const s: *Shell = @ptrCast(@alignCast(ctx));
         std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         if (s.panel.pending) |a| {
-            const navigates = a == .hide or a == .show_search or a == .settings;
+            const navigates = a == .hide or a == .show_search or a == .settings or a == .full_disk_access;
             if (!navigates and !s.submitting) {
                 s.submitting = true;
                 mac.signpostBegin(.submit);

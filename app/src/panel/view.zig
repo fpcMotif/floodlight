@@ -98,6 +98,7 @@ fn filterBar(p: anytype, c: *ui.Context) void {
 fn resultList(p: anytype, c: *ui.Context) void {
     if (p.list.visible.len == 0) {
         const f = p.list.filter;
+        const no_index = !p.list.failed and f != .all and f != .apps and !p.catalog.hasFileIndex() and !p.catalog.indexing();
         const message: chrome.Empty = if (p.list.failed)
             .{ .symbol = "exclamationmark.triangle", .title = c.print("Could not search for \u{201C}{s}\u{201D}", .{p.field.text()}) }
         else if (f != .all and f != .apps and !p.catalog.hasFileIndex())
@@ -112,6 +113,7 @@ fn resultList(p: anytype, c: *ui.Context) void {
                     .symbol = "folder.badge.questionmark",
                     .title = "No File Index yet",
                     .hint = "Grant Full Disk Access so Nanospot can index your files.",
+                    .action = "Grant Full Disk Access",
                 }
         else
             .{
@@ -119,7 +121,8 @@ fn resultList(p: anytype, c: *ui.Context) void {
                 .title = c.print("No {s} match \u{201C}{s}\u{201D}", .{ chrome.sentenceNoun(c, f), p.field.text() }),
                 .hint = if (f == .all) null else "Press \u{2318}1 to search everything.",
             };
-        return chrome.emptyState(c, metrics.list_height, message);
+        if (chrome.emptyState(c, metrics.list_height, message) and no_index) p.ask(.full_disk_access);
+        return;
     }
     const box = ui.div(c).column().wFull().h(metrics.list_height).scrollY().p(metrics.row_padding);
     defer box.end();

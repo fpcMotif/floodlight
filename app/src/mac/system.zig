@@ -545,21 +545,44 @@ pub fn retentionSeconds(default_seconds: f64) f64 {
 /// A native view over the guidance card that starts a file-URL drag:
 /// System Settings' list takes files, and nanoui's own drags carry text.
 pub const FileDragSource = struct {
+    pub const PointerFn = *const fn (?*anyopaque, hovered: bool, pressed: bool) void;
+
+    pub const Callbacks = struct {
+        ctx: ?*anyopaque = null,
+        on_pointer: PointerFn = noPointer,
+    };
+
+    const drag_threshold: f64 = 3.0;
+
     view: objc.Object,
     path: []const u8,
+    callbacks: Callbacks = .{},
+    tracking: ?objc.Object = null,
+    hovered: bool = false,
+    pressed: bool = false,
+    dragged: bool = false,
+    dragging: bool = false,
+    down_point: objc.CGPoint = .{},
 
-    pub fn create(parent: objc.Object, path: []const u8) *FileDragSource {
+    fn noPointer(_: ?*anyopaque, _: bool, _: bool) void {}
+
+    pub fn create(parent: objc.Object, path: []const u8, callbacks: Callbacks) *FileDragSource {
         const cls = objc.defineClass(.{ .name = "NanospotFileDragSource", .superclass = "NSView", .methods = &.{
+            .{ .name = "mouseEntered:", .imp = &mouseEntered, .types = "v@:@" },
+            .{ .name = "mouseExited:", .imp = &mouseExited, .types = "v@:@" },
             .{ .name = "mouseDown:", .imp = &mouseDown, .types = "v@:@" },
+            .{ .name = "mouseUp:", .imp = &mouseUp, .types = "v@:@" },
             .{ .name = "mouseDragged:", .imp = &mouseDragged, .types = "v@:@" },
             .{ .name = "acceptsFirstMouse:", .imp = &yes, .types = "c@:@" },
             .{ .name = "mouseDownCanMoveWindow", .imp = &no, .types = "c@:" },
+            .{ .name = "updateTrackingAreas", .imp = &updateTrackingAreas, .types = "v@:" },
             .{ .name = "resetCursorRects", .imp = &resetCursorRects, .types = "v@:" },
             .{ .name = "draggingSession:sourceOperationMaskForDraggingContext:", .imp = &copyMask, .types = "Q@:@q" },
+            .{ .name = "draggingSession:endedAtPoint:operation:", .imp = &draggingEnded, .types = "v@:@{CGPoint=dd}Q" },
         } });
         const self = std.heap.c_allocator.create(FileDragSource) catch @panic("out of memory");
         const view = objc.msg(objc.Object, objc.msg(objc.Object, cls, "alloc", .{}), "initWithFrame:", .{objc.CGRect{}});
-        self.* = .{ .view = view, .path = path };
+        self.* = .{ .view = view, .path = path, .callbacks = callbacks };
         objc.setZig(view, self);
         objc.msg(void, parent, "addSubview:", .{view});
         return self;
@@ -567,10 +590,21 @@ pub const FileDragSource = struct {
 
     /// Covers `r`, in the parent's flipped points; hidden when null.
     pub fn place(self: *FileDragSource, r: ?[4]f64) void {
-        const f = r orelse return objc.msg(void, self.view, "setHidden:", .{objc.YES});
+        const f = r orelse {
+            objc.msg(void, self.view, "setHidden:", .{objc.YES});
+            self.hovered = false;
+            self.pressed = false;
+            self.dragged = false;
+            self.notifyPointer();
+            return;
+        };
         objc.msg(void, self.view, "setHidden:", .{objc.NO});
         objc.msg(void, self.view, "setFrame:", .{objc.CGRect{ .origin = .{ .x = f[0], .y = f[1] }, .size = .{ .width = f[2], .height = f[3] } }});
         if (objc.msg(?objc.Object, self.view, "window", .{})) |w| objc.msg(void, w, "invalidateCursorRectsForView:", .{self.view});
+    }
+
+    fn notifyPointer(self: *FileDragSource) void {
+        self.callbacks.on_pointer(self.callbacks.ctx, self.hovered, self.pressed);
     }
 
     fn yes(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) objc.BOOL {
@@ -582,14 +616,79 @@ pub const FileDragSource = struct {
     fn copyMask(_: objc.Object, _: objc.SEL, _: objc.Object, _: objc.NSInteger) callconv(.c) objc.NSUInteger {
         return 1; // NSDragOperationCopy
     }
-    fn mouseDown(_: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {}
+
+    fn updateTrackingAreas(obj: objc.Object, _: objc.SEL) callconv(.c) void {
+        objc.msgSuper(void, obj, objc.class("NSView"), "updateTrackingAreas", .{});
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        if (self.tracking) |t| {
+            objc.msg(void, obj, "removeTrackingArea:", .{t});
+            objc.release(t);
+        }
+        // NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        const opts: objc.NSUInteger = 0x01 | 0x80 | 0x200;
+        const area = objc.msg(objc.Object, objc.alloc("NSTrackingArea"), "initWithRect:options:owner:userInfo:", .{
+            objc.CGRect{}, opts, obj, @as(?objc.Object, null),
+        });
+        objc.msg(void, obj, "addTrackingArea:", .{area});
+        self.tracking = area;
+    }
+
+    fn mouseEntered(obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        self.hovered = true;
+        self.notifyPointer();
+    }
+
+    fn mouseExited(obj: objc.Object, _: objc.SEL, _: objc.Object) callconv(.c) void {
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        self.hovered = false;
+        self.notifyPointer();
+    }
+
+    fn mouseDown(obj: objc.Object, _: objc.SEL, event: objc.Object) callconv(.c) void {
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        self.pressed = true;
+        self.dragged = false;
+        self.down_point = objc.msg(objc.CGPoint, obj, "convertPoint:fromView:", .{
+            objc.msg(objc.CGPoint, event, "locationInWindow", .{}),
+            @as(?objc.Object, null),
+        });
+        self.notifyPointer();
+    }
+
+    fn mouseUp(obj: objc.Object, _: objc.SEL, event: objc.Object) callconv(.c) void {
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        const was_pressed = self.pressed;
+        const was_dragged = self.dragged;
+        self.pressed = false;
+        self.dragged = false;
+        self.notifyPointer();
+        if (!was_pressed or was_dragged) return;
+        const pt = objc.msg(objc.CGPoint, obj, "convertPoint:fromView:", .{
+            objc.msg(objc.CGPoint, event, "locationInWindow", .{}),
+            @as(?objc.Object, null),
+        });
+        const b = objc.msg(objc.CGRect, obj, "bounds", .{});
+        if (pt.x >= b.origin.x and pt.x <= b.origin.x + b.size.width and pt.y >= b.origin.y and pt.y <= b.origin.y + b.size.height) {
+            reveal(self.path);
+        }
+    }
+
     fn resetCursorRects(obj: objc.Object, _: objc.SEL) callconv(.c) void {
         const b = objc.msg(objc.CGRect, obj, "bounds", .{});
-        objc.msg(void, obj, "addCursorRect:cursor:", .{ b, objc.msg(objc.Object, objc.class("NSCursor"), "openHandCursor", .{}) });
+        const self = objc.getZig(FileDragSource, obj);
+        const cursor_name: [:0]const u8 = if (self != null and self.?.dragging) "closedHandCursor" else "openHandCursor";
+        objc.msg(void, obj, "addCursorRect:cursor:", .{ b, objc.msg(objc.Object, objc.class("NSCursor"), cursor_name, .{}) });
     }
 
     fn mouseDragged(obj: objc.Object, _: objc.SEL, event: objc.Object) callconv(.c) void {
         const self = objc.getZig(FileDragSource, obj) orelse return;
+        if (self.dragging) return;
+        const at = objc.msg(objc.CGPoint, obj, "convertPoint:fromView:", .{
+            objc.msg(objc.CGPoint, event, "locationInWindow", .{}),
+            @as(?objc.Object, null),
+        });
+        if (std.math.hypot(at.x - self.down_point.x, at.y - self.down_point.y) < drag_threshold) return;
         const pool = objc.Pool.push();
         defer pool.pop();
         const url = pasteboard.fileURL(self.path);
@@ -597,10 +696,27 @@ pub const FileDragSource = struct {
         objc.msg(void, icon, "setSize:", .{objc.CGSize{ .width = 32, .height = 32 }});
         const item = objc.msg(objc.Object, objc.alloc("NSDraggingItem"), "initWithPasteboardWriter:", .{url});
         defer objc.release(item);
-        const at = objc.msg(objc.CGPoint, obj, "convertPoint:fromView:", .{ objc.msg(objc.CGPoint, event, "locationInWindow", .{}), @as(?objc.Object, null) });
         objc.msg(void, item, "setDraggingFrame:contents:", .{ objc.CGRect{ .origin = .{ .x = at.x - 16, .y = at.y - 16 }, .size = .{ .width = 32, .height = 32 } }, icon });
         const items = objc.msg(objc.Object, objc.class("NSArray"), "arrayWithObject:", .{item});
-        _ = objc.msg(?objc.Object, obj, "beginDraggingSessionWithItems:event:source:", .{ items, event, obj });
+        const closed = objc.msg(objc.Object, objc.class("NSCursor"), "closedHandCursor", .{});
+        objc.msg(void, closed, "push", .{});
+        self.dragged = true;
+        self.dragging = true;
+        if (objc.msg(?objc.Object, obj, "beginDraggingSessionWithItems:event:source:", .{ items, event, obj }) == null) {
+            self.dragging = false;
+            objc.msg(void, objc.class("NSCursor"), "pop", .{});
+        }
+    }
+
+    fn draggingEnded(obj: objc.Object, _: objc.SEL, _: objc.Object, _: objc.CGPoint, _: objc.NSUInteger) callconv(.c) void {
+        const self = objc.getZig(FileDragSource, obj) orelse return;
+        if (self.dragging) {
+            self.dragging = false;
+            objc.msg(void, objc.class("NSCursor"), "pop", .{});
+        }
+        self.pressed = false;
+        self.notifyPointer();
+        if (objc.msg(?objc.Object, obj, "window", .{})) |w| objc.msg(void, w, "invalidateCursorRectsForView:", .{obj});
     }
 };
 

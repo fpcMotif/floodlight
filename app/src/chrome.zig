@@ -255,10 +255,12 @@ pub const Empty = struct {
     symbol: []const u8,
     title: []const u8,
     hint: ?[]const u8 = null,
+    action: ?[]const u8 = null,
 };
 
 /// What a list with no rows says, centred in a box `height` tall.
-pub fn emptyState(c: *ui.Context, height: f32, e: Empty) void {
+/// Returns true when the optional action button was clicked.
+pub fn emptyState(c: *ui.Context, height: f32, e: Empty) bool {
     const t = tone(c.theme);
     const empty = ui.div(c).column().wFull().h(height).center().px(space.gutter).gap(space.snug);
     defer empty.end();
@@ -266,6 +268,13 @@ pub fn emptyState(c: *ui.Context, height: f32, e: Empty) void {
     ui.div(c).h(space.snug).end();
     ui.text(c, e.title, .{ .size = type_size.empty_state, .weight = .medium, .truncate = .middle });
     if (e.hint) |hint| ui.text(c, hint, .{ .size = type_size.inspector_row, .color = t.secondary });
+    if (e.action) |label| {
+        ui.div(c).h(space.snug).end();
+        const it = ui.button(c, label, .{ .size = type_size.chip });
+        if (it.clicked) c.changed = true;
+        return it.clicked;
+    }
+    return false;
 }
 
 pub const RowBox = struct { box: ui.Div, it: ui.Interaction };

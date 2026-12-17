@@ -209,6 +209,11 @@ test "launch shows the panel unless the grant guide is up; a reopen always does"
     var q = spy2.presence_();
     q.reopened();
     try t.expectEqualSlices(presence.Effect, &showing, spy2.take());
+
+    var spy3: PresenceSpy = .{};
+    var r = spy3.presence_();
+    r.grantCompleted();
+    try t.expectEqualSlices(presence.Effect, &showing, spy3.take());
 }
 
 test "losing focus hides the panel, unless Quick Look took it" {
@@ -225,7 +230,7 @@ test "losing focus hides the panel, unless Quick Look took it" {
 test "after an action the panel hides, or stays for the board's copy, preview and menu" {
     const e: clipboard.Entry = .{ .id = 1, .kind = .text, .text = "x", .created_at = 0 };
     const row: search.Row = .{ .kind = .file, .title = "a", .subtitle = "~", .path = "/a", .score = 0 };
-    const hides = [_]panel_mod.Action{ .hide, .{ .open = "/a" }, .{ .reveal = "/a" }, .{ .copy = row }, .{ .clipboard = .{ .open = "https://example.com" } }, .{ .clipboard = .{ .reveal = "/a" } } };
+    const hides = [_]panel_mod.Action{ .hide, .settings, .full_disk_access, .{ .open = "/a" }, .{ .reveal = "/a" }, .{ .copy = row }, .{ .clipboard = .{ .open = "https://example.com" } }, .{ .clipboard = .{ .reveal = "/a" } } };
     for (hides) |a| {
         var spy: PresenceSpy = .{};
         var p = shownPresence(&spy);

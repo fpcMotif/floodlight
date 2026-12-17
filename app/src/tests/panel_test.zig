@@ -1880,4 +1880,7 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(!cat.hasFileIndex());
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
+    try t.expect(tester.hasText("Grant Full Disk Access"));
+    try clickText(&tester, "Grant Full Disk Access");
+    try t.expectEqual(panel_mod.Action.full_disk_access, p.pending orelse return error.NoAction);
 }
