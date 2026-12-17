@@ -104,9 +104,7 @@ package final class FFFIndex: @unchecked Sendable {
             guard self.isLatestSearch(requestGeneration) else {
                 throw CancellationError()
             }
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
 
             let resolvedQuery = Self.resolvePathQuery(
                 query,
@@ -134,13 +132,7 @@ package final class FFFIndex: @unchecked Sendable {
                     FFFEngineParameter.minimumComboCount
                 )
             }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
+            guard let raw = try Self.takeOptionalHandle(from: envelope) else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffMixedSearchResult.self)
             defer { fff_free_mixed_search_result(result) }
@@ -201,9 +193,7 @@ package final class FFFIndex: @unchecked Sendable {
             guard self.isLatestSearch(requestGeneration) else {
                 throw CancellationError()
             }
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
 
             let envelope = query.withCString {
                 fff_search(
@@ -217,13 +207,7 @@ package final class FFFIndex: @unchecked Sendable {
                     FFFEngineParameter.minimumComboCount
                 )
             }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
+            guard let raw = try Self.takeOptionalHandle(from: envelope) else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffSearchResult.self)
             defer { fff_free_search_result(result) }
@@ -289,9 +273,7 @@ package final class FFFIndex: @unchecked Sendable {
         while true {
             let slice = min(remaining, Self.scanWaitSliceMilliseconds)
             let progress = try await perform {
-                guard let handle = self.handle else {
-                    throw FFFIndexError.message("The FFF index has not started.")
-                }
+                let handle = try self.requireHandle()
                 try Self.requireSuccess(fff_wait_for_scan(handle, slice))
                 return try Self.scanProgress(handle)
             }
@@ -311,9 +293,7 @@ package final class FFFIndex: @unchecked Sendable {
         timeBudgetMilliseconds: UInt64 = 35
     ) async throws -> [FFFContentMatch] {
         try await perform {
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
             guard !query.isEmpty else { return [] }
 
             let envelope = query.withCString {
@@ -332,13 +312,7 @@ package final class FFFIndex: @unchecked Sendable {
                     FFFEngineParameter.classifyDefinitions
                 )
             }
-            guard let envelope else { throw FFFIndexError.invalidResult }
-            defer { fff_free_result(envelope) }
-
-            guard envelope.pointee.success else {
-                throw FFFIndexError.message(Self.errorMessage(from: envelope))
-            }
-            guard let raw = envelope.pointee.handle else { return [] }
+            guard let raw = try Self.takeOptionalHandle(from: envelope) else { return [] }
 
             let result = raw.assumingMemoryBound(to: FffGrepResult.self)
             defer { fff_free_grep_result(result) }
@@ -372,9 +346,7 @@ package final class FFFIndex: @unchecked Sendable {
 
     package func rescan() async throws {
         try await perform {
-            guard let handle = self.handle else {
-                throw FFFIndexError.message("The FFF index has not started.")
-            }
+            let handle = try self.requireHandle()
             try Self.requireSuccess(fff_scan_files(handle))
         }
     }
@@ -413,6 +385,13 @@ package final class FFFIndex: @unchecked Sendable {
         }
     }
 
+    private func requireHandle() throws -> UnsafeMutableRawPointer {
+        guard let handle else {
+            throw FFFIndexError.message("The FFF index has not started.")
+        }
+        return handle
+    }
+
     private func perform<T: Sendable>(
         _ operation: @escaping @Sendable () throws -> T
     ) async throws -> T {
@@ -443,15 +422,7 @@ package final class FFFIndex: @unchecked Sendable {
     private static func scanProgress(
         _ handle: UnsafeMutableRawPointer
     ) throws -> FFFIndexProgress {
-        let envelope = fff_get_scan_progress(handle)
-        guard let envelope else { throw FFFIndexError.invalidResult }
-        defer { fff_free_result(envelope) }
-
-        guard envelope.pointee.success else {
-            throw FFFIndexError.message(errorMessage(from: envelope))
-        }
-        guard let raw = envelope.pointee.handle else { throw FFFIndexError.invalidResult }
-
+        let raw = try takeHandle(from: fff_get_scan_progress(handle))
         let progress = raw.assumingMemoryBound(to: FffScanProgress.self)
         defer { fff_free_scan_progress(progress) }
         return FFFIndexProgress(
@@ -462,11 +433,7 @@ package final class FFFIndex: @unchecked Sendable {
     }
 
     private static func requireSuccess(_ envelope: UnsafeMutablePointer<FffResult>?) throws {
-        guard let envelope else { throw FFFIndexError.invalidResult }
-        defer { fff_free_result(envelope) }
-        guard envelope.pointee.success else {
-            throw FFFIndexError.message(errorMessage(from: envelope))
-        }
+        _ = try takeOptionalHandle(from: envelope)
     }
 
     private static func withOptionalCString<Result>(
@@ -588,13 +555,21 @@ package final class FFFIndex: @unchecked Sendable {
     private static func takeHandle(
         from envelope: UnsafeMutablePointer<FffResult>?
     ) throws -> UnsafeMutableRawPointer {
+        guard let handle = try takeOptionalHandle(from: envelope) else {
+            throw FFFIndexError.invalidResult
+        }
+        return handle
+    }
+
+    private static func takeOptionalHandle(
+        from envelope: UnsafeMutablePointer<FffResult>?
+    ) throws -> UnsafeMutableRawPointer? {
         guard let envelope else { throw FFFIndexError.invalidResult }
         defer { fff_free_result(envelope) }
         guard envelope.pointee.success else {
             throw FFFIndexError.message(errorMessage(from: envelope))
         }
-        guard let handle = envelope.pointee.handle else { throw FFFIndexError.invalidResult }
-        return handle
+        return envelope.pointee.handle
     }
 
     private static func errorMessage(from envelope: UnsafeMutablePointer<FffResult>) -> String {
