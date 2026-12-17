@@ -27,6 +27,7 @@ const HostSpy = struct {
     opened: std.ArrayList([]u8) = .empty,
     revealed: std.ArrayList([]u8) = .empty,
     clipboard_writes: usize = 0,
+    preview_cleanups: usize = 0,
     deliver_checks: usize = 0,
     read_board_calls: usize = 0,
     pasteboard_reads: usize = 0,
@@ -61,6 +62,11 @@ const HostSpy = struct {
     fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) void {
         const spy: *HostSpy = @ptrCast(@alignCast(ctx));
         spy.clipboard_writes += 1;
+    }
+
+    fn cleanupPreviews(ctx: ?*anyopaque) void {
+        const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        spy.preview_cleanups += 1;
     }
 
     fn frontmost(ctx: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
@@ -181,6 +187,7 @@ const HostSpy = struct {
             .can_deliver_paste = canDeliver,
             .pasteboard_change_count = changeCount,
             .read_pasteboard = readBoard,
+            .cleanup_previews = cleanupPreviews,
             .icon_pixels = iconPixels,
             .decode_pixels = decodePixels,
         };
@@ -1249,4 +1256,37 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "deleting or pruning clipboard entries triggers Quick Look preview cleanup" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+
+    _ = try store.add(.{ .text = "first entry" }, "com.apple.Notes", "Notes", 900);
+    _ = try store.add(.{ .text = "second entry" }, "com.apple.Notes", "Notes", 950);
+
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    const first = sh.panel.board.list.selection().?;
+
+    // Delete via ⌘K menu triggers preview cleanup.
+    _ = sh.applyBoardMenu(first, .delete);
+    try t.expectEqual(@as(usize, 1), spy.preview_cleanups);
+
+    // Delete directly on the board (⌘D path) triggers preview cleanup.
+    sh.panel.board.delete();
+    try t.expectEqual(@as(usize, 2), spy.preview_cleanups);
+
+    // Pruning clipboard history triggers preview cleanup.
+    _ = sh.pruneClipboard();
+    try t.expectEqual(@as(usize, 3), spy.preview_cleanups);
 }

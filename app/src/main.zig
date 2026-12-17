@@ -724,6 +724,8 @@ pub fn main(init: std.process.Init) !void {
     // Snapshots and hidden runs draw the panel and touch nothing else: no
     // hotkey, no System Settings, no scan of the home folder, no history on disk.
     const headless = app.flags.hidden or app.flags.snapshot != null;
+    if (!headless) mac.sweepPreviews();
+    defer if (!headless) mac.cleanupPreviews();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const memory_session = memory_probe.hasFlag(args, memory_probe.session_flag);
     const memory_seed = memory_probe.hasFlag(args, memory_probe.seed_flag);
@@ -846,6 +848,7 @@ fn recordLaunchTimings(
 
 fn startInteractiveSession(shell: *AppShell, headless: bool, memory_session: bool, latency_session: bool) !u64 {
     if (headless) return 0;
+    mac.installPreviewTerminationCleanup();
     const t_hotkeys0 = latency_probe.nowNs();
     try mac.registerHotKeys(shell, AppShell.hotKey);
     const hotkeys_ns = latency_probe.nowNs() -| t_hotkeys0;
