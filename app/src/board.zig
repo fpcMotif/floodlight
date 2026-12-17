@@ -443,7 +443,7 @@ pub const Board = struct {
         defer well.end();
         b.filterBar(c);
         if (b.list.visible.len == 0) {
-            chrome.emptyState(c, m.content_height, b.emptyMessage(c, host.query));
+            _ = chrome.emptyState(c, m.content_height, b.emptyMessage(c, host.query));
             return null;
         }
         var asked: ?Action = null;

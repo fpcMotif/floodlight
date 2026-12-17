@@ -214,6 +214,24 @@ pub fn screenVisibleFrame(index: usize) ?permission.Rect {
     return toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{}));
 }
 
+/// The visible frame of the display containing `rect`, falling back to the
+/// main screen when `rect` lies outside all connected displays.
+pub fn screenVisibleFrameFor(rect: permission.Rect) permission.Rect {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const screens = objc.msg(objc.Object, objc.class("NSScreen"), "screens", .{});
+    const n: usize = @intCast(@min(objc.msg(objc.NSUInteger, screens, "count", .{}), 32));
+    var list: [32]permission.Screen = undefined;
+    for (0..n) |i| {
+        const s = objc.msg(objc.Object, screens, "objectAtIndex:", .{@as(objc.NSUInteger, i)});
+        list[i] = .{
+            .frame = toRect(objc.msg(objc.CGRect, s, "frame", .{})),
+            .visible = toRect(objc.msg(objc.CGRect, s, "visibleFrame", .{})),
+        };
+    }
+    return permission.screenContaining(rect, list[0..n]) orelse mainScreenVisibleFrame();
+}
+
 /// Orders the window in without making it key, so the user's active window
 /// keeps the keyboard. nanoui's `show` makes the window key.
 pub fn showWithoutFocus(window: *nanoui.Window) void {

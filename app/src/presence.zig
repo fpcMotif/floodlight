@@ -90,6 +90,10 @@ pub const Presence = struct {
         p.show(false);
     }
 
+    pub fn grantCompleted(p: *Presence) void {
+        p.show(false);
+    }
+
     /// A click anywhere else dismisses it, as Spotlight; Quick Look over
     /// the board does not.
     pub fn focusLost(p: *Presence, quick_look_open: bool) void {
@@ -102,7 +106,7 @@ pub const Presence = struct {
     pub fn settle(p: *Presence, a: panel.Action) void {
         if (p.phase == .hidden) return;
         switch (a) {
-            .open, .reveal, .copy, .hide, .settings => p.hide(),
+            .open, .reveal, .copy, .hide, .settings, .full_disk_access => p.hide(),
             .show_search => p.search(true, true),
             .clipboard => |b| switch (b) {
                 .paste => {

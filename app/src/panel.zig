@@ -87,6 +87,7 @@ pub const Action = union(enum) {
     hide,
     show_search,
     settings,
+    full_disk_access,
     clipboard: board_mod.Action,
 };
 
@@ -943,7 +944,7 @@ pub const Panel = struct {
                 .paste, .copy, .open, .reveal => if (p.hasSensitiveBoardMatch(ba)) return else .clipboard,
                 .preview, .actions => return,
             },
-            .hide, .show_search, .settings => return,
+            .hide, .show_search, .settings, .full_disk_access => return,
         };
         store.recordQuery(scope, p.field.text(), p.clock.now()) catch |err| std.log.err("query history: {s}", .{@errorName(err)});
         p.completer.invalidateHistory();
@@ -1066,7 +1067,7 @@ fn ownedAction(arena: std.mem.Allocator, a: Action) !Action {
         .open => |path| .{ .open = try arena.dupe(u8, path) },
         .reveal => |path| .{ .reveal = try arena.dupe(u8, path) },
         .copy => |row| .{ .copy = try ownedRow(arena, row) },
-        .hide, .show_search, .settings => a,
+        .hide, .show_search, .settings, .full_disk_access => a,
         .clipboard => |b| .{ .clipboard = switch (b) {
             .paste => |e| .{ .paste = try e.dupe(arena) },
             .copy => |e| .{ .copy = try e.dupe(arena) },
