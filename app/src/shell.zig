@@ -102,16 +102,42 @@ pub const ActionOp = union(enum) {
     reveal: []const u8,
 };
 
-pub const BoardMenuChoice = enum(u3) {
-    paste = 0,
-    copy = 1,
-    preview = 2,
-    reveal = 3,
-    toggle_pin = 4,
-    delete = 5,
+pub const BoardMenuChoice = enum {
+    paste,
+    copy,
+    enable_direct_paste,
+    preview,
+    open_link,
+    reveal,
+    toggle_pin,
+    delete,
 
-    pub fn fromIndex(i: usize) ?BoardMenuChoice {
-        return if (i <= 5) @fromBackingInt(@intCast(i)) else null;
+    pub fn fromCommand(cmd: board_mod.Command) BoardMenuChoice {
+        return switch (cmd) {
+            .primary => .paste,
+            .copy => .copy,
+            .enable_direct_paste => .enable_direct_paste,
+            .preview => .preview,
+            .open_link => .open_link,
+            .reveal => .reveal,
+            .toggle_pin => .toggle_pin,
+            .delete => .delete,
+            .actions => unreachable,
+        };
+    }
+};
+
+pub const BoardMenu = struct {
+    items: [board_mod.max_menu_items]mac.MenuItem = undefined,
+    choices: [board_mod.max_menu_items]BoardMenuChoice = undefined,
+    len: usize = 0,
+
+    pub fn slice(m: *const BoardMenu) []const mac.MenuItem {
+        return m.items[0..m.len];
+    }
+
+    pub fn choiceAt(m: *const BoardMenu, idx: usize) ?BoardMenuChoice {
+        return if (idx < m.len) m.choices[idx] else null;
     }
 };
 
@@ -474,16 +500,22 @@ pub const Shell = struct {
         return out;
     }
 
-    pub fn boardMenuItems(s: *Shell, arena: std.mem.Allocator, e: clipboard.Entry) [6]mac.MenuItem {
+    pub fn boardMenuItems(s: *Shell, arena: std.mem.Allocator, e: clipboard.Entry) BoardMenu {
         const cmd = mac.command_modifier;
-        return .{
-            .{ .title = s.panel.board.pasteLabel(arena), .key = "\r", .modifiers = 0 },
-            .{ .title = "Copy", .key = "c", .modifiers = cmd },
-            .{ .title = "Quick Look", .key = " ", .modifiers = 0, .enabled = s.panel.board.previewable(&e), .separator_before = true },
-            .{ .title = "Show in Finder", .key = "r", .modifiers = cmd, .enabled = e.filePath() != null },
-            .{ .title = if (e.pinned_at != null) "Unpin" else "Pin", .key = ".", .modifiers = cmd, .separator_before = true },
-            .{ .title = "Delete", .key = "d", .modifiers = cmd },
-        };
+        const spec = s.panel.board.menuSpec(arena, &e, s.panel.field.text().len == 0);
+        var out: BoardMenu = .{};
+        for (spec.slice()) |item| {
+            out.items[out.len] = .{
+                .title = item.title,
+                .key = item.key,
+                .modifiers = if (item.cmd_modifier) cmd else 0,
+                .enabled = item.enabled,
+                .separator_before = item.separator_before,
+            };
+            out.choices[out.len] = BoardMenuChoice.fromCommand(item.command);
+            out.len += 1;
+        }
+        return out;
     }
 
     pub fn applyBoardMenu(s: *Shell, e: clipboard.Entry, choice: BoardMenuChoice) Outcome {
@@ -498,7 +530,12 @@ pub const Shell = struct {
                 s.presence.settle(.{ .clipboard = .{ .paste = e } });
             },
             .copy => s.writeEntry(e),
+            .enable_direct_paste => out.paste = .prompt_accessibility,
             .preview => s.previewEntry(e),
+            .open_link => if (e.linkUrl()) |url| {
+                out.action = .{ .open = url };
+                s.presence.settle(.{ .clipboard = .{ .open = url } });
+            },
             .reveal => if (e.filePath()) |path| {
                 out.action = .{ .reveal = path };
                 s.presence.settle(.{ .clipboard = .{ .reveal = path } });
@@ -713,7 +750,7 @@ pub const Shell = struct {
             },
             .open_board => {
                 s.syncRetention();
-                s.panel.board.paste_target = if (s.paste_target.pid != 0 and s.host.can_deliver_paste(s.host.ctx)) s.paste_target.name else "";
+                s.syncBoardPasteReadiness();
                 s.panel.showClipboard();
                 s.syncBoardFirstPage();
             },
@@ -737,11 +774,8 @@ pub const Shell = struct {
             },
             .end_session => s.endSession(out),
             .deliver_paste => if (out) |o| {
-                if (s.paste_target.pid != 0) {
-                    o.paste = if (s.host.can_deliver_paste(s.host.ctx))
-                        .{ .deliver = s.paste_target.pid }
-                    else
-                        .prompt_accessibility;
+                if (s.paste_target.pid != 0 and s.host.can_deliver_paste(s.host.ctx)) {
+                    o.paste = .{ .deliver = s.paste_target.pid };
                 }
             },
         }
@@ -767,11 +801,20 @@ pub const Shell = struct {
         s.paste_target = .{ .pid = front.pid, .bundle_id = bundle_id, .name = name };
     }
 
+    fn syncBoardPasteReadiness(s: *Shell) void {
+        s.panel.board.paste_readiness = if (s.paste_target.pid == 0)
+            .no_target
+        else if (s.host.can_deliver_paste(s.host.ctx))
+            .{ .direct = s.paste_target.name }
+        else
+            .needs_accessibility;
+    }
+
     fn freePasteTarget(s: *Shell) void {
         if (s.paste_target.bundle_id.len > 0) s.gpa.free(s.paste_target.bundle_id);
         if (s.paste_target.name.len > 0) s.gpa.free(s.paste_target.name);
         s.paste_target = .{};
-        s.panel.board.paste_target = "";
+        s.panel.board.paste_readiness = .no_target;
     }
 
     fn endSession(s: *Shell, out: ?*Outcome) void {

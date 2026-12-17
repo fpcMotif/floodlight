@@ -447,11 +447,11 @@ const AppShell = struct {
     fn actionsMenu(s: *AppShell, e: clipboard.Entry) void {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const items = s.shell.boardMenuItems(arena.allocator(), e);
+        const menu = s.shell.boardMenuItems(arena.allocator(), e);
         const f = mac.frameOf(s.panel_window);
         const at = [2]f64{ f.w - metrics.well_inset - 110, f.h - metrics.well_inset - metrics.footer_height };
-        const idx = mac.popUpMenu(s.panel_window, &items, at) orelse return;
-        const choice = shell_mod.BoardMenuChoice.fromIndex(idx) orelse return;
+        const idx = mac.popUpMenu(s.panel_window, menu.slice(), at) orelse return;
+        const choice = menu.choiceAt(idx) orelse return;
         s.apply(s.shell.applyBoardMenu(e, choice));
     }
 
