@@ -418,7 +418,7 @@ pub fn Runner(comptime Shell: type) type {
         pub fn frame(s: *Shell, surface: *nanoui.Surface, presenting: bool, decodes: u32) void {
             const st = state(s);
             st.refresh_hz = surface.max_fps;
-            if (presenting) if (st.files_key_ns) |t0| for (s.shell.panel.base_rows) |r| {
+            if (presenting) if (st.files_key_ns) |t0| for (s.shell.panel.base_rows.items()) |r| {
                 if (r.kind != .file and r.kind != .folder) continue;
                 st.recordScalar(.keystroke_files_shown, nowNs() -| t0);
                 st.files_key_ns = null;

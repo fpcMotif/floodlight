@@ -308,7 +308,7 @@ pub const Board = struct {
         }
         const tok: ?u64 = if (b.store) |s| s.changeToken() else null;
         const a = b.list.beginQuery(query);
-        const rows = if (b.store) |s| try s.list(a, query) else &.{};
+        const rows: []Entry = if (b.store) |s| try s.list(a, query) else &.{};
         b.answered_changes = tok;
         b.truncated = rows.len >= clipboard.search_limit;
         try b.list.setRows(query, rows);
