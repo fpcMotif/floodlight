@@ -9,8 +9,32 @@ const Rect = @import("permission.zig").Rect;
 const search_field_centre = 0.68;
 
 pub fn panelFrame(screen: Rect, w: f64, h: f64) Rect {
+    const clamped_w = @min(w, screen.w);
+    const clamped_h = @min(h, screen.h);
     const top = screen.y + screen.h * search_field_centre + chrome.metrics.search_height / 2;
-    return .{ .x = screen.x + (screen.w - w) / 2, .y = @max(screen.y, top - h), .w = w, .h = h };
+    const x = screen.x + (screen.w - clamped_w) / 2;
+    const y = top - clamped_h;
+    return .{
+        .x = std.math.clamp(x, screen.x, screen.x + screen.w - clamped_w),
+        .y = std.math.clamp(y, screen.y, screen.y + screen.h - clamped_h),
+        .w = clamped_w,
+        .h = clamped_h,
+    };
+}
+
+pub fn resizedPanelFrame(current: Rect, screen: Rect, w: f64, h: f64) Rect {
+    const clamped_w = @min(w, screen.w);
+    const clamped_h = @min(h, screen.h);
+    const top = current.y + current.h;
+    const mid = current.x + current.w / 2;
+    const x = mid - clamped_w / 2;
+    const y = top - clamped_h;
+    return .{
+        .x = std.math.clamp(x, screen.x, screen.x + screen.w - clamped_w),
+        .y = std.math.clamp(y, screen.y, screen.y + screen.h - clamped_h),
+        .w = clamped_w,
+        .h = clamped_h,
+    };
 }
 
 pub fn sameFrame(a: Rect, b: Rect) bool {
