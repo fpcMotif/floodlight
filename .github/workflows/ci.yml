@@ -40,7 +40,7 @@ jobs:
       - name: Test, cross-build, and bench the core
         run: make test-core
 
-      - name: Test, bundle, and snapshot the nanoui panel
+      - name: Test, bundle, and validate nanoui screens snapshots
         run: make test-nanoui
 
       - name: Pick the base commit

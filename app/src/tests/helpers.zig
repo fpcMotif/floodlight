@@ -13,6 +13,11 @@ const t = std.testing;
 
 pub const screen: permission.Rect = .{ .x = 0, .y = 0, .w = 1440, .h = 900 };
 pub const day = 86400;
+pub const themes = [_]bool{ false, true };
+
+pub fn initThemed(tester: *ui.Tester, view: ui.View, width: f64, height: f64, dark: bool) !void {
+    try tester.init(t.allocator, view, .{ .width = width, .height = height, .dark = dark });
+}
 
 pub const tmp_home_files = [_][]const u8{ "Documents/tax/2025-return.pdf", "Documents/notes.txt", "Music/kind-of-blue.flac" };
 
@@ -212,9 +217,14 @@ pub const BoardFixture = struct {
 
     /// Opens the board and draws it at its own size until it rests.
     pub fn show(f: *BoardFixture) !void {
+        try f.showWithTheme(false);
+    }
+
+    /// Opens the board in light or dark appearance and draws it until it rests.
+    pub fn showWithTheme(f: *BoardFixture, dark: bool) !void {
         f.p.showClipboard();
         const m = board_mod.board_metrics;
-        try f.tester.init(t.allocator, .init(&f.p, panel_mod.Panel.view), .{ .width = m.width, .height = m.height });
+        try initThemed(&f.tester, .init(&f.p, panel_mod.Panel.view), m.width, m.height, dark);
         f.shown = true;
         f.tester.settle(1);
     }

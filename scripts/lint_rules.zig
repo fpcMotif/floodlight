@@ -456,7 +456,16 @@ fn checkDesignTokensAndColors(c: *Checker, app_files: []const []const u8) !void 
         "app/src/board.zig",
         "app/src/permission.zig",
         "app/src/settings.zig",
+        "app/src/chrome.zig",
     };
+    for (ui_views) |rel| {
+        const content = (try c.readRel(rel)) orelse continue;
+        defer c.gpa.free(content);
+        try checkViewDesignTokens(c, rel, content, std.mem.eql(u8, rel, "app/src/chrome.zig"));
+    }
+}
+
+fn checkViewDesignTokens(c: *Checker, rel: []const u8, content: []const u8, is_chrome: bool) !void {
     const layout_methods = [_][]const u8{
         ".w(",
         ".h(",
@@ -470,6 +479,15 @@ fn checkDesignTokensAndColors(c: *Checker, app_files: []const []const u8) !void 
         ".gap(",
         ".rounded(",
         ".size(",
+        ".minW(",
+        ".minH(",
+        ".maxW(",
+        ".maxH(",
+        ".borderW(",
+    };
+    const opacity_methods = [_][]const u8{
+        ".alpha(",
+        ".opacity(",
     };
     const layout_fields = [_][]const u8{
         ".size = ",
@@ -481,23 +499,46 @@ fn checkDesignTokensAndColors(c: *Checker, app_files: []const []const u8) !void 
         ".min_height = ",
         ".radius = ",
     };
-    for (ui_views) |rel| {
-        const content = (try c.readRel(rel)) orelse continue;
-        defer c.gpa.free(content);
-        var line_no: usize = 0;
-        var lines = std.mem.splitScalar(u8, content, '\n');
-        while (lines.next()) |line| {
-            line_no += 1;
-            const code = stripComment(line);
+
+    var brace_depth: usize = 0;
+    var token_block_depth: ?usize = null;
+    var hex_block_depth: ?usize = null;
+
+    var line_no: usize = 0;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        line_no += 1;
+        const code = stripComment(line);
+        const trimmed = std.mem.trim(u8, code, " \t\r");
+
+        var in_token_table = token_block_depth != null;
+        var in_hex_table = hex_block_depth != null;
+        if (is_chrome and brace_depth == 0) {
+            if (isChromeTokenDecl(trimmed)) {
+                in_token_table = true;
+                if (std.mem.indexOfScalar(u8, code, '{') != null) token_block_depth = brace_depth;
+            }
+            if (isChromeHexDecl(trimmed)) {
+                in_hex_table = true;
+                if (std.mem.indexOfScalar(u8, code, '{') != null) hex_block_depth = brace_depth;
+            }
+        }
+
+        if (is_chrome and !in_hex_table and std.mem.indexOf(u8, code, ".hex(") != null) {
+            try c.add(rel, line_no, "theme-color-tokens", "raw .hex() colors in app/src/chrome.zig must live in tone() or hue()");
+        }
+
+        if (!in_token_table) {
             for (layout_methods) |m| {
-                var pos: usize = 0;
-                while (std.mem.indexOfPos(u8, code, pos, m)) |idx| {
-                    const after = idx + m.len;
-                    if (after < code.len and std.ascii.isDigit(code[after])) {
-                        try c.add(rel, line_no, "layout-tokens", "use metrics/space/board_metrics tokens instead of raw layout literals");
-                        break;
-                    }
-                    pos = after;
+                if (hasRawNumericArg(code, m, false)) {
+                    try c.add(rel, line_no, "layout-tokens", "use metrics/space/board_metrics tokens instead of raw layout literals");
+                    break;
+                }
+            }
+            for (opacity_methods) |m| {
+                if (hasRawNumericArg(code, m, true)) {
+                    try c.add(rel, line_no, "layout-tokens", "use fill/metrics opacity tokens instead of raw opacity/alpha literals");
+                    break;
                 }
             }
             for (layout_fields) |f| {
@@ -512,7 +553,164 @@ fn checkDesignTokensAndColors(c: *Checker, app_files: []const []const u8) !void 
                 }
             }
         }
+
+        brace_depth = updateBraceDepth(brace_depth, code);
+        if (token_block_depth) |d| if (brace_depth <= d) {
+            token_block_depth = null;
+        };
+        if (hex_block_depth) |d| if (brace_depth <= d) {
+            hex_block_depth = null;
+        };
     }
+}
+
+fn isChromeTokenDecl(trimmed: []const u8) bool {
+    const decls = [_][]const u8{
+        "pub const metrics = struct",
+        "const metrics = struct",
+        "pub const space = struct",
+        "const space = struct",
+        "pub const type_size = struct",
+        "const type_size = struct",
+        "pub const fill = struct",
+        "const fill = struct",
+        "pub const RowWash = struct",
+        "const RowWash = struct",
+        "pub fn tone(",
+        "fn tone(",
+        "pub fn hue(",
+        "fn hue(",
+    };
+    for (decls) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) return true;
+    }
+    return false;
+}
+
+fn isChromeHexDecl(trimmed: []const u8) bool {
+    const decls = [_][]const u8{
+        "pub fn tone(",
+        "fn tone(",
+        "pub fn hue(",
+        "fn hue(",
+    };
+    for (decls) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) return true;
+    }
+    return false;
+}
+
+fn updateBraceDepth(depth: usize, code: []const u8) usize {
+    var d = depth;
+    var in_string = false;
+    var in_char = false;
+    var escape = false;
+    for (code) |ch| {
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (ch == '\\') {
+                escape = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (in_char) {
+            if (escape) {
+                escape = false;
+            } else if (ch == '\\') {
+                escape = true;
+            } else if (ch == '\'') {
+                in_char = false;
+            }
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '{' => d += 1,
+            '}' => d -|= 1,
+            else => {},
+        }
+    }
+    return d;
+}
+
+fn hasRawNumericArg(code: []const u8, method: []const u8, allow_unit_sentinels: bool) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, code, pos, method)) |idx| {
+        const after = idx + method.len;
+        const arg_end = findClosingParen(code, after);
+        if (sliceHasRawNumericLiteral(code[after..arg_end], allow_unit_sentinels)) return true;
+        pos = after;
+    }
+    return false;
+}
+
+fn findClosingParen(code: []const u8, start: usize) usize {
+    var depth: usize = 1;
+    var in_string = false;
+    var escape = false;
+    var i = start;
+    while (i < code.len) : (i += 1) {
+        const ch = code[i];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (ch == '\\') {
+                escape = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_string = true;
+        } else if (ch == '(') {
+            depth += 1;
+        } else if (ch == ')') {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return code.len;
+}
+
+fn sliceHasRawNumericLiteral(slice: []const u8, allow_unit_sentinels: bool) bool {
+    var in_string = false;
+    var escape = false;
+    var i: usize = 0;
+    while (i < slice.len) {
+        const ch = slice[i];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (ch == '\\') {
+                escape = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if (std.ascii.isDigit(ch) and (i == 0 or !isIdentChar(slice[i - 1]))) {
+            const start = i;
+            while (i < slice.len and (std.ascii.isAlphanumeric(slice[i]) or slice[i] == '.' or slice[i] == '_')) : (i += 1) {}
+            const lit = slice[start..i];
+            if (allow_unit_sentinels and (std.mem.eql(u8, lit, "0") or std.mem.eql(u8, lit, "1"))) {
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn checkDocPathReferences(c: *Checker) !void {
@@ -705,4 +903,61 @@ fn countWordCalls(content: []const u8, needle: []const u8) usize {
         }
     }
     return count;
+}
+
+test "design token lint catches raw opacity, alpha, borderW, sizing, and chrome.zig builder literals" {
+    const t = std.testing;
+    var checker: Checker = .{ .gpa = t.allocator, .io = t.io, .root = "." };
+    defer {
+        for (checker.violations.items) |v| {
+            t.allocator.free(v.path);
+            t.allocator.free(v.rule);
+            t.allocator.free(v.detail);
+        }
+        checker.violations.deinit(t.allocator);
+    }
+
+    const view_good =
+        \\const a = ui.div(c).minW(metrics.key_chip_size).maxH(metrics.list_height).borderW(metrics.hairline);
+        \\const b = ui.div(c).opacity(if (enabled) 1 else metrics.empty_chip_opacity).bg(th.muted.alpha(0));
+        \\const d = ui.div(c).opacity(0).bg(th.text.alpha(1));
+    ;
+    try checkViewDesignTokens(&checker, "app/src/board.zig", view_good, false);
+    try t.expectEqual(@as(usize, 0), checker.violations.items.len);
+
+    const view_bad =
+        \\const a = ui.div(c).alpha(0.5);
+        \\const b = ui.div(c).opacity(0.4);
+        \\const d = ui.div(c).borderW(1);
+        \\const e = ui.div(c).minW(24);
+        \\const f = ui.div(c).minH(12);
+        \\const g = ui.div(c).maxW(300);
+        \\const h = ui.div(c).maxH(200);
+    ;
+    try checkViewDesignTokens(&checker, "app/src/board.zig", view_bad, false);
+    try t.expectEqual(@as(usize, 7), checker.violations.items.len);
+
+    const chrome_src =
+        \\pub const metrics = struct {
+        \\    pub const width: f32 = 760;
+        \\};
+        \\pub const fill = struct {
+        \\    pub const card: f32 = 0.12;
+        \\};
+        \\pub fn tone(th: ui.Theme) Tone {
+        \\    return .{ .secondary = .hex(0x55555a) };
+        \\}
+        \\const RowWash = struct {
+        \\    const light: RowWash = .{ .selected = 0.08 };
+        \\};
+        \\pub fn goodBuilder(c: *ui.Context) void {
+        \\    _ = ui.div(c).minW(metrics.width).bg(th.muted.alpha(0)).opacity(1);
+        \\}
+        \\pub fn badBuilder(c: *ui.Context) void {
+        \\    _ = ui.div(c).minW(24).bg(th.muted.alpha(0.3));
+        \\}
+    ;
+    const before = checker.violations.items.len;
+    try checkViewDesignTokens(&checker, "app/src/chrome.zig", chrome_src, true);
+    try t.expectEqual(before + 2, checker.violations.items.len);
 }

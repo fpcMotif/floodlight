@@ -1881,3 +1881,101 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
 }
+
+test "search panel renders results and selection fills in both light and dark appearances" {
+    for (h.themes) |dark| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var cat = try tmpCatalog(&tmp);
+        defer cat.deinit();
+        var hooks: StubHooks = .{};
+        var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+        defer p.deinit();
+
+        var tester: ui.Tester = undefined;
+        try h.initThemed(&tester, .init(&p, panel_mod.Panel.view), chrome.metrics.width, chrome.metrics.expanded_height, dark);
+        defer tester.deinit();
+
+        tester.typeText("cal");
+        tester.settle(0.2);
+
+        try t.expectEqual(dark, tester.ctx.theme.dark);
+        try t.expect(tester.hasText("Calculator"));
+        try t.expect(tester.hasText("Top Hit"));
+        try t.expect(tester.hasText("Open"));
+        const alpha = fillAlphaBehind(&tester, "Calculator") orelse return error.MissingSelectionFill;
+        const expected: f32 = if (dark) 0.12 else 0.08;
+        try t.expectApproxEqAbs(expected, alpha, 0.001);
+    }
+}
+
+test "indexing state renders loading chips and indexing empty state in light and dark modes" {
+    for (h.themes) |dark| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+        const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+        defer t.allocator.free(idx);
+
+        var cat: search.Catalog = .{ .gpa = t.allocator };
+        defer cat.deinit();
+        try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calculator.app"));
+        try cat.openIndex(idx, root);
+        cat.scan_pending.store(true, .seq_cst);
+
+        var hooks: StubHooks = .{};
+        var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+        defer p.deinit();
+
+        var tester: ui.Tester = undefined;
+        try h.initThemed(&tester, .init(&p, panel_mod.Panel.view), chrome.metrics.width, chrome.metrics.expanded_height, dark);
+        defer tester.deinit();
+        tester.settle(0.1);
+
+        tester.typeText("cal");
+        tester.settle(0.1);
+        try t.expect(tester.shortcut(.{ .key = '3', .cmd = true }));
+        tester.settle(0.1);
+
+        try t.expectEqual(dark, tester.ctx.theme.dark);
+        try t.expect(cat.indexing());
+        try t.expect(!cat.hasFileIndex());
+        try t.expect(tester.hasText("Indexing your files\u{2026}"));
+        try t.expect(tester.hasText("Press \u{2318}1 to search everything."));
+        var saw_loading_icon = false;
+        for (tester.ctx.nodes.items) |n| switch (n.content) {
+            .icon => |ic| if (std.mem.eql(u8, ic.name, "ellipsis")) {
+                saw_loading_icon = true;
+                break;
+            },
+            else => {},
+        };
+        try t.expect(saw_loading_icon);
+    }
+}
+
+test "search error state renders failure message in light and dark modes" {
+    for (h.themes) |dark| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var cat = try tmpCatalog(&tmp);
+        defer cat.deinit();
+        var hooks: StubHooks = .{};
+        var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+        defer p.deinit();
+
+        var tester: ui.Tester = undefined;
+        try h.initThemed(&tester, .init(&p, panel_mod.Panel.view), chrome.metrics.width, chrome.metrics.expanded_height, dark);
+        defer tester.deinit();
+
+        tester.typeText("cal");
+        tester.settle(0.1);
+        p.list.fail();
+        tester.frame();
+
+        try t.expectEqual(dark, tester.ctx.theme.dark);
+        try t.expect(p.list.failed);
+        try t.expect(tester.hasText("Could not search for \u{201C}cal\u{201D}"));
+    }
+}
