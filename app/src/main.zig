@@ -30,6 +30,25 @@ const paste_settle_ms = 80;
 const max_suggest_slots = 16;
 const max_suggest_query_bytes = 256;
 
+fn CoalescedDispatch(
+    comptime flag: std.meta.FieldEnum(AppShell),
+    comptime handler: *const fn (*AppShell) void,
+) type {
+    comptime std.debug.assert(@FieldType(AppShell, @tagName(flag)) == std.atomic.Value(bool));
+    return struct {
+        fn request(ctx: ?*anyopaque) void {
+            const s: *AppShell = @ptrCast(@alignCast(ctx));
+            if (!@field(s, @tagName(flag)).swap(true, .acq_rel)) objc.dispatchMain(ctx, run);
+        }
+
+        fn run(ctx: ?*anyopaque) callconv(.c) void {
+            const s: *AppShell = @ptrCast(@alignCast(ctx));
+            @field(s, @tagName(flag)).store(false, .release);
+            handler(s);
+        }
+    };
+}
+
 const AppShell = struct {
     const CompactJob = struct {
         app: *AppShell = undefined,
@@ -173,7 +192,7 @@ const AppShell = struct {
     fn ensureSettingsWindow(s: *AppShell) ?*nanoui.Window {
         if (s.settings_window) |w| return w;
         s.settings.ctx = s;
-        s.settings.on_request = onSettingsRequest;
+        s.settings.on_request = CoalescedDispatch(.settings_flush_pending, flushSettings).request;
         const w = s.app.newWindow(.{
             .title = "Nanospot Settings",
             .width = settings_mod.metrics.window_w,
@@ -215,14 +234,7 @@ const AppShell = struct {
         if (!guiding and s.shell.isHidden()) mac.yieldFocus(s.app.nsapp);
     }
 
-    fn onSettingsRequest(ctx: ?*anyopaque) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (!s.settings_flush_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, flushSettings);
-    }
-
-    fn flushSettings(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        s.settings_flush_pending.store(false, .release);
+    fn flushSettings(s: *AppShell) void {
         const request = s.settings.takePending() orelse return;
         std.debug.assert(s.settings_window != null);
         std.debug.assert(s.settings.pending == null);
@@ -327,25 +339,11 @@ const AppShell = struct {
         return out.reveal;
     }
 
-    fn searchWake(ctx: ?*anyopaque) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (!s.search_wake_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, searchLanded);
-    }
-
-    fn searchLanded(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        s.search_wake_pending.store(false, .release);
+    fn searchLanded(s: *AppShell) void {
         s.apply(s.shell.pollSearch());
     }
 
-    fn iconsWake(ctx: ?*anyopaque) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (!s.icons_wake_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, iconsLanded);
-    }
-
-    fn iconsLanded(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        s.icons_wake_pending.store(false, .release);
+    fn iconsLanded(s: *AppShell) void {
         s.apply(s.shell.pollIcons());
     }
 
@@ -364,14 +362,7 @@ const AppShell = struct {
         if (!w.isFocused() and !s.latency_session) s.apply(s.shell.focusLost(mac.previewVisible()));
     }
 
-    fn onRequest(ctx: ?*anyopaque) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (!s.panel_apply_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, applyPanel);
-    }
-
-    fn applyPanel(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        s.panel_apply_pending.store(false, .release);
+    fn applyPanel(s: *AppShell) void {
         if (s.latency_session) latency_probe.Runner(AppShell).applyBegin(s);
         s.apply(s.shell.applyPending());
         if (s.latency_session) latency_probe.Runner(AppShell).applyEnd(s);
@@ -602,14 +593,7 @@ const AppShell = struct {
         };
     }
 
-    fn onGrantRequest(ctx: ?*anyopaque) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (!s.grant_flush_pending.swap(true, .acq_rel)) objc.dispatchMain(ctx, flushGrant);
-    }
-
-    fn flushGrant(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        s.grant_flush_pending.store(false, .release);
+    fn flushGrant(s: *AppShell) void {
         s.applyGrant(s.grant.applyPending());
     }
 
@@ -757,7 +741,11 @@ pub fn main(init: std.process.Init) !void {
     defer shell.store.close();
     if (memory_seed) return memory_probe.seedMemoryHistory(gpa, &shell.store);
 
-    var host = shell_mod.macHost(shell, AppShell.onRequest, if (headless) shell_mod.noSuggest else AppShell.onSuggest);
+    var host = shell_mod.macHost(
+        shell,
+        CoalescedDispatch(.panel_apply_pending, AppShell.applyPanel).request,
+        if (headless) shell_mod.noSuggest else AppShell.onSuggest,
+    );
     if (latency_session) {
         host.open = AppShell.timedOpen;
         host.reveal = AppShell.timedReveal;
@@ -767,7 +755,11 @@ pub fn main(init: std.process.Init) !void {
     configureShellWorkers(shell, init.io, headless);
 
     const panel_window_ns = try openPanelWindow(shell, app, frame_latency_override);
-    shell.grant = .{ .read_anchors = AppShell.grantAnchors, .on_request = AppShell.onGrantRequest, .ctx = shell };
+    shell.grant = .{
+        .read_anchors = AppShell.grantAnchors,
+        .on_request = CoalescedDispatch(.grant_flush_pending, AppShell.flushGrant).request,
+        .ctx = shell,
+    };
     const hotkeys_ns = try startInteractiveSession(shell, headless, memory_session, latency_session);
     recordLaunchTimings(shell, app_init_ns, startup, panel_window_ns, hotkeys_ns, latency_probe.nowNs() -| t_launch0);
     try app.run();
@@ -776,9 +768,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn configureShellWorkers(shell: *AppShell, io: std.Io, headless: bool) void {
     if (!headless) {
-        shell.catalog.startWorker(io, .{ .ctx = shell, .wake = AppShell.searchWake });
+        shell.catalog.startWorker(io, .{ .ctx = shell, .wake = CoalescedDispatch(.search_wake_pending, AppShell.searchLanded).request });
         shell.catalog.watchFiles();
-        shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = AppShell.iconsWake });
+        shell.shell.startIconWorker(io, .{ .ctx = shell, .wake = CoalescedDispatch(.icons_wake_pending, AppShell.iconsLanded).request });
         shell.shell.prefetchFrequentIcons();
         // The first ⌥⇧C after launch read the board cold: 14-19 ms in round 0
         // of the latency session, 11 us after (#173). warmBoard also warms the host.
