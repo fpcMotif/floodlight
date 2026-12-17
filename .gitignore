@@ -21,3 +21,7 @@ Floodlight.xcodeproj/xcuserdata/
 
 # Local vendored checkouts (fff-swift etc.) that Package.swift does not reference.
 Vendor/
+
+# Distribution disk images are built by scripts/create-dmg.sh and published via
+# GitHub Releases; never commit them to git history.
+*.dmg
