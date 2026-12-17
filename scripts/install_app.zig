@@ -1,4 +1,5 @@
 const std = @import("std");
+const process = @import("process.zig");
 const assert = std.debug.assert;
 
 const lsregister_bin =
@@ -30,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     const src_bundle = try std.fs.path.join(arena, &.{ app_dir, "zig-out/Nanospot.app" });
 
     std.Io.Dir.cwd().deleteTree(init.io, src_bundle) catch {};
-    try runStep(init.io, app_dir, &.{ opts.zig_bin, "build", "bundle", "--release" });
+    try process.runStep(init.io, app_dir, &.{ opts.zig_bin, "build", "bundle", "--release" });
     if (!pathExists(src_bundle)) {
         std.debug.print("install-app: built bundle missing at {s}\n", .{src_bundle});
         std.process.exit(1);
@@ -153,7 +154,7 @@ fn replaceBundleViaTrash(io: std.Io, src_bundle: []const u8, dest: []const u8) !
     assert(src_bundle.len > 0);
     assert(dest.len > 0);
     if (pathExists(dest)) {
-        try runStep(io, "/", &.{ "/usr/bin/trash", dest });
+        try process.runStep(io, "/", &.{ "/usr/bin/trash", dest });
     }
     if (pathExists(dest)) {
         std.debug.print("install-app: refused to copy over existing bundle at {s}\n", .{dest});
@@ -162,7 +163,7 @@ fn replaceBundleViaTrash(io: std.Io, src_bundle: []const u8, dest: []const u8) !
     if (std.fs.path.dirname(dest)) |parent| {
         if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
     }
-    try runStep(io, "/", &.{ "/usr/bin/ditto", src_bundle, dest });
+    try process.runStep(io, "/", &.{ "/usr/bin/ditto", src_bundle, dest });
 }
 
 fn verifyInstalledBundle(
@@ -175,7 +176,7 @@ fn verifyInstalledBundle(
     const macos_dir = try std.fs.path.join(gpa, &.{ dest, "Contents/MacOS" });
     defer gpa.free(macos_dir);
     try verifySingleExecutable(io, macos_dir);
-    try runStep(io, "/", &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", "-vv", dest });
+    try process.runStep(io, "/", &.{ "/usr/bin/codesign", "--verify", "--deep", "--strict", "-vv", dest });
 
     const dv = try std.process.run(gpa, io, .{
         .argv = &.{ "/usr/bin/codesign", "-dv", dest },
@@ -270,7 +271,7 @@ fn auditLaunchServices(
                 .{ rec.path, if (rec.ident.len > 0) rec.ident else "unknown" },
             );
             if (prune_stale) {
-                try runStep(io, "/", &.{ lsregister_bin, "-u", rec.path });
+                try process.runStep(io, "/", &.{ lsregister_bin, "-u", rec.path });
                 try out.print("    removed with: {s} -u \"{s}\"\n", .{ lsregister_bin, rec.path });
             } else {
                 try out.print("    remove: {s} -u \"{s}\"\n", .{ lsregister_bin, rec.path });
@@ -387,17 +388,4 @@ fn pathExists(path: []const u8) bool {
         &st,
         std.posix.AT.SYMLINK_NOFOLLOW,
     ) == 0;
-}
-
-fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
-    assert(cwd.len > 0);
-    assert(argv.len > 0);
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .expand_arg0 = .expand,
-    });
-    errdefer child.kill(io);
-    const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const process = @import("process.zig");
 const assert = std.debug.assert;
 
 /// Which line a metric's gate reads: frame metrics end at the display
@@ -54,8 +55,8 @@ pub fn main(init: std.process.Init) !void {
     const app_dir = try std.fs.path.join(arena, &.{ root, "app" });
     const core_prefix = try std.fs.path.join(arena, &.{ root, ".build/core" });
 
-    try runStep(init.io, core_dir, null, &.{ zig_bin, "build", "--release", "--prefix", core_prefix });
-    try runStep(init.io, app_dir, null, &.{ zig_bin, "build", "bundle", "--release" });
+    try process.runStep(init.io, core_dir, &.{ zig_bin, "build", "--release", "--prefix", core_prefix });
+    try process.runStep(init.io, app_dir, &.{ zig_bin, "build", "bundle", "--release" });
 
     const tmp = std.mem.trimEnd(u8, init.environ_map.get("TMPDIR") orelse "/tmp", "/");
     const scratch_root = try std.fmt.allocPrint(
@@ -159,7 +160,7 @@ fn runRetentionSession(gpa: std.mem.Allocator, cfg: *const SessionConfig) !bool 
     defer gpa.free(scratch_home);
     defer std.Io.Dir.cwd().deleteTree(cfg.io, scratch_home) catch {};
 
-    try runStep(cfg.io, cfg.scratch_root, null, &.{
+    try process.runStep(cfg.io, cfg.scratch_root, &.{
         "/usr/bin/ditto",
         cfg.template_home,
         scratch_home,
@@ -322,23 +323,4 @@ fn evaluateBudgets(
     }
     try out.flush();
     return ok;
-}
-
-fn runStep(
-    io: std.Io,
-    cwd: []const u8,
-    env: ?*const std.process.Environ.Map,
-    argv: []const []const u8,
-) !void {
-    assert(cwd.len > 0);
-    assert(argv.len > 0);
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .environ_map = env,
-        .expand_arg0 = .expand,
-    });
-    errdefer child.kill(io);
-    const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
 }

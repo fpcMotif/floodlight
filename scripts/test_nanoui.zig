@@ -1,4 +1,5 @@
 const std = @import("std");
+const process = @import("process.zig");
 const assert = std.debug.assert;
 
 const expected_req = "designated => identifier \"com.nanospot.app\"";
@@ -15,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     const app_dir = try std.fs.path.join(arena, &.{ root, "app" });
     const build_dir = try std.fs.path.join(arena, &.{ root, ".build" });
 
-    try runStep(init.io, app_dir, &.{
+    try process.runStep(init.io, app_dir, &.{
         zig_bin,
         "fmt",
         "--check",
@@ -23,8 +24,8 @@ pub fn main(init: std.process.Init) !void {
         "build.zig.zon",
         "src",
     });
-    try runStep(init.io, app_dir, &.{ zig_bin, "build", "test", "--summary", "all" });
-    try runStep(init.io, app_dir, &.{ zig_bin, "build", "bundle", "--release" });
+    try process.runStep(init.io, app_dir, &.{ zig_bin, "build", "test", "--summary", "all" });
+    try process.runStep(init.io, app_dir, &.{ zig_bin, "build", "bundle", "--release" });
 
     const bundle_path = try std.fs.path.join(arena, &.{ app_dir, "zig-out/Nanospot.app" });
     const bin_path = try std.fs.path.join(arena, &.{ bundle_path, "Contents/MacOS/nanospot" });
@@ -34,10 +35,10 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().createDirPath(init.io, build_dir);
     const snap_path = try std.fs.path.join(arena, &.{ build_dir, "nanoui-panel.png" });
     const snap_arg = try std.fmt.allocPrint(arena, "--nanoui-snapshot={s}", .{snap_path});
-    try runStep(init.io, app_dir, &.{ bin_path, snap_arg, "--nanoui-script=type:cal" });
+    try process.runStep(init.io, app_dir, &.{ bin_path, snap_arg, "--nanoui-script=type:cal" });
     try verifyNonEmptyFile(init.io, snap_path);
 
-    try runStep(init.io, app_dir, &.{ zig_bin, "build", "bench", "--release" });
+    try process.runStep(init.io, app_dir, &.{ zig_bin, "build", "bench", "--release" });
 }
 
 fn verifyCodesign(
@@ -72,17 +73,4 @@ fn verifyNonEmptyFile(io: std.Io, path: []const u8) !void {
     const st = try std.Io.Dir.cwd().statFile(io, path, .{});
     assert(st.kind == .file);
     if (st.size == 0) return error.EmptyArtifact;
-}
-
-fn runStep(io: std.Io, cwd: []const u8, argv: []const []const u8) !void {
-    assert(cwd.len > 0);
-    assert(argv.len > 0);
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .expand_arg0 = .expand,
-    });
-    errdefer child.kill(io);
-    const term = try child.wait(io);
-    if (!term.success()) std.process.exit(1);
 }
