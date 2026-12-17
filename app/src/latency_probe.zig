@@ -187,9 +187,7 @@ pub const LaunchTimings = struct {
     index_open_ns: u64 = 0,
     app_scan_ns: u64 = 0,
     clipboard_open_ns: u64 = 0,
-    clipboard_prune_ns: u64 = 0,
     panel_window_ns: u64 = 0,
-    guide_window_ns: u64 = 0,
     hotkeys_ns: u64 = 0,
     total_ns: u64 = 0,
 };
@@ -713,7 +711,7 @@ pub fn Runner(comptime Shell: type) type {
                     .budget_p99_us = m.budgetP99Us(),
                 });
             }
-            finishLatencies(s, st);
+            finishLatencies(st);
             std.debug.print(
                 "NANOSPOT_LATENCY done rounds={d} entries={d} timeouts={d} switch_decodes={d} kept_thumbs={d} kept_thumb_bytes={d}\n",
                 .{ st.rounds, st.index_entries, st.timeouts, st.switch_decodes, s.shell.icons.keptCount(), s.shell.icons.keptBytes() },
@@ -721,8 +719,7 @@ pub fn Runner(comptime Shell: type) type {
             std.process.exit(0);
         }
 
-        fn finishLatencies(s: *Shell, st: *State) void {
-            _ = s;
+        fn finishLatencies(st: *State) void {
             printScalar(st.rounds, "summon_placed", st.scalar_samples[@backingInt(ScalarMetric.summon_placed)][0..st.scalar_counts[@backingInt(ScalarMetric.summon_placed)]]);
             printScalar(st.rounds, "summon_built", st.scalar_samples[@backingInt(ScalarMetric.summon_built)][0..st.scalar_counts[@backingInt(ScalarMetric.summon_built)]]);
             printScalar(st.rounds, "keystroke_files_shown", st.scalar_samples[@backingInt(ScalarMetric.keystroke_files_shown)][0..st.scalar_counts[@backingInt(ScalarMetric.keystroke_files_shown)]]);
@@ -743,16 +740,14 @@ pub fn Runner(comptime Shell: type) type {
             printScalar(st.rounds, "hide", st.scalar_samples[@backingInt(ScalarMetric.hide)][0..st.scalar_counts[@backingInt(ScalarMetric.hide)]]);
             printResize(st.rounds, st.resize_samples[0..st.resize_runs], st.resize_delay_samples[0..st.resize_delay_runs], st.resize_waited_count);
             std.debug.print(
-                "NANOSPOT_LATENCY metric=launch rounds={d} runs=1 app_init_us={d:.0} index_open_us={d:.0} app_scan_us={d:.0} clipboard_open_us={d:.0} clipboard_prune_us={d:.0} panel_window_us={d:.0} guide_window_us={d:.0} hotkeys_us={d:.0} total_us={d:.0}\n",
+                "NANOSPOT_LATENCY metric=launch rounds={d} runs=1 app_init_us={d:.0} index_open_us={d:.0} app_scan_us={d:.0} clipboard_open_us={d:.0} panel_window_us={d:.0} hotkeys_us={d:.0} total_us={d:.0}\n",
                 .{
                     st.rounds,
                     us(st.launch.app_init_ns),
                     us(st.launch.index_open_ns),
                     us(st.launch.app_scan_ns),
                     us(st.launch.clipboard_open_ns),
-                    us(st.launch.clipboard_prune_ns),
                     us(st.launch.panel_window_ns),
-                    us(st.launch.guide_window_ns),
                     us(st.launch.hotkeys_ns),
                     us(st.launch.total_ns),
                 },
