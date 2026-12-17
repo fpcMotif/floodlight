@@ -18,6 +18,7 @@ const max_app_opens = 500;
 const app_open_rank = "(CAST(opens AS REAL) / (1.0 + max(0.0, ? - last_used) / 3600.0))";
 
 pub const Budget = struct { bytes: u64 = 150 * 1024 * 1024, entries: u32 = 5000, queries: u32 = 1000 };
+pub const default_search_index_max_bytes: usize = 16 * 1024 * 1024;
 pub const Compactor = *const fn (arena: std.mem.Allocator, png: []const u8) ?[]const u8;
 const window = 1000;
 
@@ -34,6 +35,8 @@ const lite = struct {
     extern "c" fn sqlite3_exec(db: *Db, sql: [*:0]const u8, cb: ?*anyopaque, arg: ?*anyopaque, err: ?*?[*:0]u8) c_int;
     extern "c" fn sqlite3_prepare_v2(db: *Db, sql: [*]const u8, n: c_int, stmt: *?*Stmt, tail: ?*?[*]const u8) c_int;
     extern "c" fn sqlite3_finalize(stmt: *Stmt) c_int;
+    extern "c" fn sqlite3_reset(stmt: *Stmt) c_int;
+    extern "c" fn sqlite3_clear_bindings(stmt: *Stmt) c_int;
     extern "c" fn sqlite3_step(stmt: *Stmt) c_int;
     extern "c" fn sqlite3_bind_text(stmt: *Stmt, i: c_int, s: [*]const u8, n: c_int, d: isize) c_int;
     extern "c" fn sqlite3_bind_blob(stmt: *Stmt, i: c_int, s: ?[*]const u8, n: c_int, d: isize) c_int;
@@ -184,12 +187,145 @@ pub fn recompress(images: []const u8, arena: std.mem.Allocator, job: Compaction,
     return bytes.len;
 }
 
+const StmtId = enum(usize) {
+    list_active,
+    list_search,
+    index_all,
+    first_page,
+    first_page_counts,
+    thumbnail,
+    image,
+    insert_entry,
+    repeats_unpinned,
+    repeats_any,
+    toggle_pin,
+    data_version,
+
+    const count = 12;
+};
+
+const CachedStmts = struct {
+    slots: [StmtId.count]?*lite.Stmt = @splat(null),
+
+    fn slot(c: *CachedStmts, id: StmtId) *?*lite.Stmt {
+        return &c.slots[@backingInt(id)];
+    }
+
+    fn resetAll(c: *CachedStmts) void {
+        for (c.slots) |maybe_stmt| {
+            if (maybe_stmt) |stmt| resetStmt(stmt);
+        }
+    }
+
+    fn deinit(c: *CachedStmts) void {
+        for (&c.slots) |*slot_ptr| {
+            if (slot_ptr.*) |stmt| {
+                _ = lite.sqlite3_finalize(stmt);
+                slot_ptr.* = null;
+            }
+        }
+    }
+};
+
+const IndexedEntry = struct {
+    id: i64,
+    created_at: f64,
+    pinned_at: f64,
+    byte_count: u64,
+    width: u32,
+    height: u32,
+    text_off: u32,
+    text_len: u32,
+    source_off: u32,
+    source_len: u32,
+    source_name_off: u32,
+    source_name_len: u32,
+    detail_off: u32,
+    detail_len: u32,
+    kind: Kind,
+    content_tag: std.meta.Tag(Content),
+    color: model.Rgba,
+    sensitive: bool,
+    has_pinned: bool,
+};
+
+const SearchIndex = struct {
+    const State = enum { empty, ready, overflowed };
+    const alloc = std.heap.page_allocator;
+
+    masks: std.ArrayList(u64) = .empty,
+    entries: std.ArrayList(IndexedEntry) = .empty,
+    blob: std.ArrayList(u8) = .empty,
+    state: State = .empty,
+    generation: u64 = 0,
+    data_version: i64 = 0,
+    built_max_bytes: usize = 0,
+
+    fn deinit(idx: *SearchIndex) void {
+        idx.masks.deinit(alloc);
+        idx.entries.deinit(alloc);
+        idx.blob.deinit(alloc);
+        idx.masks = .empty;
+        idx.entries = .empty;
+        idx.blob = .empty;
+        idx.state = .empty;
+        idx.generation = 0;
+        idx.data_version = 0;
+        idx.built_max_bytes = 0;
+    }
+
+    fn totalBytes(idx: *const SearchIndex) usize {
+        return idx.masks.items.len * @sizeOf(u64) + idx.entries.items.len * @sizeOf(IndexedEntry) + idx.blob.items.len;
+    }
+
+    fn slice(idx: *const SearchIndex, off: u32, len: u32) []const u8 {
+        if (len == 0) return "";
+        std.debug.assert(@as(usize, off) + @as(usize, len) <= idx.blob.items.len);
+        return idx.blob.items[off..][0..len];
+    }
+
+    fn appendBytes(idx: *SearchIndex, bytes: []const u8) !struct { off: u32, len: u32 } {
+        const off = std.math.cast(u32, idx.blob.items.len) orelse return error.OutOfMemory;
+        const len = std.math.cast(u32, bytes.len) orelse return error.OutOfMemory;
+        if (bytes.len > 0) try idx.blob.appendSlice(alloc, bytes);
+        return .{ .off = off, .len = len };
+    }
+
+    fn toEntry(idx: *const SearchIndex, item: IndexedEntry, arena: std.mem.Allocator) !Entry {
+        const content: Content = switch (item.content_tag) {
+            .plain => .plain,
+            .color => .{ .color = item.color },
+            .link => .{ .link = try arena.dupe(u8, idx.slice(item.detail_off, item.detail_len)) },
+            .code => .{ .code = try arena.dupe(u8, idx.slice(item.detail_off, item.detail_len)) },
+            .path => .{ .path = try arena.dupe(u8, idx.slice(item.detail_off, item.detail_len)) },
+        };
+        return .{
+            .id = item.id,
+            .kind = item.kind,
+            .text = try arena.dupe(u8, idx.slice(item.text_off, item.text_len)),
+            .created_at = item.created_at,
+            .source = try arena.dupe(u8, idx.slice(item.source_off, item.source_len)),
+            .source_name = try arena.dupe(u8, idx.slice(item.source_name_off, item.source_name_len)),
+            .pinned_at = if (item.has_pinned) item.pinned_at else null,
+            .width = item.width,
+            .height = item.height,
+            .byte_count = item.byte_count,
+            .content = content,
+            .sensitive = item.sensitive,
+        };
+    }
+};
+
 pub const Store = struct {
     db: *lite.Db,
     /// The folder that holds full pictures, one file per picture.
     images: []const u8,
+    is_memory: bool = false,
     generation: std.atomic.Value(u64) = .init(1),
     budget: Budget = .{},
+    search_index_max_bytes: usize = default_search_index_max_bytes,
+    stmts: CachedStmts = .{},
+    search_index: SearchIndex = .{},
 
     /// `path` may be `:memory:`; pictures still go to `images`.
     pub fn open(path: [:0]const u8, images: []const u8) !Store {
@@ -198,7 +334,11 @@ pub const Store = struct {
             if (db) |d| _ = lite.sqlite3_close_v2(d);
             return error.ClipboardStore;
         }
-        var s: Store = .{ .db = db.?, .images = images };
+        var s: Store = .{
+            .db = db.?,
+            .images = images,
+            .is_memory = std.mem.eql(u8, path, ":memory:"),
+        };
         errdefer s.close();
         _ = lite.sqlite3_busy_timeout(s.db, 2000);
         if (lite.sqlite3_create_function(s.db, "ns_match", 5, lite.utf8_deterministic_directonly, null, nsMatch, null, null) != lite.ok) return error.ClipboardStore;
@@ -382,13 +522,25 @@ pub const Store = struct {
     }
 
     pub fn close(s: *Store) void {
+        s.search_index.deinit();
+        s.stmts.deinit();
         _ = lite.sqlite3_close_v2(s.db);
     }
 
-    pub fn releaseMemory(s: *const Store) void {
+    pub fn releaseMemory(s: *Store) void {
+        s.search_index.deinit();
+        s.stmts.resetAll();
         _ = lite.sqlite3_exec(s.db, "PRAGMA cache_size=0; PRAGMA shrink_memory; PRAGMA cache_size=-256;", null, null, null);
         _ = lite.sqlite3_db_release_memory(s.db);
         _ = lite.sqlite3_release_memory(std.math.maxInt(c_int));
+    }
+
+    pub fn hasSearchIndex(s: *const Store) bool {
+        return s.search_index.state == .ready;
+    }
+
+    pub fn searchIndexBytes(s: *const Store) usize {
+        return s.search_index.totalBytes();
     }
 
     pub fn changeToken(s: *const Store) u64 {
@@ -398,10 +550,27 @@ pub const Store = struct {
     fn bumpGeneration(s: *Store) void {
         _ = s.generation.fetchAdd(1, .monotonic);
     }
+
     fn prepare(s: *const Store, sql: []const u8) !*lite.Stmt {
         var stmt: ?*lite.Stmt = null;
         if (lite.sqlite3_prepare_v2(s.db, sql.ptr, @intCast(sql.len), &stmt, null) != lite.ok) return error.ClipboardStore;
         return stmt.?;
+    }
+
+    fn cached(s: *Store, id: StmtId, sql: []const u8) !*lite.Stmt {
+        const slot = s.stmts.slot(id);
+        if (slot.*) |stmt| return stmt;
+        const stmt = try s.prepare(sql);
+        slot.* = stmt;
+        return stmt;
+    }
+
+    fn currentDataVersion(s: *Store) i64 {
+        if (s.is_memory) return 0;
+        const stmt = s.cached(.data_version, "PRAGMA data_version") catch return 0;
+        defer resetStmt(stmt);
+        if (lite.sqlite3_step(stmt) != lite.row) return 0;
+        return lite.sqlite3_column_int64(stmt, 0);
     }
 
     fn run(s: *const Store, sql: []const u8, args: anytype) !void {
@@ -432,11 +601,19 @@ pub const Store = struct {
         const content: Content = if (cap == .text) model.classify(text) else .plain;
         var detail_buf: [9]u8 = undefined;
         const sensitive: i64 = @intFromBool(model.isSensitiveSource(source, source_name));
-        try s.run("INSERT INTO entries(kind, text, created_at, source, source_name, width, height, byte_count, hash, thumbnail, image_format, stored_bytes, content_kind, content_detail, sensitive) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", .{
-            @tagName(kind),                   text,                            now,                             source,                                              source_name,
-            @as(i64, img.width),              @as(i64, img.height),            @as(i64, @intCast(img.png.len)), Blob{ .bytes = if (cap == .image) &hash else null }, Blob{ .bytes = img.thumbnail },
-            if (cap == .image) "png" else "", @as(i64, @intCast(img.png.len)), @tagName(content),               model.storedDetail(&detail_buf, content),            sensitive,
-        });
+        {
+            const stmt = try s.cached(
+                .insert_entry,
+                "INSERT INTO entries(kind, text, created_at, source, source_name, width, height, byte_count, hash, thumbnail, image_format, stored_bytes, content_kind, content_detail, sensitive) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            );
+            defer resetStmt(stmt);
+            bindAll(stmt, .{
+                @tagName(kind),                   text,                            now,                             source,                                              source_name,
+                @as(i64, img.width),              @as(i64, img.height),            @as(i64, @intCast(img.png.len)), Blob{ .bytes = if (cap == .image) &hash else null }, Blob{ .bytes = img.thumbnail },
+                if (cap == .image) "png" else "", @as(i64, @intCast(img.png.len)), @tagName(content),               model.storedDetail(&detail_buf, content),            sensitive,
+            });
+            if (lite.sqlite3_step(stmt) != lite.done) return error.ClipboardStore;
+        }
         try s.keepWithinBudget(defer_release);
         s.bumpGeneration();
         return true;
@@ -457,7 +634,7 @@ pub const Store = struct {
     }
 
     /// The selection's preview, read once its facts say there is one.
-    pub fn load(s: *const Store, arena: std.mem.Allocator, e: *const Entry, f: Facts) Payload {
+    pub fn load(s: *Store, arena: std.mem.Allocator, e: *const Entry, f: Facts) Payload {
         if (e.kind == .image) return if (s.image(arena, e.id)) |bytes| .{ .picture = bytes } else .none;
         const path = e.filePath() orelse return .none;
         const size = f.size orelse return .none;
@@ -471,29 +648,150 @@ pub const Store = struct {
         return .none;
     }
 
-    fn repeatsQuery(s: *const Store, sql: []const u8, kind: Kind, text: []const u8, hash: ?*const [32]u8) ?bool {
-        const stmt = s.prepare(sql) catch return false;
-        defer _ = lite.sqlite3_finalize(stmt);
+    fn repeatsQuery(s: *Store, id: StmtId, sql: []const u8, kind: Kind, text: []const u8, hash: ?*const [32]u8) ?bool {
+        const stmt = s.cached(id, sql) catch return false;
+        defer resetStmt(stmt);
         if (lite.sqlite3_step(stmt) != lite.row) return null;
         if (!std.mem.eql(u8, columnText(stmt, 0), @tagName(kind))) return false;
         if (hash) |h| return std.mem.eql(u8, columnBlob(stmt, 2), h);
         return std.mem.eql(u8, columnText(stmt, 1), text);
     }
 
-    fn repeatsNewest(s: *const Store, kind: Kind, text: []const u8, hash: ?*const [32]u8) bool {
-        return s.repeatsQuery("SELECT kind, text, hash FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse
-            s.repeatsQuery("SELECT kind, text, hash FROM entries ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse false;
+    fn repeatsNewest(s: *Store, kind: Kind, text: []const u8, hash: ?*const [32]u8) bool {
+        return s.repeatsQuery(.repeats_unpinned, "SELECT kind, text, hash FROM entries WHERE pinned_at IS NULL ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse
+            s.repeatsQuery(.repeats_any, "SELECT kind, text, hash FROM entries ORDER BY created_at DESC LIMIT 1", kind, text, hash) orelse false;
+    }
+
+    fn ensureSearchIndex(s: *Store) bool {
+        const tok = s.changeToken();
+        const dv = s.currentDataVersion();
+        const cap = s.search_index_max_bytes;
+        if (s.search_index.generation == tok and s.search_index.data_version == dv and s.search_index.built_max_bytes == cap) {
+            if (s.search_index.state == .ready) return true;
+            if (s.search_index.state == .overflowed) return false;
+        }
+        s.search_index.deinit();
+        if (cap == 0) {
+            s.search_index.state = .overflowed;
+            s.search_index.generation = tok;
+            s.search_index.data_version = dv;
+            s.search_index.built_max_bytes = cap;
+            return false;
+        }
+        const stmt = s.cached(.index_all, "SELECT " ++ columns ++ " FROM entries" ++ board_order) catch return false;
+        defer resetStmt(stmt);
+
+        while (lite.sqlite3_step(stmt) == lite.row) {
+            const text = columnText(stmt, 2);
+            const source = columnText(stmt, 4);
+            const source_name = columnText(stmt, 5);
+            const content = model.storedContent(columnText(stmt, 10), columnText(stmt, 11));
+            const detail: []const u8 = switch (content) {
+                .plain, .color => "",
+                .link, .code, .path => |d| d,
+            };
+            const row_bytes = @sizeOf(u64) + @sizeOf(IndexedEntry) + text.len + source.len + source_name.len + detail.len;
+            if (s.search_index.totalBytes() + row_bytes > cap) {
+                s.search_index.deinit();
+                s.search_index.state = .overflowed;
+                s.search_index.generation = tok;
+                s.search_index.data_version = dv;
+                s.search_index.built_max_bytes = cap;
+                return false;
+            }
+            const t_span = s.search_index.appendBytes(text) catch {
+                s.search_index.deinit();
+                return false;
+            };
+            const src_span = s.search_index.appendBytes(source) catch {
+                s.search_index.deinit();
+                return false;
+            };
+            const name_span = s.search_index.appendBytes(source_name) catch {
+                s.search_index.deinit();
+                return false;
+            };
+            const det_span = s.search_index.appendBytes(detail) catch {
+                s.search_index.deinit();
+                return false;
+            };
+            const kind = std.meta.stringToEnum(Kind, columnText(stmt, 1)) orelse .text;
+            const width = std.math.cast(u32, @max(0, lite.sqlite3_column_int64(stmt, 7))) orelse std.math.maxInt(u32);
+            const height = std.math.cast(u32, @max(0, lite.sqlite3_column_int64(stmt, 8))) orelse std.math.maxInt(u32);
+            var mask = charMask(text);
+            if (kind == .image) {
+                var dim: [64]u8 = undefined;
+                if (std.fmt.bufPrint(&dim, " {d}\u{00D7}{d}", .{ width, height })) |d| {
+                    mask |= charMask(d);
+                } else |_| {}
+            }
+            const has_pinned = lite.sqlite3_column_type(stmt, 6) != lite.null_type;
+            s.search_index.masks.append(SearchIndex.alloc, mask) catch {
+                s.search_index.deinit();
+                return false;
+            };
+            s.search_index.entries.append(SearchIndex.alloc, .{
+                .id = lite.sqlite3_column_int64(stmt, 0),
+                .created_at = lite.sqlite3_column_double(stmt, 3),
+                .pinned_at = if (has_pinned) lite.sqlite3_column_double(stmt, 6) else 0,
+                .byte_count = std.math.cast(u64, @max(0, lite.sqlite3_column_int64(stmt, 9))) orelse 0,
+                .width = width,
+                .height = height,
+                .text_off = t_span.off,
+                .text_len = t_span.len,
+                .source_off = src_span.off,
+                .source_len = src_span.len,
+                .source_name_off = name_span.off,
+                .source_name_len = name_span.len,
+                .detail_off = det_span.off,
+                .detail_len = det_span.len,
+                .kind = kind,
+                .content_tag = std.meta.activeTag(content),
+                .color = switch (content) {
+                    .color => |c| c,
+                    else => .{ .r = 0, .g = 0, .b = 0 },
+                },
+                .sensitive = lite.sqlite3_column_int64(stmt, 12) != 0,
+                .has_pinned = has_pinned,
+            }) catch {
+                s.search_index.deinit();
+                return false;
+            };
+        }
+        std.debug.assert(s.search_index.masks.items.len == s.search_index.entries.items.len);
+        std.debug.assert(s.search_index.totalBytes() <= cap);
+        s.search_index.state = .ready;
+        s.search_index.generation = tok;
+        s.search_index.data_version = dv;
+        s.search_index.built_max_bytes = cap;
+        return true;
     }
 
     /// Pinned first by pin time, then newest first. An empty query lists
     /// the newest entries; a query matches their text, case-insensitively.
-    pub fn list(s: *const Store, arena: std.mem.Allocator, query: []const u8) ![]Entry {
+    pub fn list(s: *Store, arena: std.mem.Allocator, query: []const u8) ![]Entry {
         const q = std.mem.trim(u8, query, " ");
+        if (q.len > 0 and s.ensureSearchIndex()) {
+            const q_mask = charMask(q);
+            const masks = s.search_index.masks.items;
+            const entries = s.search_index.entries.items;
+            var out: std.ArrayList(Entry) = .empty;
+            for (masks, 0..) |m, i| {
+                if ((m & q_mask) != q_mask) continue;
+                const item = entries[i];
+                const text = s.search_index.slice(item.text_off, item.text_len);
+                if (model.matchesFields(text, item.kind == .image, item.width, item.height, q)) {
+                    try out.append(arena, try s.search_index.toEntry(item, arena));
+                    if (out.items.len >= model.search_limit) break;
+                }
+            }
+            return out.items;
+        }
         const stmt = if (q.len == 0)
-            try s.prepare("SELECT " ++ columns ++ active_where ++ board_order)
+            try s.cached(.list_active, "SELECT " ++ columns ++ active_where ++ board_order)
         else
-            try s.prepare("SELECT " ++ columns ++ " FROM entries WHERE ns_match(text, kind, width, height, ?) != 0" ++ board_order ++ " LIMIT " ++ std.fmt.comptimePrint("{d}", .{model.search_limit}));
-        defer _ = lite.sqlite3_finalize(stmt);
+            try s.cached(.list_search, "SELECT " ++ columns ++ " FROM entries WHERE ns_match(text, kind, width, height, ?) != 0" ++ board_order ++ " LIMIT " ++ std.fmt.comptimePrint("{d}", .{model.search_limit}));
+        defer resetStmt(stmt);
         if (q.len > 0) bindAll(stmt, .{q});
         var out: std.ArrayList(Entry) = .empty;
         while (lite.sqlite3_step(stmt) == lite.row) {
@@ -502,11 +800,11 @@ pub const Store = struct {
         return out.items;
     }
 
-    pub fn firstPage(s: *const Store, arena: std.mem.Allocator, limit: usize) !FirstPage {
+    pub fn firstPage(s: *Store, arena: std.mem.Allocator, limit: usize) !FirstPage {
         var out: std.ArrayList(Entry) = .empty;
         {
-            const stmt = try s.prepare("SELECT " ++ columns ++ active_where ++ board_order ++ " LIMIT ?");
-            defer _ = lite.sqlite3_finalize(stmt);
+            const stmt = try s.cached(.first_page, "SELECT " ++ columns ++ active_where ++ board_order ++ " LIMIT ?");
+            defer resetStmt(stmt);
             bindAll(stmt, .{@as(i64, @intCast(limit))});
             while (lite.sqlite3_step(stmt) == lite.row) {
                 try out.append(arena, try readEntry(stmt, arena));
@@ -515,8 +813,8 @@ pub const Store = struct {
         var counts: [model.Filter.options.len]usize = @splat(0);
         var newest_at: f64 = -std.math.inf(f64);
         {
-            const stmt = try s.prepare("SELECT kind, count(*), max(created_at) FROM (SELECT kind, created_at" ++ active_where ++ ") GROUP BY kind");
-            defer _ = lite.sqlite3_finalize(stmt);
+            const stmt = try s.cached(.first_page_counts, "SELECT kind, count(*), max(created_at) FROM (SELECT kind, created_at" ++ active_where ++ ") GROUP BY kind");
+            defer resetStmt(stmt);
             while (lite.sqlite3_step(stmt) == lite.row) {
                 const kind = std.meta.stringToEnum(Kind, columnText(stmt, 0)) orelse .text;
                 const n = std.math.cast(usize, @max(0, lite.sqlite3_column_int64(stmt, 1))) orelse 0;
@@ -535,9 +833,9 @@ pub const Store = struct {
     }
 
     /// The full image an entry holds, in `arena`'s memory.
-    pub fn image(s: *const Store, arena: std.mem.Allocator, id: i64) ?[]const u8 {
-        const stmt = s.prepare("SELECT hash, image_format, stored_bytes FROM entries WHERE id = ? AND image_format != ''") catch return null;
-        defer _ = lite.sqlite3_finalize(stmt);
+    pub fn image(s: *Store, arena: std.mem.Allocator, id: i64) ?[]const u8 {
+        const stmt = s.cached(.image, "SELECT hash, image_format, stored_bytes FROM entries WHERE id = ? AND image_format != ''") catch return null;
+        defer resetStmt(stmt);
         bindAll(stmt, .{id});
         if (lite.sqlite3_step(stmt) != lite.row) return null;
         const size = std.math.cast(usize, lite.sqlite3_column_int64(stmt, 2)) orelse return null;
@@ -545,16 +843,19 @@ pub const Store = struct {
         return readImageIn(s.images, arena, columnBlob(stmt, 0), columnText(stmt, 1), size);
     }
 
-    pub fn thumbnail(s: *const Store, arena: std.mem.Allocator, id: i64) []const u8 {
-        const stmt = s.prepare("SELECT thumbnail FROM entries WHERE id = ?") catch return "";
-        defer _ = lite.sqlite3_finalize(stmt);
+    pub fn thumbnail(s: *Store, arena: std.mem.Allocator, id: i64) []const u8 {
+        const stmt = s.cached(.thumbnail, "SELECT thumbnail FROM entries WHERE id = ?") catch return "";
+        defer resetStmt(stmt);
         bindAll(stmt, .{id});
         if (lite.sqlite3_step(stmt) != lite.row) return "";
         return arena.dupe(u8, columnBlob(stmt, 0)) catch "";
     }
 
     pub fn togglePin(s: *Store, id: i64, now: f64) !void {
-        try s.run("UPDATE entries SET pinned_at = CASE WHEN pinned_at IS NULL THEN ? ELSE NULL END WHERE id = ?", .{ now, id });
+        const stmt = try s.cached(.toggle_pin, "UPDATE entries SET pinned_at = CASE WHEN pinned_at IS NULL THEN ? ELSE NULL END WHERE id = ?");
+        defer resetStmt(stmt);
+        bindAll(stmt, .{ now, id });
+        if (lite.sqlite3_step(stmt) != lite.done) return error.ClipboardStore;
         s.bumpGeneration();
     }
 
@@ -663,6 +964,24 @@ pub const Store = struct {
 };
 
 const Blob = struct { bytes: ?[]const u8 };
+
+fn resetStmt(stmt: *lite.Stmt) void {
+    _ = lite.sqlite3_reset(stmt);
+    _ = lite.sqlite3_clear_bindings(stmt);
+}
+
+fn charBit(b: u8) u64 {
+    if (b >= 'a' and b <= 'z') return @as(u64, 1) << @intCast(b - 'a');
+    if (b >= 'A' and b <= 'Z') return @as(u64, 1) << @intCast(b - 'A');
+    if (b >= '0' and b <= '9') return @as(u64, 1) << @intCast(26 + (b - '0'));
+    return @as(u64, 1) << @intCast(36 + (b & 0x1b));
+}
+
+fn charMask(bytes: []const u8) u64 {
+    var mask: u64 = 0;
+    for (bytes) |b| mask |= charBit(b);
+    return mask;
+}
 
 fn readEntry(stmt: *lite.Stmt, arena: std.mem.Allocator) !Entry {
     return .{
