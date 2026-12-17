@@ -46,47 +46,76 @@ pub fn writeIndex(
     return total;
 }
 
-/// A generation waiting for the query thread: its own mapping of the base
-/// file and the delta over it. Every generation carries its own mapping, so
-/// dropping a stale one never unmaps pages another holder reads.
+/// A read-only mapping of one base index file, shared across `Work`, `Next`,
+/// `BaseFile`, and `FileIndex.current` so unchanged generations never re-mmap.
+const SharedBase = struct {
+    mapped: index.Mapped,
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn create(gpa: std.mem.Allocator, fd: sys.fd_t) !*SharedBase {
+        var mapped = try index.Mapped.openFd(fd);
+        errdefer mapped.close();
+        const sb = try gpa.create(SharedBase);
+        sb.* = .{ .mapped = mapped };
+        return sb;
+    }
+
+    fn retain(sb: *SharedBase) *SharedBase {
+        const prev = sb.refs.fetchAdd(1, .monotonic);
+        assert(prev > 0);
+        assert(prev < std.math.maxInt(u32));
+        return sb;
+    }
+
+    fn release(sb: *SharedBase, gpa: std.mem.Allocator) void {
+        const prev = sb.refs.fetchSub(1, .acq_rel);
+        assert(prev > 0);
+        if (prev == 1) {
+            sb.mapped.close();
+            gpa.destroy(sb);
+        }
+    }
+};
+
+/// A generation waiting for the query thread: a retained handle to the base
+/// mapping and the delta over it. Dropping a stale generation releases its
+/// reference without unmapping pages another holder reads.
 const Next = struct {
-    base: ?index.Mapped,
+    base: ?*SharedBase,
     gen: u64,
     live: ?*live.Frozen,
 
     fn destroy(n: *Next, gpa: std.mem.Allocator) void {
-        if (n.base) |*m| m.close();
+        if (n.base) |b| b.release(gpa);
         if (n.live) |f| f.destroy(gpa);
         gpa.destroy(n);
     }
 };
 
-/// A base file a full rebuild wrote, handed to the updater.
+/// A base mapping a full rebuild created, handed to the updater.
 const BaseFile = struct {
-    fd: sys.fd_t,
+    base: *SharedBase,
     gen: u64,
 
     fn destroy(bf: *BaseFile, gpa: std.mem.Allocator) void {
-        sys.close(bf.fd);
+        bf.base.release(gpa);
         gpa.destroy(bf);
     }
 };
 
-/// The updater's own generation: a descriptor and mapping of its base, and
-/// the delta it applies events to.
+/// The updater's own generation: a retained base mapping and the delta it
+/// applies events to.
 const Work = struct {
-    fd: ?sys.fd_t,
-    mapped: ?index.Mapped,
+    base: ?*SharedBase,
     gen: u64,
     delta: live.Delta,
 
     fn baseView(w: *const Work) ?*const index.View {
-        return if (w.mapped) |*m| &m.view else null;
+        return if (w.base) |b| &b.mapped.view else null;
     }
 
-    fn deinit(w: *Work) void {
-        if (w.mapped) |*m| m.close();
-        if (w.fd) |fd| sys.close(fd);
+    fn deinit(w: *Work, gpa: std.mem.Allocator) void {
+        if (w.base) |b| b.release(gpa);
         w.delta.deinit();
         w.* = undefined;
     }
@@ -99,8 +128,10 @@ pub const FileIndex = struct {
     path: []const u8,
     root: []const u8,
     scanner: Scanner,
-    /// Query thread only, like `adopt`.
+    /// Query thread only, like `adopt`. `current` mirrors `current_base.mapped`
+    /// while `current_base` owns the reference count.
     current: ?index.Mapped = null,
+    current_base: ?*SharedBase = null,
     current_gen: u64 = 0,
     current_live: ?*live.Frozen = null,
     ready: std.atomic.Value(?*Next) = .init(null),
@@ -146,19 +177,19 @@ pub const FileIndex = struct {
     /// The file at `path` becomes generation 0, for queries and the updater.
     fn mapExisting(fi: *FileIndex) void {
         const fd = sys.openat(sys.cwd, fi.path, .read) catch return;
-        fi.current = index.Mapped.openFd(fd) catch {
-            sys.close(fd);
-            return;
-        };
-        fi.handBase(fd, 0);
+        defer sys.close(fd);
+        const sb = SharedBase.create(fi.gpa, fd) catch return;
+        fi.current_base = sb;
+        fi.current = sb.mapped;
+        fi.handBase(sb.retain(), 0);
     }
 
     pub fn close(fi: *FileIndex) void {
-        if (fi.current) |*m| m.close();
+        if (fi.current_base) |b| b.release(fi.gpa);
         if (fi.current_live) |f| f.destroy(fi.gpa);
         if (fi.ready.swap(null, .acq_rel)) |n| n.destroy(fi.gpa);
         if (fi.inbox.swap(null, .acq_rel)) |bf| bf.destroy(fi.gpa);
-        if (fi.work) |*w| w.deinit();
+        if (fi.work) |*w| w.deinit(fi.gpa);
         fi.gpa.free(fi.path);
         fi.gpa.free(fi.root);
         fi.* = undefined;
@@ -199,9 +230,10 @@ pub const FileIndex = struct {
             next.destroy(fi.gpa);
             return false;
         }
-        if (fi.current) |*m| m.close();
+        if (fi.current_base) |b| b.release(fi.gpa);
         if (fi.current_live) |f| f.destroy(fi.gpa);
-        fi.current = next.base;
+        fi.current_base = next.base;
+        fi.current = if (next.base) |b| b.mapped else null;
         fi.current_gen = next.gen;
         fi.current_live = next.live;
         fi.gpa.destroy(next);
@@ -214,12 +246,12 @@ pub const FileIndex = struct {
         if (fi.ready.swap(next, .acq_rel)) |stale| stale.destroy(fi.gpa);
     }
 
-    fn handBase(fi: *FileIndex, fd: sys.fd_t, gen: u64) void {
+    fn handBase(fi: *FileIndex, base: *SharedBase, gen: u64) void {
         const bf = fi.gpa.create(BaseFile) catch {
-            sys.close(fd);
+            base.release(fi.gpa);
             return;
         };
-        bf.* = .{ .fd = fd, .gen = gen };
+        bf.* = .{ .base = base, .gen = gen };
         if (fi.inbox.swap(bf, .acq_rel)) |stale| stale.destroy(fi.gpa);
     }
 
@@ -234,7 +266,7 @@ pub const FileIndex = struct {
         var changed = false;
         if (fi.inbox.swap(null, .acq_rel)) |bf| changed = try fi.takeBase(bf);
         if (fi.work == null) {
-            fi.work = .{ .fd = null, .mapped = null, .gen = 0, .delta = try .init(fi.gpa, fi.root) };
+            fi.work = .{ .base = null, .gen = 0, .delta = try .init(fi.gpa, fi.root) };
         }
         const w = &fi.work.?;
         const before = w.delta.edits;
@@ -268,31 +300,25 @@ pub const FileIndex = struct {
     /// they changed.
     fn takeBase(fi: *FileIndex, bf: *BaseFile) !bool {
         if (fi.work) |*w| {
-            if (w.mapped != null and bf.gen <= w.gen) {
+            if (w.base != null and bf.gen <= w.gen) {
                 bf.destroy(fi.gpa);
                 return false;
             }
         }
-        var mapped = index.Mapped.openFd(bf.fd) catch |e| {
-            bf.destroy(fi.gpa);
-            return e;
-        };
         var next: Work = .{
-            .fd = bf.fd,
-            .mapped = mapped,
+            .base = bf.base,
             .gen = bf.gen,
-            .delta = live.Delta.init(fi.gpa, mapped.view.root) catch |e| {
-                mapped.close();
+            .delta = live.Delta.init(fi.gpa, bf.base.mapped.view.root) catch |e| {
                 bf.destroy(fi.gpa);
                 return e;
             },
         };
         fi.gpa.destroy(bf);
-        errdefer next.deinit();
+        errdefer next.deinit(fi.gpa);
 
         if (fi.work) |*old| {
             for (old.delta.journal.keys()) |rel| try next.delta.apply(next.baseView(), rel);
-            old.deinit();
+            old.deinit(fi.gpa);
         }
         fi.work = next;
         return true;
@@ -305,14 +331,15 @@ pub const FileIndex = struct {
         defer merged.deinit();
 
         const fd = try merged.writeFileOpen(sys.cwd, fi.path);
-        errdefer sys.close(fd);
+        const base = blk: {
+            defer sys.close(fd);
+            break :blk try SharedBase.create(fi.gpa, fd);
+        };
+        errdefer base.release(fi.gpa);
 
-        var mapped = try index.Mapped.openFd(fd);
-        errdefer mapped.close();
-
-        const delta = try live.Delta.init(fi.gpa, mapped.view.root);
-        w.deinit();
-        w.* = .{ .fd = fd, .mapped = mapped, .gen = gen, .delta = delta };
+        const delta = try live.Delta.init(fi.gpa, base.mapped.view.root);
+        w.deinit(fi.gpa);
+        w.* = .{ .base = base, .gen = gen, .delta = delta };
         assert(w.delta.size() == 0);
     }
 
@@ -321,10 +348,10 @@ pub const FileIndex = struct {
         const next = try fi.gpa.create(Next);
         errdefer fi.gpa.destroy(next);
 
-        var base: ?index.Mapped = if (w.fd) |fd| try index.Mapped.openFd(fd) else null;
-        errdefer if (base) |*m| m.close();
-
         const frozen: ?*live.Frozen = if (w.delta.size() > 0) try w.delta.freeze(fi.gpa) else null;
+        errdefer if (frozen) |f| f.destroy(fi.gpa);
+
+        const base: ?*SharedBase = if (w.base) |b| b.retain() else null;
         next.* = .{ .base = base, .gen = w.gen, .live = frozen };
         if (base == null and frozen == null) {
             fi.gpa.destroy(next);
@@ -355,15 +382,18 @@ pub const FileIndex = struct {
             fi.gpa.destroy(next);
             return .{ .failed = e };
         };
-        const mapped = index.Mapped.openFd(fd) catch |e| {
-            sys.close(fd);
-            fi.gpa.destroy(next);
-            return .{ .failed = e };
+        const base = blk: {
+            defer sys.close(fd);
+            break :blk SharedBase.create(fi.gpa, fd) catch |e| {
+                fi.gpa.destroy(next);
+                return .{ .failed = e };
+            };
         };
-        const count = mapped.view.count();
-        next.* = .{ .base = mapped, .gen = gen, .live = null };
+        const count = base.mapped.view.count();
+        const for_updater = base.retain();
+        next.* = .{ .base = base, .gen = gen, .live = null };
         fi.publish(next);
-        fi.handBase(fd, gen);
+        fi.handBase(for_updater, gen);
         return .{ .built = count };
     }
 
@@ -760,4 +790,74 @@ test "open removes the temp files a crashed build left" {
     try t.expect(!f.exists("names.flix.tmp"));
     try t.expect(!f.exists("names.flix.4242.7.tmp"));
     try t.expect(f.exists("other.tmp"));
+}
+
+test "repeated updates over an unchanged base reuse one SharedBase mapping and refcount cleanly" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    try f.tmp.dir.createDirPath(t.io, "docs");
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "docs/seed.txt", .data = "" });
+
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+
+    const opens_before_build = index.test_open_fd_calls.load(.monotonic);
+    fi.rebuild(.{ .ready = struct {
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+    }.ready });
+    try t.expect(fi.adopt());
+    // buildOnce maps the new base file exactly once (not twice).
+    try t.expectEqual(opens_before_build + 1, index.test_open_fd_calls.load(.monotonic));
+
+    const base_ptr = fi.current_base.?;
+    const map_ptr = fi.current.?.bytes.ptr;
+    try t.expectEqual(@as(u32, 2), base_ptr.refs.load(.monotonic));
+
+    var rel_buf: [64]u8 = undefined;
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const opens_before_updates = index.test_open_fd_calls.load(.monotonic);
+    for (0..16) |i| {
+        const rel = try std.fmt.bufPrint(&rel_buf, "docs/file-{d}.txt", .{i});
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = rel, .data = "" });
+        try t.expectEqual(Updated.published, try fi.update(&.{absPath(&f, &abs_buf, rel)}));
+        // Pending Next + current_base + work.base = 3 references.
+        try t.expectEqual(@as(u32, 3), base_ptr.refs.load(.monotonic));
+        try t.expect(fi.adopt());
+        try t.expectEqual(base_ptr, fi.current_base.?);
+        try t.expectEqual(map_ptr, fi.current.?.bytes.ptr);
+        try t.expectEqual(@as(u32, 2), base_ptr.refs.load(.monotonic));
+    }
+    try t.expectEqual(opens_before_updates, index.test_open_fd_calls.load(.monotonic));
+}
+
+test "4096 incremental updates over an unchanged base perform zero redundant mmaps" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "seed.txt", .data = "" });
+
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+    fi.rebuild(.{ .ready = struct {
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+    }.ready });
+    try t.expect(fi.adopt());
+    // Take the rebuilt base into Work before measuring incremental updates.
+    try t.expectEqual(Updated.published, try fi.update(&.{}));
+    try t.expect(fi.adopt());
+
+    const base_ptr = fi.current_base.?;
+    const opens_before = index.test_open_fd_calls.load(.monotonic);
+    var rel_buf: [64]u8 = undefined;
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    for (0..live.compact_after) |i| {
+        const rel = try std.fmt.bufPrint(&rel_buf, "inc-{d}.txt", .{i});
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = rel, .data = "" });
+        try t.expectEqual(Updated.published, try fi.update(&.{absPath(&f, &abs_buf, rel)}));
+        try t.expect(fi.adopt());
+        try t.expectEqual(base_ptr, fi.current_base.?);
+    }
+    try t.expectEqual(opens_before, index.test_open_fd_calls.load(.monotonic));
+    try t.expectEqual(@as(u32, live.compact_after), fi.current_live.?.overlay.count());
 }
