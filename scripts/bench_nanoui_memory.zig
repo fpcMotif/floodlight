@@ -2,8 +2,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const cycles: u32 = 3;
-const expiry_wait_ms: u64 = 4000;
-const poll_interval_ms: u64 = 200;
+const expiry_wait_ms: i64 = 4000;
+const poll_interval_ms: i64 = 200;
 const max_poll_ticks: u32 = 900;
 
 const Sample = struct {
@@ -64,7 +64,10 @@ pub fn main(init: std.process.Init) !void {
         stopSession(gpa, init.io, &s2);
         return err;
     };
-    sleepMs(expiry_wait_ms);
+    init.io.sleep(.fromMilliseconds(expiry_wait_ms), .awake) catch |err| {
+        stopSession(gpa, init.io, &s2);
+        return err;
+    };
     const s2_pid = s2.child.id.?;
     const exp_sample = sampleFootprint(gpa, init.io, out, s2.report_path, s2_pid) catch |err| {
         stopSession(gpa, init.io, &s2);
@@ -223,7 +226,7 @@ fn monitorUntilFinalIdle(
         if (try processNewMarkers(gpa, io, out, s, log_bytes, &seen_markers, max_peak_mb)) |idle| {
             return idle;
         }
-        sleepMs(poll_interval_ms);
+        try io.sleep(.fromMilliseconds(poll_interval_ms), .awake);
     }
     std.debug.print("bench-nanoui-memory: no final idle marker within 180 s\n", .{});
     std.process.exit(1);
@@ -406,14 +409,4 @@ fn checkBudget(out: *std.Io.Writer, label: []const u8, mb: f64, budget_mb: f64) 
         .{ label, mb, budget_mb },
     );
     return true;
-}
-
-fn sleepMs(ms: u64) void {
-    assert(ms > 0);
-    assert(ms <= 60_000);
-    var ts: std.c.timespec = .{
-        .sec = @intCast(@divFloor(ms, 1000)),
-        .nsec = @intCast((ms % 1000) * std.time.ns_per_ms),
-    };
-    _ = std.c.nanosleep(&ts, null);
 }

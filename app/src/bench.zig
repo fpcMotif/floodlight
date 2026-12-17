@@ -458,8 +458,7 @@ const BoardBenchResult = struct {
     single_m: Stats,
 };
 
-fn seedBoardStore(gpa: std.mem.Allocator) !struct { root: []u8, store: clipboard.Store } {
-    const io = std.Io.Threaded.global_single_threaded.io();
+fn seedBoardStore(gpa: std.mem.Allocator, io: std.Io) !struct { root: []u8, store: clipboard.Store } {
     const root = try std.fmt.allocPrint(gpa, "/tmp/nanospot-board-bench-{d}", .{std.c.getpid()});
     errdefer gpa.free(root);
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
@@ -478,16 +477,15 @@ fn seedBoardStore(gpa: std.mem.Allocator) !struct { root: []u8, store: clipboard
     return .{ .root = root, .store = store };
 }
 
-fn freeBoardStore(gpa: std.mem.Allocator, root: []u8, store: *clipboard.Store) void {
-    const io = std.Io.Threaded.global_single_threaded.io();
+fn freeBoardStore(gpa: std.mem.Allocator, io: std.Io, root: []u8, store: *clipboard.Store) void {
     store.close();
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     gpa.free(root);
 }
 
-pub fn measureBoardKeystroke(gpa: std.mem.Allocator, runs: usize) !Stats {
-    var seeded = try seedBoardStore(gpa);
-    defer freeBoardStore(gpa, seeded.root, &seeded.store);
+pub fn measureBoardKeystroke(gpa: std.mem.Allocator, io: std.Io, runs: usize) !Stats {
+    var seeded = try seedBoardStore(gpa, io);
+    defer freeBoardStore(gpa, io, seeded.root, &seeded.store);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -511,9 +509,9 @@ pub fn measureBoardKeystroke(gpa: std.mem.Allocator, runs: usize) !Stats {
     return summarize(samples);
 }
 
-fn measureBoardKeystrokes(gpa: std.mem.Allocator, runs: usize) !BoardBenchResult {
-    var seeded = try seedBoardStore(gpa);
-    defer freeBoardStore(gpa, seeded.root, &seeded.store);
+fn measureBoardKeystrokes(gpa: std.mem.Allocator, io: std.Io, runs: usize) !BoardBenchResult {
+    var seeded = try seedBoardStore(gpa, io);
+    defer freeBoardStore(gpa, io, seeded.root, &seeded.store);
 
     var b: board_mod.Board = .init(gpa, &seeded.store, .wall_clock);
     defer b.deinit();
@@ -578,8 +576,8 @@ pub fn main(init: std.process.Init) !void {
     const built = try measureKeystrokeToBuiltFrame(gpa, init.io, frame_runs);
     const icons = try measureFirstFrameWithIcons(gpa, init.io, icon_runs);
     const built_summon = try measureHotKeyToBuiltFrame(gpa, default_runs);
-    const board_keystroke = try measureBoardKeystroke(gpa, board_runs);
-    const board_narrowed = try measureBoardKeystrokes(gpa, board_runs);
+    const board_keystroke = try measureBoardKeystroke(gpa, init.io, board_runs);
+    const board_narrowed = try measureBoardKeystrokes(gpa, init.io, board_runs);
 
     try out.print(
         "NANOSPOT_BENCH metric=keystroke_to_publication apps={d} runs={d} p50_us={d:.2} p99_us={d:.2} budget_p99_us={d:.2}\n",
