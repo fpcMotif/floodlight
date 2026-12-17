@@ -337,6 +337,7 @@ pub const Shell = struct {
             .suggest = suggestHook,
         });
         s.icons.initInPlace(gpa, metrics.top_hit_icon_size * default_display_scale);
+        s.icons.setClock(host.clock);
         std.debug.assert(s.panel.hooks.ctx == @as(?*anyopaque, s));
         std.debug.assert(s.presence.effects.ctx == @as(?*anyopaque, s));
     }

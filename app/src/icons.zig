@@ -1,14 +1,18 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const mac = @import("mac.zig");
+const clipboard_model = @import("clipboard/model.zig");
 
-pub const max_icons: usize = 64;
+pub const max_icons: usize = 256;
 pub const max_kept_thumbnails: usize = 16;
 const max_transient_images: usize = 32;
 const max_transient_bytes: usize = 8 * 1024 * 1024;
 const max_seen: usize = max_icons * 4;
 const max_batch: usize = 16;
+pub const max_retry_attempts: u8 = 3;
+pub const retry_cooldown_seconds: f64 = 5.0;
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
 const qos_class_user_initiated: c_uint = 0x19;
@@ -47,7 +51,9 @@ pub fn keyFor(buf: []u8, path: []const u8, kind: Kind) ?[]const u8 {
     if (kind == .app or std.ascii.eqlIgnoreCase(ext, "app")) {
         return std.fmt.bufPrint(buf, "app:{s}", .{trimmed}) catch null;
     }
-    if (kind == .folder) return "folder";
+    if (kind == .folder) {
+        return std.fmt.bufPrint(buf, "folder:{s}", .{trimmed}) catch null;
+    }
     if (kind == .file) {
         if (4 + ext.len > buf.len) return null;
         @memcpy(buf[0..4], "ext:");
@@ -58,7 +64,14 @@ pub fn keyFor(buf: []u8, path: []const u8, kind: Kind) ?[]const u8 {
 }
 
 pub const Cache = struct {
-    const SeenState = enum { queued, failed };
+    const FailedState = struct {
+        retry_after: f64,
+        attempts: u8,
+    };
+    const SeenState = union(enum) {
+        queued: u8,
+        failed: FailedState,
+    };
     const Bucket = enum { icon, kept_image, transient_image };
 
     const Payload = union(enum) {
@@ -93,7 +106,8 @@ pub const Cache = struct {
 
     gpa: std.mem.Allocator,
     icon_px: f64,
-    entries: std.StringHashMapUnmanaged(mac.Icon) = .empty,
+    clock: clipboard_model.Clock = .wall_clock,
+    entries: std.StringArrayHashMapUnmanaged(mac.Icon) = .empty,
     seen: std.StringHashMapUnmanaged(SeenState) = .empty,
     kept_images: std.StringHashMapUnmanaged(mac.Icon) = .empty,
     kept_seen: std.StringHashMapUnmanaged(SeenState) = .empty,
@@ -137,7 +151,7 @@ pub const Cache = struct {
         c.freeAllQueued();
         c.pending_jobs.deinit(c.gpa);
         c.ready.deinit(c.gpa);
-        c.freeMap(&c.entries);
+        c.freeArrayMap(&c.entries);
         c.entries.deinit(c.gpa);
         c.freeSeenMap(&c.seen);
         c.seen.deinit(c.gpa);
@@ -150,6 +164,10 @@ pub const Cache = struct {
         c.freeSeenMap(&c.transient_seen);
         c.transient_seen.deinit(c.gpa);
         c.* = undefined;
+    }
+
+    pub fn setClock(c: *Cache, clock: clipboard_model.Clock) void {
+        c.clock = clock;
     }
 
     pub fn setDecoder(c: *Cache, decode_ctx: ?*anyopaque, decode_fn: DecodeFn) void {
@@ -223,11 +241,18 @@ pub const Cache = struct {
     pub fn decodeOrEnqueue(c: *Cache, key: []const u8, bytes: []const u8, max_w: u32, max_h: u32, keep_across_hide: bool) ?Image {
         if (c.lookupImage(key)) |img| return img;
         if (!c.worker_started or bytes.len == 0 or key.len == 0) return null;
-        if (c.kept_seen.contains(key) or c.transient_seen.contains(key)) return null;
+        const now = c.clock.now();
+        if (isSeenBlocked(&c.kept_seen, key, now) or isSeenBlocked(&c.transient_seen, key, now)) return null;
         if (keep_across_hide and c.kept_images.count() + c.kept_in_flight < max_kept_thumbnails) {
-            c.enqueueImage(.kept_image, &c.kept_seen, &c.kept_in_flight, 0, key, bytes, max_w, max_h);
+            const carried = failedAttempts(&c.transient_seen, key);
+            if (c.enqueueImage(.kept_image, &c.kept_seen, &c.kept_in_flight, 0, key, bytes, max_w, max_h, carried)) {
+                if (c.transient_seen.fetchRemove(key)) |old| c.gpa.free(old.key);
+            }
         } else {
-            c.enqueueImage(.transient_image, &c.transient_seen, &c.transient_in_flight, c.session_seq, key, bytes, max_w, max_h);
+            const carried = failedAttempts(&c.kept_seen, key);
+            if (c.enqueueImage(.transient_image, &c.transient_seen, &c.transient_in_flight, c.session_seq, key, bytes, max_w, max_h, carried)) {
+                if (c.kept_seen.fetchRemove(key)) |old| c.gpa.free(old.key);
+            }
         }
         return null;
     }
@@ -282,19 +307,22 @@ pub const Cache = struct {
         bytes: []const u8,
         max_w: u32,
         max_h: u32,
-    ) void {
-        if (bucket == .transient_image and counter.* >= max_transient_images) return;
-        const job_bytes = c.gpa.dupe(u8, bytes) catch return;
-        if (!c.enqueuePayload(bucket, seen_map, counter, seq, key, .{ .encoded = .{ .bytes = job_bytes, .max_w = max_w, .max_h = max_h } })) {
+        prior_attempts: u8,
+    ) bool {
+        if (bucket == .transient_image and counter.* >= max_transient_images) return false;
+        const job_bytes = c.gpa.dupe(u8, bytes) catch return false;
+        if (!c.enqueuePayload(bucket, seen_map, counter, seq, key, .{ .encoded = .{ .bytes = job_bytes, .max_w = max_w, .max_h = max_h } }, prior_attempts)) {
             c.gpa.free(job_bytes);
+            return false;
         }
+        return true;
     }
 
     fn enqueueKey(c: *Cache, key: []const u8, path: []const u8) void {
         if (!c.worker_started) return;
-        if (c.entries.count() + c.in_flight >= max_icons) return;
+        if (c.in_flight >= max_icons) return;
         const job_path = c.gpa.dupe(u8, path) catch return;
-        if (!c.enqueuePayload(.icon, &c.seen, &c.in_flight, c.session_seq, key, .{ .path = job_path })) {
+        if (!c.enqueuePayload(.icon, &c.seen, &c.in_flight, c.session_seq, key, .{ .path = job_path }, 0)) {
             c.gpa.free(job_path);
         }
     }
@@ -307,19 +335,40 @@ pub const Cache = struct {
         seq: u64,
         key: []const u8,
         payload: Payload,
+        prior_attempts: u8,
     ) bool {
-        if (seen_map.contains(key)) return false;
-        if (seen_map.count() >= max_seen) return false;
-        const seen_key = c.gpa.dupe(u8, key) catch return false;
-        const job_key = c.gpa.dupe(u8, key) catch {
-            c.gpa.free(seen_key);
-            return false;
-        };
-        seen_map.put(c.gpa, seen_key, .queued) catch {
-            c.gpa.free(job_key);
-            c.gpa.free(seen_key);
-            return false;
-        };
+        const now = c.clock.now();
+        var prev_failed: ?FailedState = null;
+        if (seen_map.getEntry(key)) |entry| {
+            switch (entry.value_ptr.*) {
+                .queued => return false,
+                .failed => |f| {
+                    if (f.attempts >= max_retry_attempts or now < f.retry_after) return false;
+                    prev_failed = f;
+                },
+            }
+        } else {
+            if (prior_attempts >= max_retry_attempts) return false;
+            if (seen_map.count() >= max_seen) {
+                c.pruneExpiredFailed(seen_map, now);
+                if (seen_map.count() >= max_seen) return false;
+            }
+        }
+
+        const job_key = c.gpa.dupe(u8, key) catch return false;
+        if (prev_failed) |f| {
+            seen_map.getPtr(key).?.* = .{ .queued = f.attempts + 1 };
+        } else {
+            const seen_key = c.gpa.dupe(u8, key) catch {
+                c.gpa.free(job_key);
+                return false;
+            };
+            seen_map.put(c.gpa, seen_key, .{ .queued = prior_attempts + 1 }) catch {
+                c.gpa.free(job_key);
+                c.gpa.free(seen_key);
+                return false;
+            };
+        }
         {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
@@ -329,7 +378,11 @@ pub const Cache = struct {
                 .key = job_key,
                 .payload = payload,
             }) catch {
-                if (seen_map.fetchRemove(key)) |old| c.gpa.free(old.key);
+                if (prev_failed) |f| {
+                    if (seen_map.getPtr(key)) |st| st.* = .{ .failed = f };
+                } else {
+                    if (seen_map.fetchRemove(key)) |old| c.gpa.free(old.key);
+                }
                 c.gpa.free(job_key);
                 return false;
             };
@@ -337,6 +390,57 @@ pub const Cache = struct {
         }
         counter.* += 1;
         return true;
+    }
+
+    fn isSeenBlocked(seen_map: *const std.StringHashMapUnmanaged(SeenState), key: []const u8, now: f64) bool {
+        const state = seen_map.get(key) orelse return false;
+        return switch (state) {
+            .queued => true,
+            .failed => |f| f.attempts >= max_retry_attempts or now < f.retry_after,
+        };
+    }
+
+    fn failedAttempts(seen_map: *const std.StringHashMapUnmanaged(SeenState), key: []const u8) u8 {
+        const state = seen_map.get(key) orelse return 0;
+        return switch (state) {
+            .queued => |a| a,
+            .failed => |f| f.attempts,
+        };
+    }
+
+    fn pruneExpiredFailed(c: *Cache, seen_map: *std.StringHashMapUnmanaged(SeenState), now: f64) void {
+        var dead: [64][]const u8 = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = seen_map.iterator();
+            while (it.next()) |e| {
+                switch (e.value_ptr.*) {
+                    .queued => {},
+                    .failed => |f| if (now >= f.retry_after) {
+                        dead[n] = e.key_ptr.*;
+                        n += 1;
+                        if (n == dead.len) break;
+                    },
+                }
+            }
+            if (n == 0) break;
+            for (dead[0..n]) |k| {
+                if (seen_map.fetchRemove(k)) |old| c.gpa.free(old.key);
+            }
+        }
+    }
+
+    fn markFailed(c: *Cache, seen_map: *std.StringHashMapUnmanaged(SeenState), key: []const u8) void {
+        if (seen_map.getPtr(key)) |st| {
+            const attempts: u8 = switch (st.*) {
+                .queued => |a| a,
+                .failed => |f| f.attempts,
+            };
+            st.* = .{ .failed = .{
+                .retry_after = c.clock.now() + retry_cooldown_seconds,
+                .attempts = attempts,
+            } };
+        }
     }
 
     pub fn poll(c: *Cache) bool {
@@ -372,7 +476,14 @@ pub const Cache = struct {
         std.debug.assert(c.in_flight > 0);
         c.in_flight -= 1;
         if (res.icon) |ic| {
-            if (c.entries.count() < max_icons and !c.entries.contains(res.key)) {
+            if (!c.entries.contains(res.key)) {
+                while (c.entries.count() >= max_icons) {
+                    const old_key = c.entries.keys()[0];
+                    const old_val = c.entries.values()[0];
+                    c.entries.orderedRemoveAt(0);
+                    c.gpa.free(old_key);
+                    old_val.deinit(c.gpa);
+                }
                 if (c.entries.put(c.gpa, res.key, ic)) |_| {
                     if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
                     return true;
@@ -383,7 +494,7 @@ pub const Cache = struct {
             ic.deinit(c.gpa);
             return false;
         }
-        if (c.seen.getPtr(res.key)) |st| st.* = .failed;
+        c.markFailed(&c.seen, res.key);
         c.gpa.free(res.key);
         return false;
     }
@@ -408,7 +519,7 @@ pub const Cache = struct {
             ic.deinit(c.gpa);
             return false;
         }
-        if (c.kept_seen.getPtr(res.key)) |st| st.* = .failed;
+        c.markFailed(&c.kept_seen, res.key);
         c.gpa.free(res.key);
         return false;
     }
@@ -445,7 +556,7 @@ pub const Cache = struct {
             ic.deinit(c.gpa);
             return false;
         }
-        if (c.transient_seen.getPtr(res.key)) |st| st.* = .failed;
+        c.markFailed(&c.transient_seen, res.key);
         c.gpa.free(res.key);
         return false;
     }
@@ -467,7 +578,7 @@ pub const Cache = struct {
             }
             c.mutex.unlock(c.io);
         }
-        c.freeMap(&c.entries);
+        c.freeArrayMap(&c.entries);
         c.entries.clearRetainingCapacity();
         c.freeSeenMap(&c.seen);
         c.seen.clearRetainingCapacity();
@@ -528,11 +639,15 @@ pub const Cache = struct {
         }
     }
 
-    fn freeTransient(c: *Cache) void {
-        for (c.transient_images.keys(), c.transient_images.values()) |k, v| {
+    fn freeArrayMap(c: *Cache, map: *std.StringArrayHashMapUnmanaged(mac.Icon)) void {
+        for (map.keys(), map.values()) |k, v| {
             c.gpa.free(k);
             v.deinit(c.gpa);
         }
+    }
+
+    fn freeTransient(c: *Cache) void {
+        c.freeArrayMap(&c.transient_images);
         c.transient_bytes = 0;
     }
 
@@ -556,7 +671,7 @@ pub const Cache = struct {
     }
 
     fn run(c: *Cache) void {
-        _ = pthread_set_qos_class_self_np(qos_class_user_initiated, 0);
+        if (builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(qos_class_user_initiated, 0);
         while (!c.stopped) {
             var job: Job = undefined;
             {
@@ -623,9 +738,9 @@ test "keyFor normalizes bundles, folders, extensions, and unknown paths" {
     try t.expectEqualStrings("app:/Applications/Calendar.app", keyFor(&buf, "/Applications/Calendar.app", .app).?);
     try t.expectEqualStrings("app:/Applications/Calendar.app", keyFor(&buf, "/Applications/Calendar.app/", .unknown).?);
     try t.expectEqualStrings("app:/Applications/Notes.APP", keyFor(&buf, "/Applications/Notes.APP", .unknown).?);
-    try t.expectEqualStrings("folder", keyFor(&buf, "/Users/f/alpha", .folder).?);
-    try t.expectEqualStrings("folder", keyFor(&buf, "/Users/f/beta.dir/", .folder).?);
-    try t.expectEqualStrings("folder", keyFor(&buf, "/", .folder).?);
+    try t.expectEqualStrings("folder:/Users/f/alpha", keyFor(&buf, "/Users/f/alpha", .folder).?);
+    try t.expectEqualStrings("folder:/Users/f/beta.dir", keyFor(&buf, "/Users/f/beta.dir/", .folder).?);
+    try t.expectEqualStrings("folder:/", keyFor(&buf, "/", .folder).?);
     try t.expectEqualStrings("ext:pdf", keyFor(&buf, "/Users/f/first.pdf", .file).?);
     try t.expectEqualStrings("ext:pdf", keyFor(&buf, "/Users/f/SECOND.PDF", .file).?);
     try t.expectEqualStrings("ext:", keyFor(&buf, "/Users/f/.gitignore", .file).?);
@@ -634,6 +749,210 @@ test "keyFor normalizes bundles, folders, extensions, and unknown paths" {
 
     var tiny: [4]u8 = undefined;
     try t.expect(keyFor(&tiny, "/Applications/Calendar.app", .app) == null);
+    try t.expect(keyFor(&tiny, "/Users/f/alpha", .folder) == null);
     try t.expect(keyFor(&tiny, "/Users/f/first.pdf", .file) == null);
     try t.expect(keyFor(&tiny, "/Users/f/Makefile", .unknown) == null);
+}
+
+const TestClock = struct {
+    now: f64 = 1000,
+
+    fn read(ctx: ?*anyopaque) f64 {
+        const c: *TestClock = @ptrCast(@alignCast(ctx));
+        return c.now;
+    }
+
+    fn advance(c: *TestClock, seconds: f64) void {
+        c.now += seconds;
+    }
+
+    fn binding(c: *TestClock) clipboard_model.Clock {
+        return .{ .ctx = c, .read = read };
+    }
+};
+
+const TestWake = struct {
+    sem: std.Io.Semaphore = .{ .permits = 0 },
+
+    fn wake(ctx: ?*anyopaque) void {
+        const w: *TestWake = @ptrCast(@alignCast(ctx));
+        w.sem.post(t.io);
+    }
+
+    fn wait(w: *TestWake) void {
+        w.sem.waitUncancelable(t.io);
+    }
+
+    fn binding(w: *TestWake) Wake {
+        return .{ .ctx = w, .wake = wake };
+    }
+};
+
+const TestFetchSpy = struct {
+    fetch_calls: std.atomic.Value(usize) = .init(0),
+    decode_calls: std.atomic.Value(usize) = .init(0),
+    fail_fetch: std.atomic.Value(bool) = .init(false),
+    fail_decode: std.atomic.Value(bool) = .init(false),
+
+    fn fetch(ctx: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8, _: f64) ?mac.Icon {
+        const spy: *TestFetchSpy = @ptrCast(@alignCast(ctx));
+        _ = spy.fetch_calls.fetchAdd(1, .seq_cst);
+        if (spy.fail_fetch.load(.seq_cst)) return null;
+        const bgra = gpa.alloc(u8, 4) catch return null;
+        @memset(bgra, 0xff);
+        return .{ .bgra = bgra, .width = 1, .height = 1 };
+    }
+
+    fn decode(ctx: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8, _: u32, _: u32) ?mac.Icon {
+        const spy: *TestFetchSpy = @ptrCast(@alignCast(ctx));
+        _ = spy.decode_calls.fetchAdd(1, .seq_cst);
+        if (spy.fail_decode.load(.seq_cst)) return null;
+        const bgra = gpa.alloc(u8, 4) catch return null;
+        @memset(bgra, 0xff);
+        return .{ .bgra = bgra, .width = 1, .height = 1 };
+    }
+};
+
+fn drainCache(cache: *Cache, wake: *TestWake) void {
+    while (cache.hasPending()) {
+        wake.wait();
+        _ = cache.poll();
+    }
+}
+
+test "cache evicts oldest entries past max_icons and can re-fetch evicted keys" {
+    var clock: TestClock = .{};
+    var wake: TestWake = .{};
+    var spy: TestFetchSpy = .{};
+    var cache: Cache = undefined;
+    cache.initInPlace(t.allocator, 64);
+    defer cache.deinit();
+    cache.setClock(clock.binding());
+    cache.startWorker(t.io, &spy, TestFetchSpy.fetch, wake.binding());
+
+    var path_buf: [64]u8 = undefined;
+    const total = max_icons + 12;
+    for (0..total) |i| {
+        const path = try std.fmt.bufPrint(&path_buf, "/Applications/App{d}.app", .{i});
+        _ = cache.lookupOrEnqueue(path, .app);
+        if (cache.in_flight >= max_icons / 2) drainCache(&cache, &wake);
+    }
+    drainCache(&cache, &wake);
+
+    try t.expectEqual(max_icons, cache.count());
+    try t.expectEqual(total, spy.fetch_calls.load(.seq_cst));
+    try t.expect(!cache.entries.contains("app:/Applications/App0.app"));
+    try t.expect(!cache.entries.contains("app:/Applications/App11.app"));
+    try t.expect(cache.entries.contains("app:/Applications/App12.app"));
+    const last_key = try std.fmt.bufPrint(&path_buf, "app:/Applications/App{d}.app", .{total - 1});
+    try t.expect(cache.entries.contains(last_key));
+
+    // Evicted key can be fetched again later.
+    try t.expect(cache.lookupOrEnqueue("/Applications/App0.app", .app) == null);
+    drainCache(&cache, &wake);
+    try t.expectEqual(max_icons, cache.count());
+    try t.expectEqual(total + 1, spy.fetch_calls.load(.seq_cst));
+    try t.expect(cache.entries.contains("app:/Applications/App0.app"));
+    try t.expect(!cache.entries.contains("app:/Applications/App12.app"));
+}
+
+test "transient fetch and decode failures retry after cooldown and permanent failures stop at attempt cap" {
+    var clock: TestClock = .{};
+    var wake: TestWake = .{};
+    var spy: TestFetchSpy = .{};
+    var cache: Cache = undefined;
+    cache.initInPlace(t.allocator, 64);
+    defer cache.deinit();
+    cache.setClock(clock.binding());
+    cache.setDecoder(&spy, TestFetchSpy.decode);
+    cache.startWorker(t.io, &spy, TestFetchSpy.fetch, wake.binding());
+
+    // Transient icon fetch failure recovers after cooldown.
+    spy.fail_fetch.store(true, .seq_cst);
+    try t.expect(cache.lookupOrEnqueue("/Applications/Transient.app", .app) == null);
+    drainCache(&cache, &wake);
+    try t.expectEqual(@as(usize, 1), spy.fetch_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 0), cache.count());
+
+    // Within cooldown: does not re-enqueue.
+    clock.advance(retry_cooldown_seconds - 1.0);
+    try t.expect(cache.lookupOrEnqueue("/Applications/Transient.app", .app) == null);
+    try t.expect(!cache.hasPending());
+    try t.expectEqual(@as(usize, 1), spy.fetch_calls.load(.seq_cst));
+
+    // After cooldown: retries and succeeds.
+    clock.advance(1.0);
+    spy.fail_fetch.store(false, .seq_cst);
+    try t.expect(cache.lookupOrEnqueue("/Applications/Transient.app", .app) == null);
+    try t.expect(cache.hasPending());
+    drainCache(&cache, &wake);
+    try t.expectEqual(@as(usize, 2), spy.fetch_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 1), cache.count());
+    try t.expect(cache.lookupOrEnqueue("/Applications/Transient.app", .app) != null);
+
+    // Permanently failing key stops after max_retry_attempts.
+    spy.fail_fetch.store(true, .seq_cst);
+    const before_perm = spy.fetch_calls.load(.seq_cst);
+    for (0..max_retry_attempts) |attempt| {
+        if (attempt > 0) clock.advance(retry_cooldown_seconds);
+        _ = cache.lookupOrEnqueue("/Applications/Broken.app", .app);
+        try t.expect(cache.hasPending());
+        drainCache(&cache, &wake);
+    }
+    try t.expectEqual(before_perm + max_retry_attempts, spy.fetch_calls.load(.seq_cst));
+    clock.advance(retry_cooldown_seconds * 10.0);
+    _ = cache.lookupOrEnqueue("/Applications/Broken.app", .app);
+    try t.expect(!cache.hasPending());
+    try t.expectEqual(before_perm + max_retry_attempts, spy.fetch_calls.load(.seq_cst));
+
+    // Transient clipboard decode failure (transient bucket) recovers after cooldown.
+    spy.fail_decode.store(true, .seq_cst);
+    try t.expect(cache.decodeOrEnqueue("preview:1", "png", 64, 64, false) == null);
+    drainCache(&cache, &wake);
+    try t.expectEqual(@as(usize, 1), spy.decode_calls.load(.seq_cst));
+    clock.advance(retry_cooldown_seconds - 0.5);
+    try t.expect(cache.decodeOrEnqueue("preview:1", "png", 64, 64, false) == null);
+    try t.expect(!cache.hasPending());
+    clock.advance(0.5);
+    spy.fail_decode.store(false, .seq_cst);
+    try t.expect(cache.decodeOrEnqueue("preview:1", "png", 64, 64, false) == null);
+    try t.expect(cache.hasPending());
+    drainCache(&cache, &wake);
+    try t.expectEqual(@as(usize, 2), spy.decode_calls.load(.seq_cst));
+    try t.expect(cache.lookupImage("preview:1") != null);
+}
+
+test "seen map prunes expired failed entries when full so new requests are not blocked" {
+    var clock: TestClock = .{};
+    var wake: TestWake = .{};
+    var spy: TestFetchSpy = .{};
+    spy.fail_fetch.store(true, .seq_cst);
+
+    var cache: Cache = undefined;
+    cache.initInPlace(t.allocator, 64);
+    defer cache.deinit();
+    cache.setClock(clock.binding());
+    cache.startWorker(t.io, &spy, TestFetchSpy.fetch, wake.binding());
+
+    var path_buf: [64]u8 = undefined;
+    for (0..max_seen) |i| {
+        const path = try std.fmt.bufPrint(&path_buf, "/Applications/Fail{d}.app", .{i});
+        _ = cache.lookupOrEnqueue(path, .app);
+        if (cache.in_flight >= max_icons / 2) drainCache(&cache, &wake);
+    }
+    drainCache(&cache, &wake);
+    try t.expectEqual(max_seen, cache.seen.count());
+
+    // While all failed entries are still in cooldown, a new key is rejected.
+    spy.fail_fetch.store(false, .seq_cst);
+    _ = cache.lookupOrEnqueue("/Applications/Fresh.app", .app);
+    try t.expect(!cache.hasPending());
+
+    // Once cooldown expires, pruning clears expired failed entries and admits the new key.
+    clock.advance(retry_cooldown_seconds);
+    _ = cache.lookupOrEnqueue("/Applications/Fresh.app", .app);
+    try t.expect(cache.hasPending());
+    drainCache(&cache, &wake);
+    try t.expectEqual(@as(usize, 1), cache.count());
+    try t.expect(cache.entries.contains("app:/Applications/Fresh.app"));
 }
