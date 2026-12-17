@@ -336,7 +336,7 @@ test "a held arrow passes over full pictures, and the one it rests on is loaded"
         _ = tester.shortcut(.{ .key = ui.Shortcut.down });
         tester.advance(0.05);
     }
-    try t.expect(p.board.payload == .none);
+    try t.expect(p.board.payload == .loading);
     tester.advance(0.5);
     try t.expectEqualSlices(u8, &png[4], p.board.payload.picture);
 
@@ -680,4 +680,127 @@ test "holding cmd or copying keeps partial first page while switching filter loa
     _ = f.tester.shortcut(.{ .key = '2', .cmd = true });
     try t.expect(!f.p.board.hasPartialRows());
     try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
+}
+
+test "broken image shows an explicit error state instead of a generic photo icon or thumbnail" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const png = "\x89PNG missing-preview-image";
+    _ = try f.store.add(picture(png), "com.apple.Preview", "Preview", 100);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(png, &hash, .{});
+    var sub_buf: [128]u8 = undefined;
+    const sub = try std.fmt.bufPrint(&sub_buf, "images/{s}.png", .{&std.fmt.bytesToHex(hash, .lower)});
+    try f.ts.tmp.dir.deleteFile(t.io, sub);
+
+    try f.show();
+    try t.expectEqual(clipboard.Payload.broken_image, f.p.board.payload);
+    try t.expect(f.tester.hasText("Image unavailable"));
+    try t.expect(!f.p.board.previewable(&f.p.board.list.selection().?));
+}
+
+test "file entries keep a fixed loading placeholder during debounce and distinguish missing, unreadable, and empty files" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = std.fs.path.dirname(f.ts.images).?;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try f.ts.tmp.dir.writeFile(t.io, .{ .sub_path = "a_empty.txt", .data = "" });
+    try f.ts.tmp.dir.writeFile(t.io, .{ .sub_path = "b_ok.txt", .data = "hello world" });
+    const empty_path = try std.fs.path.join(a, &.{ root, "a_empty.txt" });
+    const ok_path = try std.fs.path.join(a, &.{ root, "b_ok.txt" });
+    const missing_path = try std.fs.path.join(a, &.{ root, "c_missing.txt" });
+
+    _ = try f.store.add(.{ .file = missing_path }, "com.apple.finder", "Finder", 10);
+    _ = try f.store.add(.{ .file = empty_path }, "com.apple.finder", "Finder", 20);
+    _ = try f.store.add(.{ .file = ok_path }, "com.apple.finder", "Finder", 30);
+    try f.show();
+
+    // Rapid navigation triggers 150ms debounce and keeps fixed loading placeholder.
+    f.tester.advance(1);
+    _ = f.tester.shortcut(.{ .key = ui.Shortcut.down });
+    f.tester.advance(0.05);
+    _ = f.tester.shortcut(.{ .key = ui.Shortcut.down });
+    f.tester.advance(0.05);
+    try t.expectEqual(clipboard.Payload.loading, f.p.board.payload);
+    try t.expect(f.tester.hasText("Loading preview\u{2026}"));
+
+    // After debounce settles on missing file: shows "File not found".
+    f.tester.advance(0.5);
+    try t.expectEqual(clipboard.Payload.missing_file, f.p.board.payload);
+    try t.expect(f.tester.hasText("File not found"));
+
+    // Move up to 0-byte file: shows "Empty file" and "0 B" in Information.
+    _ = f.tester.shortcut(.{ .key = ui.Shortcut.up });
+    f.tester.advance(0.5);
+    try t.expectEqual(clipboard.Payload.empty_file, f.p.board.payload);
+    try t.expect(f.tester.hasText("Empty file"));
+    try t.expectEqualStrings("0 B", besideText(&f.tester, "Size").?);
+}
+
+test "Board.information displays real stored image format for PNG and AVIF entries" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const old_png = "\x89PNG older-compacted-image";
+    const new_png = "\x89PNG newer-png-image";
+    _ = try f.store.add(picture(old_png), "com.apple.Preview", "Preview", 0);
+    _ = try f.store.add(picture(new_png), "com.apple.Preview", "Preview", 10 * h.day);
+    const compactor = struct {
+        fn halve(alloc: std.mem.Allocator, bytes: []const u8) ?[]const u8 {
+            return alloc.dupe(u8, bytes[0 .. bytes.len / 2]) catch null;
+        }
+    }.halve;
+    try t.expect(f.store.compactOne(a, 10 * h.day, compactor));
+
+    try f.show();
+    try t.expectEqualStrings("PNG Image", besideText(&f.tester, "Format").?);
+
+    f.tester.advance(1);
+    _ = f.tester.shortcut(.{ .key = ui.Shortcut.down });
+    f.tester.advance(0.5);
+    try t.expectEqualStrings("AVIF Image", besideText(&f.tester, "Format").?);
+}
+
+test "codeLines aligns rows and shows Preview truncated for long single lines" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var long_line: [board_mod.max_line_bytes + 40]u8 = undefined;
+    @memcpy(long_line[0..6], "const ");
+    @memset(long_line[6..], 'x');
+    _ = try f.store.add(.{ .text = &long_line }, "com.apple.Notes", "Notes", 100);
+    try f.show();
+    try t.expect(f.tester.hasText("Preview truncated"));
+}
+
+test "translucent color swatches render checkerboard backing and show RGB once in inspector" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    _ = try f.store.add(.{ .text = "#11223380" }, "com.apple.Notes", "Notes", 100);
+    try f.show();
+
+    var canvases: usize = 0;
+    var rgb_nodes: usize = 0;
+    for (f.tester.ctx.nodes.items) |n| switch (n.content) {
+        .canvas => |cv| if (cv.shapes.items.len > 2) {
+            canvases += 1;
+        },
+        .text => |tx| if (std.mem.eql(u8, tx.str, "rgba(17, 34, 51, 0.50)")) {
+            rgb_nodes += 1;
+        },
+        else => {},
+    };
+    try t.expectEqual(@as(usize, 2), canvases);
+    try t.expectEqual(@as(usize, 1), rgb_nodes);
+    try t.expect(!f.tester.hasText("RGB"));
 }

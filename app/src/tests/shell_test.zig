@@ -19,6 +19,7 @@ const HostSpy = struct {
     change_count: isize = 1,
     clip_text: []const u8 = "",
     fail_next_read: bool = false,
+    fail_next_write: bool = false,
     trusted: bool = true,
     front_pid: i32 = 77,
     front_bundle: []const u8 = "com.apple.Safari",
@@ -58,9 +59,14 @@ const HostSpy = struct {
         spy.revealed.append(t.allocator, copy) catch t.allocator.free(copy);
     }
 
-    fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) void {
+    fn writeClipboard(ctx: ?*anyopaque, _: clipboard.Kind, _: []const u8, _: ?[]const u8) bool {
         const spy: *HostSpy = @ptrCast(@alignCast(ctx));
+        if (spy.fail_next_write) {
+            spy.fail_next_write = false;
+            return false;
+        }
         spy.clipboard_writes += 1;
+        return true;
     }
 
     fn frontmost(ctx: ?*anyopaque, arena: std.mem.Allocator) mac.RunningApp {
@@ -1249,4 +1255,51 @@ test "⌘, in the panel hides it and asks the host to open Settings" {
     try t.expectEqual(shell_mod.WindowOp.hide, out.window);
     try t.expect(out.action == .none);
     try t.expect(!sh.submitting);
+}
+
+test "pasting a missing or corrupt image keeps the panel open, skips Command-V, and surfaces an error" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    const png = "\x89PNG corrupt-or-missing-image";
+    _ = try store.add(h.picture(png), "com.apple.Preview", "Preview", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    _ = sh.hotKey(.clipboard, false);
+    const entry = sh.panel.board.list.selection().?;
+
+    // 1. Corrupt image: host.write_clipboard returns false -> panel stays open, no paste delivered.
+    spy.fail_next_write = true;
+    sh.panel.ask(.{ .clipboard = .{ .paste = entry } });
+    const corrupt_out = sh.applyPending();
+    try t.expectEqual(shell_mod.WindowOp.none, corrupt_out.window);
+    try t.expectEqual(shell_mod.PasteOp.none, corrupt_out.paste);
+    try t.expect(!sh.isHidden());
+    try t.expect(corrupt_out.redraw);
+    try t.expectEqual(@as(?i64, entry.id), sh.panel.board.copy_error_id);
+    try t.expect(sh.panel.board.copy_error_message.len > 0);
+    try t.expectEqual(@as(usize, 0), spy.clipboard_writes);
+
+    // 2. Missing image file on disk: write_clipboard is not called, menu paste stays open.
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(png, &hash, .{});
+    var sub_buf: [128]u8 = undefined;
+    const sub = try std.fmt.bufPrint(&sub_buf, "images/{s}.png", .{&std.fmt.bytesToHex(hash, .lower)});
+    try ts.tmp.dir.deleteFile(t.io, sub);
+
+    const missing_out = sh.applyBoardMenu(entry, .paste);
+    try t.expectEqual(shell_mod.WindowOp.none, missing_out.window);
+    try t.expectEqual(shell_mod.PasteOp.none, missing_out.paste);
+    try t.expect(!sh.isHidden());
+    try t.expect(missing_out.redraw);
+    try t.expectEqual(@as(usize, 0), spy.clipboard_writes);
+    try t.expectEqual(@as(?i64, entry.id), sh.panel.board.copy_error_id);
 }
