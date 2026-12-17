@@ -2,18 +2,30 @@ import Foundation
 import os
 
 final class ClipboardExclusionStore: @unchecked Sendable {
+    static let defaultExcludedBundleIDs: Set<String> = [
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.dashlane.Dashlane",
+        "com.lastpass.LastPass",
+        "in.sinew.Enpass-Desktop",
+        "com.outercorner.secrets",
+    ]
+
     private let defaults: UserDefaults
     private let key = "clipboard-exclusions-v1"
     private let exclusions: OSAllocatedUnfairLock<Set<String>>
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: key),
-           let decoded = try? JSONDecoder().decode(Set<String>.self, from: data)
-        {
+        if let data = defaults.data(forKey: key) {
+            let decoded = (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
             exclusions = OSAllocatedUnfairLock(initialState: decoded)
         } else {
-            exclusions = OSAllocatedUnfairLock(initialState: [])
+            exclusions = OSAllocatedUnfairLock(initialState: Self.defaultExcludedBundleIDs)
         }
     }
 
