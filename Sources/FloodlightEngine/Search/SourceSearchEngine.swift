@@ -47,7 +47,7 @@ package protocol FileSource: Sendable {
     func track(query: String, selectedURL: URL)
 }
 
-fileprivate enum Provenance: Hashable, Sendable {
+private enum Provenance: Hashable, Sendable {
     case files
     case applications
     case settings
@@ -61,12 +61,12 @@ fileprivate enum Provenance: Hashable, Sendable {
     }
 }
 
-fileprivate struct OperationTicket {
+private struct OperationTicket {
     let token: UInt64
     let task: Task<Result<Void, any Error>, Never>
 }
 
-fileprivate func captureResult(
+private func captureResult(
     _ operation: @escaping @Sendable () async throws -> Void
 ) async -> Result<Void, any Error> {
     do {
@@ -77,7 +77,7 @@ fileprivate func captureResult(
     }
 }
 
-fileprivate struct StartupRegistry {
+private struct StartupRegistry {
     private var ready: Set<Provenance> = []
     private var inFlight: [Provenance: OperationTicket] = [:]
     private var nextToken: UInt64 = 0
@@ -117,7 +117,7 @@ fileprivate struct StartupRegistry {
     }
 }
 
-fileprivate struct MutationQueue {
+private struct MutationQueue {
     private var active: OperationTicket?
     private var nextToken: UInt64 = 0
 
