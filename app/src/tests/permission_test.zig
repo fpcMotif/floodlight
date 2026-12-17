@@ -33,6 +33,77 @@ test "a panel taller than the room under the field stays on screen" {
     try t.expectEqual(@as(f64, 25), f.y);
 }
 
+test "panelFrame clamps height and width on displays shorter or narrower than the panel" {
+    const short: permission.Rect = .{ .x = 0, .y = 25, .w = 1280, .h = 500 };
+    const expanded = presence.panelFrame(short, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(@as(f64, 25), expanded.y);
+    try t.expectEqual(@as(f64, 500), expanded.h);
+    try t.expectEqual(short.y + short.h, expanded.y + expanded.h);
+    try t.expectEqual(@as(f64, chrome.metrics.width), expanded.w);
+
+    const dock_779: permission.Rect = .{ .x = 0, .y = 65, .w = 1440, .h = 779 };
+    const fit_779 = presence.panelFrame(dock_779, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(@as(f64, 65), fit_779.y);
+    try t.expectEqual(@as(f64, chrome.metrics.expanded_height), fit_779.h);
+    try t.expect(fit_779.y >= dock_779.y);
+    try t.expect(fit_779.y + fit_779.h <= dock_779.y + dock_779.h);
+
+    const narrow: permission.Rect = .{ .x = 10, .y = 20, .w = 600, .h = 400 };
+    const fit_narrow = presence.panelFrame(narrow, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(narrow, fit_narrow);
+}
+
+test "resizedPanelFrame preserves top edge and centre on normal displays" {
+    const compact = presence.panelFrame(screen, chrome.metrics.width, chrome.metrics.search_height);
+    const expanded = presence.resizedPanelFrame(compact, screen, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(compact.y + compact.h, expanded.y + expanded.h);
+    try t.expectEqual(compact.midX(), expanded.midX());
+    try t.expectEqual(@as(f64, chrome.metrics.width), expanded.w);
+    try t.expectEqual(@as(f64, chrome.metrics.expanded_height), expanded.h);
+}
+
+test "resizedPanelFrame clamps on 779pt displays and displays shorter than 560pt" {
+    const dock_779: permission.Rect = .{ .x = 0, .y = 65, .w = 1440, .h = 779 };
+    const compact_779 = presence.panelFrame(dock_779, chrome.metrics.width, chrome.metrics.search_height);
+    const expanded_779 = presence.resizedPanelFrame(compact_779, dock_779, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(dock_779.y, expanded_779.y);
+    try t.expectEqual(@as(f64, chrome.metrics.expanded_height), expanded_779.h);
+    try t.expectEqual(compact_779.midX(), expanded_779.midX());
+    try t.expect(expanded_779.y + expanded_779.h <= dock_779.y + dock_779.h);
+
+    const short: permission.Rect = .{ .x = 0, .y = 25, .w = 1280, .h = 500 };
+    const compact_short = presence.panelFrame(short, chrome.metrics.width, chrome.metrics.search_height);
+    const expanded_short = presence.resizedPanelFrame(compact_short, short, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(short.y, expanded_short.y);
+    try t.expectEqual(short.h, expanded_short.h);
+    try t.expectEqual(short.y + short.h, expanded_short.y + expanded_short.h);
+    try t.expectEqual(compact_short.midX(), expanded_short.midX());
+}
+
+test "panelFrame and resizedPanelFrame clamp correctly with negative multi-monitor origins" {
+    const left_short: permission.Rect = .{ .x = -1440, .y = -200, .w = 1280, .h = 500 };
+    const placed = presence.panelFrame(left_short, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(@as(f64, -1440 + (1280 - chrome.metrics.width) / 2), placed.x);
+    try t.expectEqual(@as(f64, -200), placed.y);
+    try t.expectEqual(@as(f64, chrome.metrics.width), placed.w);
+    try t.expectEqual(@as(f64, 500), placed.h);
+
+    const compact = presence.panelFrame(left_short, chrome.metrics.width, chrome.metrics.search_height);
+    const resized = presence.resizedPanelFrame(compact, left_short, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(compact.midX(), resized.midX());
+    try t.expectEqual(@as(f64, -200), resized.y);
+    try t.expectEqual(@as(f64, 500), resized.h);
+    try t.expect(resized.x >= left_short.x);
+    try t.expect(resized.x + resized.w <= left_short.x + left_short.w);
+
+    // Off-edge current frame gets clamped inside the negative-origin display.
+    const off_left: permission.Rect = .{ .x = -1600, .y = 280, .w = chrome.metrics.width, .h = chrome.metrics.search_height };
+    const clamped = presence.resizedPanelFrame(off_left, left_short, chrome.metrics.width, chrome.metrics.expanded_height);
+    try t.expectEqual(left_short.x, clamped.x);
+    try t.expectEqual(left_short.y, clamped.y);
+    try t.expectEqual(left_short.h, clamped.h);
+}
+
 test "the guidance panel sits under System Settings, overlapping it" {
     const f = permission.anchorFrame(.{ .x = 400, .y = 300, .w = 640, .h = 480 }, null, screen);
     try t.expectEqual(permission.Rect{ .x = 530, .y = 210, .w = 380, .h = 110 }, f);

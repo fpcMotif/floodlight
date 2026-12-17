@@ -16,6 +16,7 @@ pub const setAlpha = window.setAlpha;
 pub const installSlab = window.installSlab;
 pub const mainScreenVisibleFrame = window.mainScreenVisibleFrame;
 pub const pointerScreenVisibleFrame = window.pointerScreenVisibleFrame;
+pub const windowScreenVisibleFrame = window.windowScreenVisibleFrame;
 pub const screenVisibleFrame = window.screenVisibleFrame;
 pub const showWithoutFocus = window.showWithoutFocus;
 pub const systemSettingsWindow = window.systemSettingsWindow;

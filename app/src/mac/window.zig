@@ -205,6 +205,12 @@ pub fn pointerScreenVisibleFrame() permission.Rect {
     return mainScreenVisibleFrame();
 }
 
+pub fn windowScreenVisibleFrame(window: *nanoui.Window) permission.Rect {
+    const screen = objc.msg(?objc.Object, window.nswindow, "screen", .{}) orelse
+        return pointerScreenVisibleFrame();
+    return toRect(objc.msg(objc.CGRect, screen, "visibleFrame", .{}));
+}
+
 /// The visible frame of `NSScreen.screens[index]`, or null when that display
 /// is not connected.
 pub fn screenVisibleFrame(index: usize) ?permission.Rect {

@@ -19,7 +19,6 @@ const max_frame_decodes: u32 = (@FieldType(@FieldType(nanoui.Surface, "text"), "
 const gpa = std.heap.c_allocator;
 const clipboard_poll_ms = 500;
 const suggest_debounce_ms = 150;
-const resize_redraw_ms = 50;
 const entrance_timeout_ms = 250;
 const entrance_alpha = 0.01;
 const compact_next_ms = 2000;
@@ -404,22 +403,24 @@ const AppShell = struct {
         if (s.bench_screen != null) mac.showWithoutFocus(s.panel_window) else s.panel_window.show();
     }
 
-    /// Keeps the top edge and the horizontal centre where they are.
+    /// Keeps the top edge and the horizontal centre where they are,
+    /// clamped inside the active display's visible frame.
     fn resizeKeepingTop(s: *AppShell, w: f32, h: f32) void {
         const f = mac.frameOf(s.panel_window);
-        if (@abs(f.h - h) < 0.5 and @abs(f.w - w) < 0.5) return;
+        const bench = if (s.bench_screen) |i| mac.screenVisibleFrame(i) else null;
+        const screen = bench orelse mac.windowScreenVisibleFrame(s.panel_window);
+        const want = presence.resizedPanelFrame(f, screen, w, h);
+        if (presence.sameFrame(f, want)) return;
         const t0 = if (s.latency_session) latency_probe.nowNs() else 0;
-        const top = f.y + f.h;
-        const mid = f.x + f.w / 2;
-        s.panel_window.setSize(w, h);
-        mac.setFrameOrigin(s.panel_window, .{ .x = mid - w / 2, .y = top - h, .w = w, .h = h });
-        nanoui.App.after(resize_redraw_ms, s, redrawPanel);
-        if (s.latency_session) latency_probe.Runner(AppShell).resized(s, t0, latency_probe.nowNs());
+        mac.setFrame(s.panel_window, want);
+        s.redrawPanel();
+        if (s.latency_session) {
+            latency_probe.Runner(AppShell).resized(s, t0, latency_probe.nowNs());
+            latency_probe.Runner(AppShell).resizeRedrawFired(s);
+        }
     }
 
-    fn redrawPanel(ctx: ?*anyopaque) callconv(.c) void {
-        const s: *AppShell = @ptrCast(@alignCast(ctx));
-        if (s.latency_session) latency_probe.Runner(AppShell).resizeRedrawFired(s);
+    fn redrawPanel(s: *AppShell) void {
         if (!s.shell.isHidden()) s.panel_window.redraw();
     }
 

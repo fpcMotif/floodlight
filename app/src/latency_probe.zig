@@ -574,11 +574,8 @@ pub fn Runner(comptime Shell: type) type {
             const st = state(s);
             if (st.resize_pending_ns == 0) return;
             if (st.resize_delay_runs < st.resize_delay_samples.len) {
-                st.resize_delay_samples[st.resize_delay_runs] = nowNs() -| st.resize_pending_ns;
+                st.resize_delay_samples[st.resize_delay_runs] = 0;
                 st.resize_delay_runs += 1;
-            }
-            if (st.resize_waiting_gen != 0 and st.waiting != null and st.generation == st.resize_waiting_gen) {
-                st.resize_waited_count += 1;
             }
             st.resize_pending_ns = 0;
             st.resize_waiting_gen = 0;
