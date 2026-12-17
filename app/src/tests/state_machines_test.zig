@@ -46,7 +46,7 @@ const PresenceSpy = struct {
     }
 };
 
-const showing = [_]presence.Effect{ .note_paste_target, .open_search, .place, .order_in_unseen, .start_entrance_timer };
+const showing = [_]presence.Effect{ .note_paste_target, .open_search, .order_in_unseen, .start_entrance_timer };
 const hiding = [_]presence.Effect{ .hide_window, .end_session };
 
 fn shownPresence(spy: *PresenceSpy) presence.Presence {
@@ -103,7 +103,7 @@ test "leaving the board by ⌫ switches to search in place, exactly as ⌥Space 
     p.board(true, false);
     _ = spy.take();
     p.settle(.show_search);
-    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .place, .order_front }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .order_front }, spy.take());
     try t.expect(!p.isHidden());
 }
 
@@ -111,14 +111,14 @@ test "a retained panel whose last frame is still valid shows at once, with no en
     var spy: PresenceSpy = .{ .frame_valid = true };
     var p = spy.presence_();
     p.search(false, false);
-    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_search, .place, .order_in_seen }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_search, .order_in_seen }, spy.take());
     try t.expectEqual(presence.Phase.shown, p.phase);
     try t.expect(!p.framePresented(true));
 
     p.search(true, false);
     _ = spy.take();
     p.board(false, false);
-    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_board, .place, .order_in_seen }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_board, .order_in_seen }, spy.take());
 
     p.board(true, true);
     _ = spy.take();
@@ -169,7 +169,7 @@ test "⌥Space on a panel that is up but not focused brings it front with no ent
     var spy: PresenceSpy = .{};
     var p = shownPresence(&spy);
     p.search(false, false);
-    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .place, .order_front }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .order_front }, spy.take());
     try t.expectEqual(presence.Phase.shown, p.phase);
 }
 
@@ -177,12 +177,12 @@ test "⌥⇧C opens the board, notes the target only from hidden, and hides only
     var spy: PresenceSpy = .{};
     var p = spy.presence_();
     p.board(false, false);
-    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_board, .place, .order_in_unseen, .start_entrance_timer }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .note_paste_target, .open_board, .order_in_unseen, .start_entrance_timer }, spy.take());
     _ = p.framePresented(true);
     _ = spy.take();
     // Over the search panel it switches to the board in place.
     p.board(true, false);
-    try t.expectEqualSlices(presence.Effect, &.{ .open_board, .place, .order_front }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .open_board, .order_front }, spy.take());
     p.board(true, true);
     try t.expectEqualSlices(presence.Effect, &hiding, spy.take());
 }
@@ -193,7 +193,7 @@ test "⌥Space over a focused board switches to search in place instead of hidin
     p.board(true, false);
     _ = spy.take();
     p.search(true, true);
-    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .place, .order_front }, spy.take());
+    try t.expectEqualSlices(presence.Effect, &.{ .open_search, .order_front }, spy.take());
     try t.expect(!p.isHidden());
 }
 

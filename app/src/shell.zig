@@ -703,7 +703,6 @@ pub const Shell = struct {
         const out = s.active_out;
         switch (e) {
             .note_paste_target => s.notePasteTarget(),
-            .place => {},
             .open_search => {
                 const was_board = s.panel.mode == .clipboard;
                 s.syncRetention();
