@@ -8,6 +8,7 @@
 //! dirty memory the way a heap-built table does.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const mask = @import("mask.zig");
 const assert = std.debug.assert;
@@ -150,14 +151,28 @@ pub const Builder = struct {
         return @intCast(b.parent.items.len);
     }
 
+    pub fn ensureCapacity(b: *Builder, entry_cap: usize, names_cap: usize) !void {
+        try b.path_mask.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.name_mask.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.parent.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.name_off.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.name_len.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.flags.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.depth.ensureTotalCapacity(b.gpa, entry_cap);
+        try b.names.ensureTotalCapacity(b.gpa, names_cap);
+    }
+
     pub fn add(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
+        return b.addWithMask(parent, entry_name, flags, mask.of(entry_name));
+    }
+
+    pub fn addWithMask(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags, nm: u32) !u32 {
         assert(b.path_mask.items.len == b.parent.items.len);
         if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
         if (entry_name.len > std.math.maxInt(u32) - b.names.items.len) return error.IndexTooLarge;
         const id = b.count();
         if (id == no_parent) return error.IndexTooLarge;
         if (parent != no_parent and parent >= id) return error.CorruptIndex;
-        const nm = mask.of(entry_name);
         const inherited = if (parent == no_parent) 0 else b.path_mask.items[parent];
         try b.path_mask.append(b.gpa, nm | inherited);
         try b.name_mask.append(b.gpa, nm);
@@ -295,6 +310,7 @@ pub const Mapped = struct {
     /// one descriptor share their clean pages.
     pub fn openFd(fd: sys.fd_t) !Mapped {
         assert(fd != -1);
+        if (builtin.is_test) _ = test_open_fd_calls.fetchAdd(1, .monotonic);
         const raw_len = try sys.size(fd);
         if (raw_len < @sizeOf(Header)) return error.CorruptIndex;
         const len = std.math.cast(usize, raw_len) orelse return error.CorruptIndex;
@@ -322,6 +338,8 @@ pub const Mapped = struct {
         m.* = undefined;
     }
 };
+
+pub var test_open_fd_calls: std.atomic.Value(u64) = .init(0);
 
 fn parse(bytes: []align(std.heap.page_size_min) const u8) !View {
     assert(bytes.len >= @sizeOf(Header));

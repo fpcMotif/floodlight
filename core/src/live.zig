@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const index = @import("index.zig");
+const mask = @import("mask.zig");
 const scan_mod = @import("scan.zig");
 const search_mod = @import("search.zig");
 const sys = @import("sys.zig");
@@ -95,31 +96,327 @@ pub const Layers = struct {
     }
 };
 
-/// A `Delta` copied for readers. Immutable; whoever adopts it frees it once
-/// no query holds its slices.
+const initial_overlay_entries: u32 = compact_after + 64;
+const initial_overlay_names: usize = 128 * 1024;
+
+/// A reference-counted immutable slice of sorted `u32` ids shared across
+/// `Frozen` snapshots until the corresponding list in `Delta` changes.
+const SharedU32 = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    items: []u32,
+
+    fn create(gpa: std.mem.Allocator, src: []const u32) !*SharedU32 {
+        const items = try gpa.dupe(u32, src);
+        errdefer gpa.free(items);
+        const s = try gpa.create(SharedU32);
+        s.* = .{ .gpa = gpa, .items = items };
+        return s;
+    }
+
+    fn retain(s: *SharedU32) *SharedU32 {
+        const prev = s.refs.fetchAdd(1, .monotonic);
+        assert(prev > 0);
+        assert(prev < std.math.maxInt(u32));
+        return s;
+    }
+
+    fn release(s: *SharedU32) void {
+        const prev = s.refs.fetchSub(1, .acq_rel);
+        assert(prev > 0);
+        if (prev == 1) {
+            const gpa = s.gpa;
+            gpa.free(s.items);
+            gpa.destroy(s);
+        }
+    }
+};
+
+/// A reference-counted, fixed-capacity append-only slab backing `Delta.overlay`.
+/// The updater writes only past `entry_count` / `names_len`; readers hold a
+/// retained reference and read immutable prefix slices `0..count`.
+const OverlaySlab = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    entry_cap: u32,
+    names_cap: usize,
+    path_mask: []u32,
+    name_mask: []u32,
+    parent: []u32,
+    name_off: []u32,
+    name_len: []u16,
+    flags: []index.Flags,
+    depth: []u8,
+    names: []u8,
+    root: []u8,
+
+    fn create(gpa: std.mem.Allocator, entry_cap: u32, names_cap: usize, root_path: []const u8) !*OverlaySlab {
+        assert(entry_cap > 0);
+        const path_mask = try gpa.alloc(u32, entry_cap);
+        errdefer gpa.free(path_mask);
+        const name_mask = try gpa.alloc(u32, entry_cap);
+        errdefer gpa.free(name_mask);
+        const parent = try gpa.alloc(u32, entry_cap);
+        errdefer gpa.free(parent);
+        const name_off = try gpa.alloc(u32, entry_cap);
+        errdefer gpa.free(name_off);
+        const name_len = try gpa.alloc(u16, entry_cap);
+        errdefer gpa.free(name_len);
+        const flags = try gpa.alloc(index.Flags, entry_cap);
+        errdefer gpa.free(flags);
+        const depth = try gpa.alloc(u8, entry_cap);
+        errdefer gpa.free(depth);
+        const names = try gpa.alloc(u8, names_cap);
+        errdefer gpa.free(names);
+        const root = try gpa.dupe(u8, root_path);
+        errdefer gpa.free(root);
+        const s = try gpa.create(OverlaySlab);
+        s.* = .{
+            .gpa = gpa,
+            .entry_cap = entry_cap,
+            .names_cap = names_cap,
+            .path_mask = path_mask,
+            .name_mask = name_mask,
+            .parent = parent,
+            .name_off = name_off,
+            .name_len = name_len,
+            .flags = flags,
+            .depth = depth,
+            .names = names,
+            .root = root,
+        };
+        return s;
+    }
+
+    fn retain(s: *OverlaySlab) *OverlaySlab {
+        const prev = s.refs.fetchAdd(1, .monotonic);
+        assert(prev > 0);
+        assert(prev < std.math.maxInt(u32));
+        return s;
+    }
+
+    fn release(s: *OverlaySlab) void {
+        const prev = s.refs.fetchSub(1, .acq_rel);
+        assert(prev > 0);
+        if (prev == 1) {
+            const gpa = s.gpa;
+            gpa.free(s.path_mask);
+            gpa.free(s.name_mask);
+            gpa.free(s.parent);
+            gpa.free(s.name_off);
+            gpa.free(s.name_len);
+            gpa.free(s.flags);
+            gpa.free(s.depth);
+            gpa.free(s.names);
+            gpa.free(s.root);
+            gpa.destroy(s);
+        }
+    }
+
+    fn prefixView(s: *const OverlaySlab, entry_count: u32, names_len: usize) index.View {
+        assert(entry_count <= s.entry_cap);
+        assert(names_len <= s.names_cap);
+        return .{
+            .path_mask = s.path_mask[0..entry_count],
+            .name_mask = s.name_mask[0..entry_count],
+            .parent = s.parent[0..entry_count],
+            .name_off = s.name_off[0..entry_count],
+            .name_len = s.name_len[0..entry_count],
+            .flags = s.flags[0..entry_count],
+            .depth = s.depth[0..entry_count],
+            .names = s.names[0..names_len],
+            .root = s.root,
+        };
+    }
+};
+
+const Overlay = struct {
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    slab: ?*OverlaySlab = null,
+    entry_count: u32 = 0,
+    names_len: usize = 0,
+    slab_allocs: u32 = 0,
+
+    fn deinit(o: *Overlay) void {
+        if (o.slab) |s| s.release();
+        o.* = undefined;
+    }
+
+    pub fn count(o: *const Overlay) u32 {
+        return o.entry_count;
+    }
+
+    fn isDir(o: *const Overlay, id: u32) bool {
+        assert(id < o.entry_count);
+        return o.slab.?.flags[id].dir;
+    }
+
+    fn view(o: *const Overlay) index.View {
+        if (o.slab) |s| return s.prefixView(o.entry_count, o.names_len);
+        return .{
+            .path_mask = &.{},
+            .name_mask = &.{},
+            .parent = &.{},
+            .name_off = &.{},
+            .name_len = &.{},
+            .flags = &.{},
+            .depth = &.{},
+            .names = &.{},
+            .root = o.root,
+        };
+    }
+
+    fn ensureUnusedCapacity(o: *Overlay, extra_entries: u32, extra_names: usize) !void {
+        const need_entries = std.math.add(u32, o.entry_count, extra_entries) catch return error.IndexTooLarge;
+        if (need_entries >= no_parent) return error.IndexTooLarge;
+        const need_names = std.math.add(usize, o.names_len, extra_names) catch return error.IndexTooLarge;
+        if (need_names > std.math.maxInt(u32)) return error.IndexTooLarge;
+
+        if (o.slab) |s| {
+            if (need_entries <= s.entry_cap and need_names <= s.names_cap) return;
+            const doubled_entries = std.math.mul(u32, s.entry_cap, 2) catch no_parent - 1;
+            const new_entry_cap = @min(no_parent - 1, @max(doubled_entries, need_entries));
+            const doubled_names = std.math.mul(usize, s.names_cap, 2) catch std.math.maxInt(u32);
+            const new_names_cap = @min(@as(usize, std.math.maxInt(u32)), @max(doubled_names, need_names));
+            const next = try OverlaySlab.create(o.gpa, new_entry_cap, new_names_cap, o.root);
+            const n = o.entry_count;
+            if (n > 0) {
+                @memcpy(next.path_mask[0..n], s.path_mask[0..n]);
+                @memcpy(next.name_mask[0..n], s.name_mask[0..n]);
+                @memcpy(next.parent[0..n], s.parent[0..n]);
+                @memcpy(next.name_off[0..n], s.name_off[0..n]);
+                @memcpy(next.name_len[0..n], s.name_len[0..n]);
+                @memcpy(next.flags[0..n], s.flags[0..n]);
+                @memcpy(next.depth[0..n], s.depth[0..n]);
+            }
+            if (o.names_len > 0) {
+                @memcpy(next.names[0..o.names_len], s.names[0..o.names_len]);
+            }
+            s.release();
+            o.slab = next;
+            o.slab_allocs += 1;
+            return;
+        }
+
+        const entry_cap = @min(no_parent - 1, @max(initial_overlay_entries, need_entries));
+        const names_cap = @min(@as(usize, std.math.maxInt(u32)), @max(initial_overlay_names, need_names));
+        o.slab = try OverlaySlab.create(o.gpa, entry_cap, names_cap, o.root);
+        o.slab_allocs += 1;
+    }
+
+    fn add(o: *Overlay, parent: u32, entry_name: []const u8, flags: index.Flags) !u32 {
+        return o.addWithMask(parent, entry_name, flags, mask.of(entry_name));
+    }
+
+    fn addWithMask(o: *Overlay, parent: u32, entry_name: []const u8, flags: index.Flags, nm: u32) !u32 {
+        if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
+        if (entry_name.len > std.math.maxInt(u32) - o.names_len) return error.IndexTooLarge;
+        const id = o.entry_count;
+        if (id == no_parent) return error.IndexTooLarge;
+        if (parent != no_parent and parent >= id) return error.CorruptIndex;
+
+        try o.ensureUnusedCapacity(1, entry_name.len);
+        const s = o.slab.?;
+        const inherited = if (parent == no_parent) 0 else s.path_mask[parent];
+        s.path_mask[id] = nm | inherited;
+        s.name_mask[id] = nm;
+        s.parent[id] = parent;
+        s.name_off[id] = @intCast(o.names_len);
+        s.name_len[id] = @intCast(entry_name.len);
+        s.flags[id] = flags;
+        const up: u8 = if (parent == no_parent) 0 else s.depth[parent];
+        s.depth[id] = up +| 1;
+        @memcpy(s.names[o.names_len..][0..entry_name.len], entry_name);
+        o.names_len += entry_name.len;
+        o.entry_count = id + 1;
+        return id;
+    }
+};
+
+/// A `Delta` snapshot for readers. Immutable; retains a prefix of the
+/// append-only overlay slab and shared sorted tombstone/ghost slices.
 pub const Frozen = struct {
-    arena: std.heap.ArenaAllocator,
+    slab: ?*OverlaySlab,
+    owned_root: ?[]u8,
+    base_dead_buf: ?*SharedU32,
+    overlay_dead_buf: ?*SharedU32,
+    overlay_ghost_buf: ?*SharedU32,
     overlay: index.View,
     base_dead: []const u32,
     overlay_dead: []const u32,
     overlay_ghost: []const u32,
 
     pub fn destroy(f: *Frozen, gpa: std.mem.Allocator) void {
-        var arena = f.arena;
+        if (f.slab) |s| s.release();
+        if (f.owned_root) |r| gpa.free(r);
+        if (f.base_dead_buf) |b| b.release();
+        if (f.overlay_dead_buf) |b| b.release();
+        if (f.overlay_ghost_buf) |b| b.release();
         gpa.destroy(f);
-        arena.deinit();
     }
 };
 
-const Span = struct { lo: u32, hi: u32 };
+/// Compressed sparse row (CSR) child index over one immutable base table,
+/// built lazily in a single O(N) pass on the first uncached base lookup.
+const BaseChildren = struct {
+    base_len: u32,
+    offsets: []u32,
+    children: []u32,
+
+    fn build(gpa: std.mem.Allocator, base: *const index.View) !BaseChildren {
+        const n = base.count();
+        const offsets = try gpa.alloc(u32, @as(usize, n) + 2);
+        errdefer gpa.free(offsets);
+        @memset(offsets, 0);
+
+        for (0..n) |i| {
+            const p = base.parent[i];
+            if (p != no_parent and p >= i) continue;
+            const slot: usize = if (p == no_parent) 0 else @as(usize, p) + 1;
+            offsets[slot + 1] += 1;
+        }
+        for (1..@as(usize, n) + 2) |s| {
+            offsets[s] += offsets[s - 1];
+        }
+        const total = offsets[@as(usize, n) + 1];
+        const children = try gpa.alloc(u32, total);
+        errdefer gpa.free(children);
+
+        const write = try gpa.dupe(u32, offsets[0 .. @as(usize, n) + 1]);
+        defer gpa.free(write);
+
+        for (0..n) |i| {
+            const p = base.parent[i];
+            if (p != no_parent and p >= i) continue;
+            const slot: usize = if (p == no_parent) 0 else @as(usize, p) + 1;
+            children[write[slot]] = @intCast(i);
+            write[slot] += 1;
+        }
+        return .{ .base_len = n, .offsets = offsets, .children = children };
+    }
+
+    fn slice(bc: *const BaseChildren, parent: u32) []const u32 {
+        const slot: usize = if (parent == no_parent) 0 else @as(usize, parent) + 1;
+        if (slot + 1 >= bc.offsets.len) return &.{};
+        return bc.children[bc.offsets[slot]..bc.offsets[slot + 1]];
+    }
+
+    fn deinit(bc: *BaseChildren, gpa: std.mem.Allocator) void {
+        gpa.free(bc.offsets);
+        gpa.free(bc.children);
+        bc.* = undefined;
+    }
+};
 
 /// The updater's mutable changes over one base. Single-threaded: only the
-/// updater touches it, and readers see `freeze` copies.
+/// updater touches it, and readers see `freeze` snapshots.
 pub const Delta = struct {
     gpa: std.mem.Allocator,
-    /// Owns every path string below: lookup keys and the journal.
+    /// Owns every path string below: root, lookup keys, and the journal.
     strings: std.heap.ArenaAllocator,
-    overlay: index.Builder,
+    root_path: []const u8,
+    overlay: Overlay,
     /// Sorted. Hides an overlay entry and everything under it.
     overlay_dead: std.ArrayList(u32) = .empty,
     /// Sorted. Overlay folders standing in for a base folder.
@@ -128,39 +425,47 @@ pub const Delta = struct {
     ghost_base: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Sorted. Base ids deleted on disk, each hiding its subtree.
     base_dead: std.ArrayList(u32) = .empty,
+    /// Cached shared slices for unchanged sorted lists across freezes.
+    frozen_base_dead: ?*SharedU32 = null,
+    frozen_overlay_dead: ?*SharedU32 = null,
+    frozen_overlay_ghost: ?*SharedU32 = null,
     /// Root-relative path to the newest overlay entry at that path.
     by_path: std.StringHashMapUnmanaged(u32) = .empty,
     /// Root-relative folder path to its base id.
     base_dirs: std.StringHashMapUnmanaged(u32) = .empty,
-    /// Per base folder (`no_parent` for the root), the id span holding its
-    /// children. One pass over the parent column finds it, so later lookups
-    /// in that folder scan only the span.
-    child_spans: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// Lazy CSR child index over the base table, built on first base lookup.
+    base_children: ?BaseChildren = null,
     /// Paths whose change readers saw, in order, for replay onto a new base.
     journal: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// Bumped on every change a reader would see.
     edits: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, root_path: []const u8) !Delta {
-        var d: Delta = .{
+        if (root_path.len > std.math.maxInt(u32)) return error.NameTooLong;
+        var strings: std.heap.ArenaAllocator = .init(gpa);
+        errdefer strings.deinit();
+        const owned_root = try strings.allocator().dupe(u8, root_path);
+        const d: Delta = .{
             .gpa = gpa,
-            .strings = .init(gpa),
-            .overlay = .init(gpa),
+            .strings = strings,
+            .root_path = owned_root,
+            .overlay = .{ .gpa = gpa, .root = owned_root },
         };
-        errdefer d.deinit();
-        try d.overlay.setRoot(root_path);
         assert(d.overlay.count() == 0);
         return d;
     }
 
     pub fn deinit(d: *Delta) void {
+        if (d.frozen_base_dead) |s| s.release();
+        if (d.frozen_overlay_dead) |s| s.release();
+        if (d.frozen_overlay_ghost) |s| s.release();
+        if (d.base_children) |*bc| bc.deinit(d.gpa);
         d.overlay_dead.deinit(d.gpa);
         d.overlay_ghost.deinit(d.gpa);
         d.ghost_base.deinit(d.gpa);
         d.base_dead.deinit(d.gpa);
         d.by_path.deinit(d.gpa);
         d.base_dirs.deinit(d.gpa);
-        d.child_spans.deinit(d.gpa);
         d.journal.deinit(d.gpa);
         d.overlay.deinit();
         d.strings.deinit();
@@ -168,7 +473,7 @@ pub const Delta = struct {
     }
 
     pub fn root(d: *const Delta) []const u8 {
-        return d.overlay.root.items;
+        return d.root_path;
     }
 
     /// Overlay entries plus tombstones: what compaction is triggered on.
@@ -176,28 +481,54 @@ pub const Delta = struct {
         return d.overlay.count() + @as(u32, @intCast(d.base_dead.items.len));
     }
 
-    pub fn freeze(d: *const Delta, gpa: std.mem.Allocator) !*Frozen {
+    pub fn freeze(d: *Delta, gpa: std.mem.Allocator) !*Frozen {
         const f = try gpa.create(Frozen);
         errdefer gpa.destroy(f);
-        f.arena = .init(gpa);
-        errdefer f.arena.deinit();
 
-        const a = f.arena.allocator();
-        const v = d.overlay.view();
-        f.overlay = .{
-            .path_mask = try a.dupe(u32, v.path_mask),
-            .name_mask = try a.dupe(u32, v.name_mask),
-            .parent = try a.dupe(u32, v.parent),
-            .name_off = try a.dupe(u32, v.name_off),
-            .name_len = try a.dupe(u16, v.name_len),
-            .flags = try a.dupe(index.Flags, v.flags),
-            .depth = try a.dupe(u8, v.depth),
-            .names = try a.dupe(u8, v.names),
-            .root = try a.dupe(u8, v.root),
+        const slab: ?*OverlaySlab = if (d.overlay.slab) |s| s.retain() else null;
+        errdefer if (slab) |s| s.release();
+
+        const owned_root: ?[]u8 = if (slab == null and d.root_path.len > 0)
+            try gpa.dupe(u8, d.root_path)
+        else
+            null;
+        errdefer if (owned_root) |r| gpa.free(r);
+
+        const base_dead_buf = try freezeList(d.gpa, &d.frozen_base_dead, d.base_dead.items);
+        errdefer if (base_dead_buf) |b| b.release();
+
+        const overlay_dead_buf = try freezeList(d.gpa, &d.frozen_overlay_dead, d.overlay_dead.items);
+        errdefer if (overlay_dead_buf) |b| b.release();
+
+        const overlay_ghost_buf = try freezeList(d.gpa, &d.frozen_overlay_ghost, d.overlay_ghost.items);
+        errdefer if (overlay_ghost_buf) |b| b.release();
+
+        const overlay_view: index.View = if (slab) |s|
+            s.prefixView(d.overlay.entry_count, d.overlay.names_len)
+        else
+            .{
+                .path_mask = &.{},
+                .name_mask = &.{},
+                .parent = &.{},
+                .name_off = &.{},
+                .name_len = &.{},
+                .flags = &.{},
+                .depth = &.{},
+                .names = &.{},
+                .root = owned_root orelse &.{},
+            };
+
+        f.* = .{
+            .slab = slab,
+            .owned_root = owned_root,
+            .base_dead_buf = base_dead_buf,
+            .overlay_dead_buf = overlay_dead_buf,
+            .overlay_ghost_buf = overlay_ghost_buf,
+            .overlay = overlay_view,
+            .base_dead = if (base_dead_buf) |b| b.items else &.{},
+            .overlay_dead = if (overlay_dead_buf) |b| b.items else &.{},
+            .overlay_ghost = if (overlay_ghost_buf) |b| b.items else &.{},
         };
-        f.base_dead = try a.dupe(u32, d.base_dead.items);
-        f.overlay_dead = try a.dupe(u32, d.overlay_dead.items);
-        f.overlay_ghost = try a.dupe(u32, d.overlay_ghost.items);
         assert(f.overlay.count() == d.overlay.count());
         return f;
     }
@@ -280,7 +611,7 @@ pub const Delta = struct {
             const id = try d.overlay.add(parent, comp, .{ .dir = true });
             try d.putPath(prefix, id);
             if (base_dir) |bid| {
-                _ = try insertSorted(d.gpa, &d.overlay_ghost, id);
+                if (try insertSorted(d.gpa, &d.overlay_ghost, id)) invalidateList(&d.frozen_overlay_ghost);
                 try d.ghost_base.put(d.gpa, id, bid);
             } else {
                 d.edits += 1;
@@ -313,13 +644,14 @@ pub const Delta = struct {
         defer d.gpa.free(ids);
 
         const v = listing.view();
+        try d.overlay.ensureUnusedCapacity(n, v.names.len);
         var sub_buf: [std.posix.PATH_MAX]u8 = undefined;
         var path_buf: [std.posix.PATH_MAX]u8 = undefined;
         for (0..n) |i| {
             const up = v.parent[i];
             assert(up == no_parent or up < i);
             const parent = if (up == no_parent) dir_id else ids[up];
-            ids[i] = try d.overlay.add(parent, v.name(@intCast(i)), v.flags[i]);
+            ids[i] = try d.overlay.addWithMask(parent, v.name(@intCast(i)), v.flags[i], v.name_mask[i]);
             const sub = v.relativePath(@intCast(i), &sub_buf) orelse continue;
             const full = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ rel_dir, sub }) catch continue;
             try d.putPath(full, ids[i]);
@@ -359,28 +691,31 @@ pub const Delta = struct {
     }
 
     fn baseChild(d: *Delta, base: *const index.View, parent: u32, name: []const u8) !?u32 {
-        const span = d.child_spans.get(parent) orelse found: {
-            const s = childSpan(base, parent);
-            try d.child_spans.put(d.gpa, parent, s);
-            break :found s;
-        };
-        assert(span.lo <= span.hi);
-        assert(span.hi <= base.count());
-        for (span.lo..span.hi) |j| {
-            if (base.parent[j] == parent and std.mem.eql(u8, base.name(@intCast(j)), name)) {
-                return @intCast(j);
-            }
+        if (base.count() == 0) return null;
+        if (d.base_children == null) {
+            d.base_children = try BaseChildren.build(d.gpa, base);
+        }
+        const bc = &d.base_children.?;
+        assert(bc.base_len == base.count());
+        for (bc.slice(parent)) |cid| {
+            if (std.mem.eql(u8, base.name(cid), name)) return cid;
         }
         return null;
     }
 
     fn killOverlay(d: *Delta, id: u32) !void {
         assert(id < d.overlay.count());
-        if (try insertSorted(d.gpa, &d.overlay_dead, id)) d.edits += 1;
+        if (try insertSorted(d.gpa, &d.overlay_dead, id)) {
+            invalidateList(&d.frozen_overlay_dead);
+            d.edits += 1;
+        }
     }
 
     fn killBase(d: *Delta, id: u32) !void {
-        if (try insertSorted(d.gpa, &d.base_dead, id)) d.edits += 1;
+        if (try insertSorted(d.gpa, &d.base_dead, id)) {
+            invalidateList(&d.frozen_base_dead);
+            d.edits += 1;
+        }
     }
 
     fn isGhost(d: *const Delta, id: u32) bool {
@@ -399,21 +734,19 @@ pub const Delta = struct {
     }
 };
 
-fn childSpan(base: *const index.View, parent: u32) Span {
-    const n = base.count();
-    const start: u32 = if (parent == no_parent) 0 else parent + 1;
-    var lo: u32 = n;
-    var hi: u32 = 0;
-    var j = start;
-    while (j < n) : (j += 1) {
-        if (base.parent[j] == parent) {
-            lo = @min(lo, j);
-            hi = j + 1;
-        }
+fn freezeList(gpa: std.mem.Allocator, cache: *?*SharedU32, items: []const u32) !?*SharedU32 {
+    if (items.len == 0) return null;
+    if (cache.*) |existing| return existing.retain();
+    const created = try SharedU32.create(gpa, items);
+    cache.* = created;
+    return created.retain();
+}
+
+fn invalidateList(cache: *?*SharedU32) void {
+    if (cache.*) |s| {
+        s.release();
+        cache.* = null;
     }
-    if (lo >= hi) return .{ .lo = 0, .hi = 0 };
-    assert(hi <= n);
-    return .{ .lo = lo, .hi = hi };
 }
 
 fn dirname(rel: []const u8) []const u8 {
@@ -451,8 +784,8 @@ fn insertSorted(gpa: std.mem.Allocator, list: *std.ArrayList(u32), id: u32) !boo
 }
 
 /// The base with `delta` folded in, minus ghosts and tombstoned subtrees, as
-/// a table ready to write. Base entries keep their order; overlay entries
-/// follow.
+/// a table ready to write. Surviving base and overlay entries are emitted in
+/// parent-grouped tree order while keeping `parent < child`.
 pub fn compact(gpa: std.mem.Allocator, base: ?*const index.View, delta: *const Delta) !index.Builder {
     const gone: u32 = no_parent - 1;
     var b = index.Builder.init(gpa);
@@ -460,42 +793,156 @@ pub fn compact(gpa: std.mem.Allocator, base: ?*const index.View, delta: *const D
     try b.setRoot(delta.root());
 
     const base_n: u32 = if (base) |v| v.count() else 0;
-    const base_ids = try gpa.alloc(u32, base_n);
-    defer gpa.free(base_ids);
+    const ov = delta.overlay.view();
+    const ov_n: u32 = ov.count();
+    const node_count: usize = @as(usize, base_n) + @as(usize, ov_n);
+    if (node_count == 0) return b;
+
+    const base_alive = try gpa.alloc(bool, base_n);
+    defer gpa.free(base_alive);
+    const ov_resolved = try gpa.alloc(u32, ov_n);
+    defer gpa.free(ov_resolved);
+    const ov_parent_slot = try gpa.alloc(u32, ov_n);
+    defer gpa.free(ov_parent_slot);
+
+    const offsets = try gpa.alloc(u32, node_count + 2);
+    defer gpa.free(offsets);
+    @memset(offsets, 0);
+
+    var surviving_count: u32 = 0;
+    var surviving_names: usize = 0;
+
+    if (base) |v| {
+        var dead_idx: usize = 0;
+        for (0..base_n) |j| {
+            const id: u32 = @intCast(j);
+            while (dead_idx < delta.base_dead.items.len and delta.base_dead.items[dead_idx] < id) {
+                dead_idx += 1;
+            }
+            const is_dead = dead_idx < delta.base_dead.items.len and delta.base_dead.items[dead_idx] == id;
+            const up = v.parent[j];
+            const parent_ok = up == no_parent or (up < id and base_alive[up]);
+            if (!parent_ok or is_dead) {
+                base_alive[j] = false;
+                continue;
+            }
+            base_alive[j] = true;
+            const slot: usize = if (up == no_parent) 0 else @as(usize, up) + 1;
+            offsets[slot + 1] += 1;
+            surviving_count += 1;
+            surviving_names += v.name_len[j];
+        }
+    }
+
+    var ov_dead_idx: usize = 0;
+    var ov_ghost_idx: usize = 0;
+    for (0..ov_n) |i| {
+        const id: u32 = @intCast(i);
+        while (ov_dead_idx < delta.overlay_dead.items.len and delta.overlay_dead.items[ov_dead_idx] < id) {
+            ov_dead_idx += 1;
+        }
+        const is_dead = ov_dead_idx < delta.overlay_dead.items.len and delta.overlay_dead.items[ov_dead_idx] == id;
+        while (ov_ghost_idx < delta.overlay_ghost.items.len and delta.overlay_ghost.items[ov_ghost_idx] < id) {
+            ov_ghost_idx += 1;
+        }
+        const is_ghost = ov_ghost_idx < delta.overlay_ghost.items.len and delta.overlay_ghost.items[ov_ghost_idx] == id;
+
+        const up = ov.parent[i];
+        assert(up == no_parent or up < id);
+        const parent_node = if (up == no_parent) no_parent else ov_resolved[up];
+        if (parent_node == gone or is_dead) {
+            ov_resolved[i] = gone;
+            ov_parent_slot[i] = gone;
+            continue;
+        }
+        if (is_ghost) {
+            const bid = delta.ghost_base.get(id) orelse gone;
+            ov_resolved[i] = if (bid < base_n and base_alive[bid]) bid else gone;
+            ov_parent_slot[i] = gone;
+            continue;
+        }
+        ov_resolved[i] = base_n + id;
+        const slot: u32 = if (parent_node == no_parent) 0 else parent_node + 1;
+        ov_parent_slot[i] = slot;
+        offsets[@as(usize, slot) + 1] += 1;
+        surviving_count += 1;
+        surviving_names += ov.name_len[i];
+    }
+
+    if (surviving_count == 0) return b;
+
+    for (1..node_count + 2) |s| {
+        offsets[s] += offsets[s - 1];
+    }
+    assert(offsets[node_count + 1] == surviving_count);
+
+    const children = try gpa.alloc(u32, surviving_count);
+    defer gpa.free(children);
+    const write = try gpa.dupe(u32, offsets[0 .. node_count + 1]);
+    defer gpa.free(write);
 
     if (base) |v| {
         for (0..base_n) |j| {
+            if (!base_alive[j]) continue;
             const up = v.parent[j];
-            const parent = if (up == no_parent) no_parent else if (up < j) base_ids[up] else gone;
-            if (parent == gone or search_mod.sortedContains(delta.base_dead.items, @intCast(j))) {
-                base_ids[j] = gone;
-                continue;
+            const slot: usize = if (up == no_parent) 0 else @as(usize, up) + 1;
+            children[write[slot]] = @intCast(j);
+            write[slot] += 1;
+        }
+    }
+    for (0..ov_n) |i| {
+        const slot = ov_parent_slot[i];
+        if (slot == gone) continue;
+        children[write[slot]] = base_n + @as(u32, @intCast(i));
+        write[slot] += 1;
+    }
+
+    try b.ensureCapacity(surviving_count, surviving_names);
+
+    const QueueItem = struct { node: u32, new_id: u32 };
+    const queue = try gpa.alloc(QueueItem, surviving_count);
+    defer gpa.free(queue);
+    var q_head: usize = 0;
+    var q_tail: usize = 0;
+
+    for (children[offsets[0]..offsets[1]]) |child_node| {
+        const new_id = try appendCompactNode(&b, base, &ov, base_n, no_parent, child_node);
+        const child_slot = @as(usize, child_node) + 1;
+        if (offsets[child_slot] < offsets[child_slot + 1]) {
+            queue[q_tail] = .{ .node = child_node, .new_id = new_id };
+            q_tail += 1;
+        }
+    }
+    while (q_head < q_tail) : (q_head += 1) {
+        const item = queue[q_head];
+        const slot = @as(usize, item.node) + 1;
+        for (children[offsets[slot]..offsets[slot + 1]]) |child_node| {
+            const new_id = try appendCompactNode(&b, base, &ov, base_n, item.new_id, child_node);
+            const child_slot = @as(usize, child_node) + 1;
+            if (offsets[child_slot] < offsets[child_slot + 1]) {
+                queue[q_tail] = .{ .node = child_node, .new_id = new_id };
+                q_tail += 1;
             }
-            base_ids[j] = try b.add(parent, v.name(@intCast(j)), v.flags[j]);
         }
     }
-
-    const ov = delta.overlay.view();
-    const ov_ids = try gpa.alloc(u32, ov.count());
-    defer gpa.free(ov_ids);
-
-    for (0..ov.count()) |i| {
-        const id: u32 = @intCast(i);
-        const up = ov.parent[i];
-        assert(up == no_parent or up < i);
-        const parent = if (up == no_parent) no_parent else ov_ids[up];
-        if (parent == gone or search_mod.sortedContains(delta.overlay_dead.items, id)) {
-            ov_ids[i] = gone;
-            continue;
-        }
-        if (delta.isGhost(id)) {
-            const bid = delta.ghost_base.get(id) orelse gone;
-            ov_ids[i] = if (bid < base_n) base_ids[bid] else gone;
-            continue;
-        }
-        ov_ids[i] = try b.add(parent, ov.name(id), ov.flags[i]);
-    }
+    assert(b.count() == surviving_count);
     return b;
+}
+
+fn appendCompactNode(
+    b: *index.Builder,
+    base: ?*const index.View,
+    ov: *const index.View,
+    base_n: u32,
+    parent: u32,
+    node: u32,
+) !u32 {
+    if (node < base_n) {
+        const v = base.?;
+        return b.addWithMask(parent, v.name(node), v.flags[node], v.name_mask[node]);
+    }
+    const oid = node - base_n;
+    return b.addWithMask(parent, ov.name(oid), ov.flags[oid], ov.name_mask[oid]);
 }
 
 const t = std.testing;
@@ -726,4 +1173,281 @@ test "layer ids name their table and a stale overlay id finds nothing" {
     try t.expect(l.relativePath(overlay_tag | 0, &buf) == null);
     try t.expect(!l.isDir(overlay_tag | 3));
     try t.expectEqual(@as(u32, 1), l.count());
+}
+
+test "readers holding an older Frozen snapshot see immutable overlay slices across appends and slab growth" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init(&.{"Documents/seed.txt"});
+    defer f.deinit();
+
+    try f.write("Documents/first.txt");
+    try f.apply("Documents/first.txt");
+    const snap1 = try f.delta.freeze(t.allocator);
+    defer snap1.destroy(t.allocator);
+    const snap1_count = snap1.overlay.count();
+    const snap1_names_ptr = snap1.overlay.names.ptr;
+
+    // Append more entries to the same slab and freeze again.
+    try f.write("Documents/second.txt");
+    try f.apply("Documents/second.txt");
+    const snap2 = try f.delta.freeze(t.allocator);
+    defer snap2.destroy(t.allocator);
+
+    // Same slab shared without copying; prefix lengths differ.
+    try t.expectEqual(snap1_names_ptr, snap2.overlay.names.ptr);
+    try t.expectEqual(snap1_count, snap1.overlay.count());
+    try t.expect(snap2.overlay.count() > snap1_count);
+    // Unchanged ghost list is shared across freezes.
+    try t.expectEqual(snap1.overlay_ghost.ptr, snap2.overlay_ghost.ptr);
+
+    // Force a slab growth past initial_overlay_entries while snap1 and snap2 are still held.
+    try f.delta.overlay.ensureUnusedCapacity(initial_overlay_entries + 32, 0);
+    try f.write("Documents/third.txt");
+    try f.apply("Documents/third.txt");
+    const snap3 = try f.delta.freeze(t.allocator);
+    defer snap3.destroy(t.allocator);
+    try t.expect(snap3.overlay.names.ptr != snap1_names_ptr);
+
+    // Older snapshot still resolves only what existed when it was frozen.
+    const l1: Layers = .{
+        .base = f.base.view(),
+        .base_dead = snap1.base_dead,
+        .overlay = snap1.overlay,
+        .overlay_dead = snap1.overlay_dead,
+        .overlay_ghost = snap1.overlay_ghost,
+    };
+    var hits: [8]search_mod.Hit = undefined;
+    var buf: [256]u8 = undefined;
+    try t.expect(l1.search("first.txt", &hits) >= 1);
+    try t.expectEqualStrings("Documents/first.txt", l1.relativePath(hits[0].id, &buf).?);
+    try t.expectEqual(@as(usize, 0), l1.search("second.txt", &hits));
+    try t.expectEqual(@as(usize, 0), l1.search("third.txt", &hits));
+
+    const l3: Layers = .{
+        .base = f.base.view(),
+        .base_dead = snap3.base_dead,
+        .overlay = snap3.overlay,
+        .overlay_dead = snap3.overlay_dead,
+        .overlay_ghost = snap3.overlay_ghost,
+    };
+    try t.expect(l3.search("third.txt", &hits) >= 1);
+    try t.expectEqualStrings("Documents/third.txt", l3.relativePath(hits[0].id, &buf).?);
+
+    // Verify concurrent reader threads see immutable slices while updater appends and freezes.
+    const ReaderCtx = struct {
+        base: index.View,
+        snap: *Frozen,
+        ok: std.atomic.Value(bool) = .init(true),
+        ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            ctx.ready.store(true, .release);
+            const l: Layers = .{
+                .base = ctx.base,
+                .base_dead = ctx.snap.base_dead,
+                .overlay = ctx.snap.overlay,
+                .overlay_dead = ctx.snap.overlay_dead,
+                .overlay_ghost = ctx.snap.overlay_ghost,
+            };
+            var local_hits: [8]search_mod.Hit = undefined;
+            var local_buf: [256]u8 = undefined;
+            while (!ctx.done.load(.acquire)) {
+                const n1 = l.search("first.txt", &local_hits);
+                const n2 = l.search("concurrent-", &local_hits);
+                if (n1 == 0 or n2 != 0) {
+                    ctx.ok.store(false, .release);
+                    return;
+                }
+                const p = l.relativePath(local_hits[0].id, &local_buf) orelse {
+                    ctx.ok.store(false, .release);
+                    return;
+                };
+                if (!std.mem.eql(u8, p, "Documents/first.txt")) {
+                    ctx.ok.store(false, .release);
+                    return;
+                }
+            }
+        }
+    };
+    var reader_ctx: ReaderCtx = .{ .base = f.base.view(), .snap = snap1 };
+    const th = try std.Thread.spawn(.{}, ReaderCtx.run, .{&reader_ctx});
+    while (!reader_ctx.ready.load(.acquire)) std.Thread.yield() catch {};
+
+    var cname_buf: [32]u8 = undefined;
+    for (0..64) |i| {
+        const cname = try std.fmt.bufPrint(&cname_buf, "concurrent-{d}.txt", .{i});
+        _ = try f.delta.overlay.add(no_parent, cname, .{});
+        const next_snap = try f.delta.freeze(t.allocator);
+        next_snap.destroy(t.allocator);
+    }
+    reader_ctx.done.store(true, .release);
+    th.join();
+    try t.expect(reader_ctx.ok.load(.acquire));
+}
+
+test "baseChild builds CSR child index lazily once on first base lookup" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init(&.{
+        "dirA/one.txt",
+        "dirA/two.txt",
+        "dirB/sub/three.txt",
+        "root.txt",
+    });
+    defer f.deinit();
+
+    try t.expect(f.delta.base_children == null);
+    const bv = f.base.view();
+    const dir_a = (try f.delta.baseChild(&bv, no_parent, "dirA")).?;
+    try t.expect(f.delta.base_children != null);
+    const offsets_ptr = f.delta.base_children.?.offsets.ptr;
+
+    const two = (try f.delta.baseChild(&bv, dir_a, "two.txt")).?;
+    try t.expectEqualStrings("two.txt", bv.name(two));
+    try t.expect((try f.delta.baseChild(&bv, dir_a, "missing.txt")) == null);
+    // Subsequent lookups reuse the same CSR index without rebuilding.
+    try t.expectEqual(offsets_ptr, f.delta.base_children.?.offsets.ptr);
+}
+
+test "compaction matches fresh scan paths and masks while grouping overlay children under their parents" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init(&.{
+        "Alpha/a1.txt",
+        "Alpha/a2.txt",
+        "Beta/b1.txt",
+        "Beta/sub/s1.txt",
+        "root.txt",
+    });
+    defer f.deinit();
+
+    try f.write("Alpha/a3-overlay.txt");
+    try f.write("Beta/sub/s2-overlay.txt");
+    try f.write("Gamma/g1-overlay.txt");
+    try f.tmp.dir.deleteFile(t.io, "Alpha/a2.txt");
+    for ([_][]const u8{
+        "Alpha/a3-overlay.txt",
+        "Beta/sub/s2-overlay.txt",
+        "Gamma/g1-overlay.txt",
+        "Alpha/a2.txt",
+    }) |p| try f.apply(p);
+
+    const base_v = f.base.view();
+    var merged = try compact(t.allocator, &base_v, &f.delta);
+    defer merged.deinit();
+    const mv = merged.view();
+
+    var fresh = index.Builder.init(t.allocator);
+    defer fresh.deinit();
+    try scan_mod.scan(&fresh, f.root, .{});
+    const fv = fresh.view();
+
+    try t.expectEqual(fv.count(), mv.count());
+    try t.expectEqualStrings(fv.root, mv.root);
+
+    const EntryInfo = struct { path_mask: u32, name_mask: u32, dir: bool, depth: u8 };
+    var want: std.StringHashMapUnmanaged(EntryInfo) = .empty;
+    defer want.deinit(t.allocator);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var buf: [256]u8 = undefined;
+    for (0..fv.count()) |i| {
+        const id: u32 = @intCast(i);
+        const p = fv.relativePath(id, &buf).?;
+        try want.put(t.allocator, try arena.allocator().dupe(u8, p), .{
+            .path_mask = fv.path_mask[i],
+            .name_mask = fv.name_mask[i],
+            .dir = fv.flags[i].dir,
+            .depth = fv.depth[i],
+        });
+    }
+
+    // Verify identical relative paths, masks, flags, depth, and parent < child.
+    // Also verify every parent's children form a single contiguous run.
+    var finished_parents: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer finished_parents.deinit(t.allocator);
+    var prev_parent: ?u32 = null;
+    for (0..mv.count()) |i| {
+        const id: u32 = @intCast(i);
+        const p = mv.relativePath(id, &buf).?;
+        const expected = want.get(p) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(expected.path_mask, mv.path_mask[i]);
+        try t.expectEqual(expected.name_mask, mv.name_mask[i]);
+        try t.expectEqual(expected.dir, mv.flags[i].dir);
+        try t.expectEqual(expected.depth, mv.depth[i]);
+
+        const parent = mv.parent[i];
+        try t.expect(parent == no_parent or parent < id);
+        if (prev_parent) |prev| {
+            if (prev != parent) {
+                try finished_parents.put(t.allocator, prev, {});
+                try t.expect(!finished_parents.contains(parent));
+            }
+        }
+        prev_parent = parent;
+    }
+}
+
+test "4096 incremental overlay freezes allocate linearly instead of copying O(C^2)" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        total_bytes: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.total_bytes += len;
+            return ptr;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ok = self.child.rawResize(memory, alignment, new_len, ret_addr);
+            if (ok and new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return ok;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+            return ptr;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var counter: CountingAllocator = .{ .child = t.allocator };
+    const alloc = counter.allocator();
+
+    var d = try Delta.init(alloc, "/tmp/bench");
+    defer d.deinit();
+
+    var name_buf: [32]u8 = undefined;
+    for (0..compact_after) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "file-{d}.txt", .{i});
+        _ = try d.overlay.add(no_parent, name, .{});
+        const frozen = try d.freeze(alloc);
+        try t.expectEqual(@as(u32, @intCast(i + 1)), frozen.overlay.count());
+        frozen.destroy(alloc);
+    }
+
+    // One pre-sized slab across all 4,096 incremental appends + freezes.
+    try t.expectEqual(@as(u32, 1), d.overlay.slab_allocs);
+    // O(C^2) copying over 4,096 entries would allocate > 200 MB; linear stays well under 2 MB.
+    try t.expect(counter.total_bytes < 2 * 1024 * 1024);
 }
