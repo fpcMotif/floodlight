@@ -34,11 +34,21 @@ const Qos = if (builtin.os.tag == .macos) struct {
             _ = pthread_set_qos_class_self_np(v.class, v.rel);
         };
     }
+
+    fn eql(a: ?Qos, b: ?Qos) bool {
+        if (a == null and b == null) return true;
+        const av = a orelse return false;
+        const bv = b orelse return false;
+        return av.class == bv.class and av.rel == bv.rel;
+    }
 } else struct {
     fn current() ?@This() {
         return null;
     }
     fn apply(_: ?@This()) void {}
+    fn eql(_: ?@This(), _: ?@This()) bool {
+        return true;
+    }
 };
 
 pub const max_terms = 8;
@@ -464,14 +474,15 @@ const WorkerCtx = struct {
     next: *std.atomic.Value(u32),
     shared_floor: *SharedFloor,
     heap: *TopK,
-    qos: ?Qos = null,
 };
 
 fn searchWorker(ctx: WorkerCtx) void {
     assert(ctx.n <= ctx.v.count());
-    if (ctx.qos != null) Qos.apply(ctx.qos);
     var paths: PathCache = .{};
-    var floor_state: FloorState = .{ .shared = ctx.shared_floor };
+    var floor_state: FloorState = .{
+        .shared = ctx.shared_floor,
+        .local = ctx.shared_floor.load(),
+    };
     const max_chunks: u32 = @divFloor(ctx.n, chunk_size) + 2;
     for (0..max_chunks) |_| {
         const lo = ctx.next.fetchAdd(chunk_size, .monotonic);
@@ -479,6 +490,124 @@ fn searchWorker(ctx: WorkerCtx) void {
         const hi = @min(ctx.n, lo + chunk_size);
         searchRangeWithFloor(ctx.v, ctx.scope, ctx.q, lo, hi, ctx.heap, &paths, &floor_state);
     }
+}
+
+const PoolJob = struct {
+    v: *const index.View,
+    scope: *const Scope,
+    q: *const Query,
+    n: u32,
+    next: *std.atomic.Value(u32),
+    shared_floor: *SharedFloor,
+    heaps: *[max_threads]TopK,
+    qos: ?Qos,
+};
+
+const WorkerSignal = struct {
+    gen: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+};
+
+const SearchPool = struct {
+    busy: std.atomic.Mutex = .unlocked,
+    spawned: usize = 0,
+    job: ?*const PoolJob = null,
+    remaining: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    signals: [max_threads - 1]WorkerSignal = @splat(.{}),
+
+    fn ensureWorkers(p: *SearchPool, want: usize) usize {
+        assert(want <= max_threads - 1);
+        while (p.spawned < want) {
+            const wi = p.spawned;
+            const th = std.Thread.spawn(
+                .{ .stack_size = 256 * 1024 },
+                workerMain,
+                .{ p, wi },
+            ) catch break;
+            th.detach();
+            p.spawned += 1;
+        }
+        return @min(want, p.spawned);
+    }
+
+    fn run(p: *SearchPool, job: *const PoolJob, active_workers: usize) void {
+        assert(active_workers > 0 and active_workers <= p.spawned);
+        assert(active_workers <= max_threads - 1);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        p.job = job;
+        p.remaining.store(@intCast(active_workers), .release);
+        for (0..active_workers) |wi| {
+            _ = p.signals[wi].gen.fetchAdd(1, .release);
+            io.futexWake(u32, &p.signals[wi].gen.raw, 1);
+        }
+
+        searchWorker(.{
+            .v = job.v,
+            .scope = job.scope,
+            .q = job.q,
+            .n = job.n,
+            .next = job.next,
+            .shared_floor = job.shared_floor,
+            .heap = &job.heaps[0],
+        });
+
+        var spins: u32 = 0;
+        while (true) {
+            const rem = p.remaining.load(.acquire);
+            if (rem == 0) break;
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            io.futexWaitUncancelable(u32, &p.remaining.raw, rem);
+        }
+        p.job = null;
+    }
+
+    fn workerMain(p: *SearchPool, wi: usize) void {
+        assert(wi < max_threads - 1);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var seen_gen: u32 = 0;
+        var applied_qos: ?Qos = null;
+        while (true) {
+            while (true) {
+                const cur = p.signals[wi].gen.load(.acquire);
+                if (cur != seen_gen) {
+                    seen_gen = cur;
+                    break;
+                }
+                io.futexWaitUncancelable(u32, &p.signals[wi].gen.raw, seen_gen);
+            }
+            const job = p.job.?;
+            if (!Qos.eql(applied_qos, job.qos)) {
+                Qos.apply(job.qos);
+                applied_qos = job.qos;
+            }
+            searchWorker(.{
+                .v = job.v,
+                .scope = job.scope,
+                .q = job.q,
+                .n = job.n,
+                .next = job.next,
+                .shared_floor = job.shared_floor,
+                .heap = &job.heaps[wi + 1],
+            });
+            if (p.remaining.fetchSub(1, .acq_rel) == 1) {
+                io.futexWake(u32, &p.remaining.raw, 1);
+            }
+        }
+    }
+};
+
+var search_pool: SearchPool = .{};
+var cached_cpu_count: std.atomic.Value(usize) = .init(0);
+
+fn cpuCount() usize {
+    const cached = cached_cpu_count.load(.monotonic);
+    if (cached != 0) return cached;
+    const detected = @max(1, std.Thread.getCpuCount() catch 1);
+    cached_cpu_count.store(detected, .monotonic);
+    return detected;
 }
 
 /// Splits the table across threads when it is large enough to pay for them.
@@ -501,45 +630,47 @@ pub fn searchLayers(layers: []const Layer, text: []const u8, out: []Hit) usize {
 fn searchInto(layer: *const Layer, q: *const Query, merged: *TopK) void {
     const v = layer.view;
     const n = v.count();
+    if (merged.k == 0 or n == 0) return;
     const threads = threadCount(n);
     if (threads <= 1) return searchRangeScoped(v, &layer.scope, q, 0, n, merged);
+    if (!search_pool.busy.tryLock()) return searchRangeScoped(v, &layer.scope, q, 0, n, merged);
+    defer search_pool.busy.unlock();
+
+    const active_workers = search_pool.ensureWorkers(threads - 1);
+    if (active_workers == 0) return searchRangeScoped(v, &layer.scope, q, 0, n, merged);
+    const active_threads = active_workers + 1;
 
     var heaps: [max_threads]TopK = undefined;
-    var handles: [max_threads]?std.Thread = @splat(null);
-    var next: std.atomic.Value(u32) = .init(0);
-    var shared_floor: SharedFloor = .{};
-    const qos = Qos.current();
-    for (0..threads) |ti| {
-        heaps[ti].initInPlace(merged.k);
-        const ctx: WorkerCtx = .{
+    for (0..active_threads) |ti| heaps[ti].initInPlace(merged.k);
+
+    var shared_floor: SharedFloor = .{
+        .raw = .init(merged.floor() orelse no_floor),
+    };
+    var start: u32 = 0;
+    if (shared_floor.load() == null) {
+        const seed_hi = @min(n, chunk_size);
+        var paths: PathCache = .{};
+        var floor_state: FloorState = .{ .shared = &shared_floor };
+        searchRangeWithFloor(v, &layer.scope, q, 0, seed_hi, &heaps[0], &paths, &floor_state);
+        start = seed_hi;
+    }
+
+    if (start < n) {
+        var next: std.atomic.Value(u32) = .init(start);
+        const job: PoolJob = .{
             .v = v,
             .scope = &layer.scope,
             .q = q,
             .n = n,
             .next = &next,
             .shared_floor = &shared_floor,
-            .heap = &heaps[ti],
-            .qos = qos,
+            .heaps = &heaps,
+            .qos = Qos.current(),
         };
-        if (ti == 0) continue;
-        handles[ti] = std.Thread.spawn(
-            .{ .stack_size = 256 * 1024 },
-            searchWorker,
-            .{ctx},
-        ) catch null;
+        search_pool.run(&job, active_workers);
     }
-    searchWorker(.{
-        .v = v,
-        .scope = &layer.scope,
-        .q = q,
-        .n = n,
-        .next = &next,
-        .shared_floor = &shared_floor,
-        .heap = &heaps[0],
-    });
 
-    for (0..threads) |ti| {
-        if (handles[ti]) |h| h.join();
+    for (0..active_threads) |ti| {
         for (heaps[ti].items[0..heaps[ti].len], heaps[ti].tie[0..heaps[ti].len]) |hit, tie| {
             merged.offer(hit, tie);
         }
@@ -564,13 +695,15 @@ fn runSingleThread(v: *const index.View, q: *const Query, n: u32, out: []Hit) us
 }
 
 const max_threads = 8;
-/// Below this a spawn costs more than the scan it would split.
-const parallel_threshold = 200_000;
+/// Below this, waking workers and merging costs more than the scan it splits.
+const parallel_threshold = 65_536;
+/// Minimum entries per worker so each thread gets several chunks of work.
+const entries_per_worker = 32_768;
 
 fn threadCount(n: u32) usize {
+    if (builtin.single_threaded) return 1;
     if (n < parallel_threshold) return 1;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(cpus, max_threads, @divFloor(n, @divExact(parallel_threshold, 2))));
+    return @max(1, @min(cpuCount(), max_threads, @divFloor(n, entries_per_worker)));
 }
 
 const t = std.testing;
@@ -736,4 +869,165 @@ test "SIMD tightening and PathCache pruning match brute-force results identicall
         try t.expectEqual(nw, ng);
         for (got[0..ng], want[0..nw]) |a, c| try t.expectEqual(c, a);
     }
+}
+
+test "repeated pooled searches reuse workers with exact parity" {
+    var b = index.Builder.init(t.allocator);
+    defer b.deinit();
+    const docs = try b.add(index.no_parent, "docs", .{ .dir = true });
+    const src = try b.add(index.no_parent, "src", .{ .dir = true });
+    var name_buf: [48]u8 = undefined;
+    for (0..parallel_threshold + entries_per_worker) |i| {
+        const parent = if (i % 2 == 0) docs else src;
+        const nm = switch (i % 4) {
+            0 => try std.fmt.bufPrint(&name_buf, "readme_{d}.md", .{i}),
+            1 => try std.fmt.bufPrint(&name_buf, "main_{d}.zig", .{i}),
+            2 => try std.fmt.bufPrint(&name_buf, "config_{d}.toml", .{i}),
+            else => try std.fmt.bufPrint(&name_buf, "entry_{d}.dat", .{i}),
+        };
+        _ = try b.add(parent, nm, .{});
+    }
+
+    const v = b.view();
+    const queries = [_][]const u8{
+        "readme",
+        "main.zig",
+        "config",
+        "docs/readme",
+        "src main",
+        "zzz_missing",
+        "e",
+    };
+    for (0..4) |_| {
+        for (queries) |qtext| {
+            var par: [32]Hit = undefined;
+            var ser: [32]Hit = undefined;
+            const np = search(&v, qtext, &par);
+            const ns = searchSingleThread(&v, qtext, &ser);
+            try t.expectEqual(ns, np);
+            for (par[0..np], ser[0..ns]) |a, c| try t.expectEqual(c, a);
+        }
+    }
+}
+
+test "pre-seeded multi-layer searchLayers agrees with serial across layers" {
+    var small = index.Builder.init(t.allocator);
+    defer small.deinit();
+    const sroot = try small.add(index.no_parent, "pinned", .{ .dir = true });
+    var name_buf: [48]u8 = undefined;
+    for (0..32) |i| {
+        const nm = try std.fmt.bufPrint(&name_buf, "report-{d}.md", .{i});
+        _ = try small.add(sroot, nm, .{});
+    }
+
+    var large = index.Builder.init(t.allocator);
+    defer large.deinit();
+    const lroot = try large.add(index.no_parent, "report", .{ .dir = true });
+    const lsub = try large.add(lroot, "archive", .{ .dir = true });
+    for (0..parallel_threshold + 16_000) |i| {
+        const parent = if (i % 3 == 0) lroot else lsub;
+        const nm = if (i % 500 == 0)
+            try std.fmt.bufPrint(&name_buf, "report{d}.md", .{i})
+        else
+            try std.fmt.bufPrint(&name_buf, "item_{d}.txt", .{i});
+        _ = try large.add(parent, nm, .{});
+    }
+
+    const sv = small.view();
+    const lv = large.view();
+    const tag: u32 = 1 << 31;
+    const layers_small_first = [_]Layer{
+        .{ .view = &sv, .scope = .{ .tag = tag } },
+        .{ .view = &lv, .scope = .{} },
+    };
+    const layers_large_first = [_]Layer{
+        .{ .view = &lv, .scope = .{} },
+        .{ .view = &sv, .scope = .{ .tag = tag } },
+    };
+
+    const queries = [_][]const u8{ "report", "report.md", "archive/item", "zzzq" };
+    for (queries) |qtext| {
+        const q = Query.parse(qtext);
+        var want_heap = TopK.init(16);
+        for (&layers_small_first) |*layer| {
+            searchRangeScoped(layer.view, &layer.scope, &q, 0, layer.view.count(), &want_heap);
+        }
+        var want: [16]Hit = undefined;
+        const nw = want_heap.sorted(&want);
+
+        var got_a: [16]Hit = undefined;
+        const na = searchLayers(&layers_small_first, qtext, &got_a);
+        try t.expectEqual(nw, na);
+        for (got_a[0..na], want[0..nw]) |a, c| try t.expectEqual(c, a);
+
+        var got_b: [16]Hit = undefined;
+        const nb = searchLayers(&layers_large_first, qtext, &got_b);
+        try t.expectEqual(nw, nb);
+        for (got_b[0..nb], want[0..nw]) |a, c| try t.expectEqual(c, a);
+    }
+}
+
+test "concurrent search callers fall back cleanly with exact parity" {
+    var b = index.Builder.init(t.allocator);
+    defer b.deinit();
+    const root = try b.add(index.no_parent, "workspace", .{ .dir = true });
+    var name_buf: [48]u8 = undefined;
+    for (0..parallel_threshold + 16_000) |i| {
+        const nm = switch (i % 4) {
+            0 => try std.fmt.bufPrint(&name_buf, "alpha_{d}.zig", .{i}),
+            1 => try std.fmt.bufPrint(&name_buf, "beta_{d}.md", .{i}),
+            2 => try std.fmt.bufPrint(&name_buf, "gamma_{d}.txt", .{i}),
+            else => try std.fmt.bufPrint(&name_buf, "delta_{d}.json", .{i}),
+        };
+        _ = try b.add(root, nm, .{});
+    }
+
+    const v = b.view();
+    const queries = [_][]const u8{ "alpha", "beta", "gamma", "workspace/delta" };
+    var expected: [queries.len][24]Hit = undefined;
+    var expected_len: [queries.len]usize = undefined;
+    for (queries, 0..) |qtext, qi| {
+        expected_len[qi] = searchSingleThread(&v, qtext, &expected[qi]);
+    }
+
+    const Caller = struct {
+        v: *const index.View,
+        queries: []const []const u8,
+        expected: *const [queries.len][24]Hit,
+        expected_len: *const [queries.len]usize,
+        mismatches: *std.atomic.Value(u32),
+
+        fn run(c: @This()) void {
+            var out: [24]Hit = undefined;
+            for (0..6) |_| {
+                for (c.queries, 0..) |qtext, qi| {
+                    const n = search(c.v, qtext, &out);
+                    if (n != c.expected_len[qi]) {
+                        _ = c.mismatches.fetchAdd(1, .monotonic);
+                        continue;
+                    }
+                    for (out[0..n], c.expected[qi][0..n]) |got, want| {
+                        if (got.id != want.id or got.score != want.score) {
+                            _ = c.mismatches.fetchAdd(1, .monotonic);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    var mismatches: std.atomic.Value(u32) = .init(0);
+    var threads: [6]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, Caller.run, .{Caller{
+            .v = &v,
+            .queries = &queries,
+            .expected = &expected,
+            .expected_len = &expected_len,
+            .mismatches = &mismatches,
+        }});
+    }
+    for (threads) |th| th.join();
+    try t.expectEqual(@as(u32, 0), mismatches.load(.monotonic));
 }
