@@ -39,9 +39,23 @@ import { Steps, Aside } from "@astrojs/starlight/components";
 
 <Aside type="caution" title="Local builds are ad-hoc signed">
   `make bundle` signs `app/zig-out/Nanospot.app` ad-hoc with bundle identifier
-  `com.nanospot.app` unless `-Dsign-identity` names a Developer ID Application
-  certificate. Ad-hoc builds are for development and are not equivalent to a
-  notarized release asset.
+  `com.nanospot.app` unless `-Dsign-identity` names a signing certificate.
+  Ad-hoc builds bind macOS TCC grants (Full Disk Access and Accessibility) to
+  each binary's `cdhash`, so you must re-grant permissions after rebuilding.
+
+  To keep TCC grants across local rebuilds safely, create a self-signed Code
+  Signing certificate in Keychain Access, mark it trusted for Code Signing, and
+  pass its common name via `-Dsign-identity`:
+
+  ```sh
+  cd app && zig build bundle --release -Dsign-identity="Nanospot Local"
+  ```
+
+  When installing with `make install`, set
+  `NANOSPOT_SIGN_IDENTITY="Nanospot Local"` (or pass
+  `--sign-identity "Nanospot Local"` to `scripts/install_app.zig`). Local
+  certificates and ad-hoc builds are for development and are not equivalent to
+  a notarized release asset.
 </Aside>
 
 ## Icon assets
