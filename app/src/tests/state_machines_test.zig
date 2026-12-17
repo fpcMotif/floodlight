@@ -13,14 +13,12 @@ const bench = @import("../bench.zig");
 const h = @import("helpers.zig");
 const t = std.testing;
 
-const tmpCatalog = h.tmpCatalog;
 const WakeSignal = h.WakeSignal;
-const StubHooks = h.StubHooks;
 const countRows = h.countRows;
 const picture = h.picture;
 const TmpStore = h.TmpStore;
-const openMemory = h.openMemory;
 const BoardFixture = h.BoardFixture;
+const PanelFixture = h.PanelFixture;
 
 const PresenceSpy = struct {
     log: [16]presence.Effect = undefined,
@@ -304,25 +302,14 @@ test "the 200-app latency benchmark measures keystroke publication, summon layou
 }
 
 test "the injected clock advances board ages and pins, and forget clears both surfaces" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var store = try openMemory(&ts);
-    defer store.close();
-    _ = try store.add(.{ .text = "first snippet" }, "com.apple.Notes", "Notes", 1000);
-    _ = try store.add(.{ .text = "second snippet" }, "com.apple.Safari", "Safari", 1000);
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1120);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.2);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_store = true, .clock_now = 1120, .with_tester = false });
+    defer f.deinit();
+    _ = try f.store.add(.{ .text = "first snippet" }, "com.apple.Notes", "Notes", 1000);
+    _ = try f.store.add(.{ .text = "second snippet" }, "com.apple.Safari", "Safari", 1000);
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.2);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     tester.settle(0.2);
@@ -334,7 +321,7 @@ test "the injected clock advances board ages and pins, and forget clears both su
     p.showClipboard();
     tester.settle(0.2);
     try t.expect(tester.hasText("Safari \u{00B7} 2m"));
-    hooks.clock.advance(180);
+    f.hooks.clock.advance(180);
     try t.expectEqual(@as(f64, 1300), p.clock.now());
     tester.settle(0.2);
     try t.expect(tester.hasText("Safari \u{00B7} 5m"));
@@ -368,29 +355,22 @@ test "the injected clock advances board ages and pins, and forget clears both su
 }
 
 test "search retention selects the top row when the remembered path is gone, and clearing the field forgets at once" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     tester.settle(0.1);
     try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down }));
     try t.expectEqual(@as(usize, 1), p.list.selected);
-    const removed = cat.apps.orderedRemove(1);
+    const removed = f.cat.apps.orderedRemove(1);
     t.allocator.free(removed.path);
     p.list.markStale();
 
     p.hide();
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showSearch();
     tester.frame();
     try t.expectEqualStrings("cal", p.field.text());
@@ -400,7 +380,7 @@ test "search retention selects the top row when the remembered path is gone, and
     try t.expectEqual(panel_mod.Filter.apps, p.list.filter);
     p.clearField();
     p.hide();
-    hooks.clock.advance(10);
+    f.hooks.clock.advance(10);
     p.showSearch();
     tester.frame();
     try t.expectEqualStrings("", p.field.text());
@@ -409,18 +389,11 @@ test "search retention selects the top row when the remembered path is gone, and
 }
 
 test "a retained reopen keeps the last presented frame valid until what it shows changes" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
     try t.expect(!p.lastFrameValid());
 
     tester.typeText("cal");
@@ -431,7 +404,7 @@ test "a retained reopen keeps the last presented frame valid until what it shows
     try t.expect(p.lastFrameValid());
 
     p.hide();
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showSearch();
     try t.expect(p.lastFrameValid());
     try t.expectEqual(@as(usize, 1), p.list.selected);
@@ -442,50 +415,41 @@ test "a retained reopen keeps the last presented frame valid until what it shows
     try t.expect(!p.lastFrameValid());
     p.notePresented();
     p.hide();
-    for (cat.apps.items, 0..) |a, i| if (std.mem.eql(u8, a.name, "Calculator")) {
-        t.allocator.free(cat.apps.orderedRemove(i).path);
+    for (f.cat.apps.items, 0..) |a, i| if (std.mem.eql(u8, a.name, "Calculator")) {
+        t.allocator.free(f.cat.apps.orderedRemove(i).path);
         break;
     };
     p.list.markStale();
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showSearch();
     try t.expect(!p.lastFrameValid());
 
     tester.frame();
     p.notePresented();
     p.hide();
-    hooks.clock.advance(6 * 60);
+    f.hooks.clock.advance(6 * 60);
     p.showSearch();
     try t.expectEqualStrings("", p.field.text());
     try t.expect(!p.lastFrameValid());
 }
 
 test "a retained board's last frame stays valid within the minute its ages were drawn in" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
-    _ = try store.add(.{ .text = "older note" }, "com.apple.Notes", "Notes", 100);
-    _ = try store.add(.{ .text = "newer note" }, "com.apple.Notes", "Notes", 200);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000, .with_tester = false });
+    defer f.deinit();
+    _ = try f.store.add(.{ .text = "older note" }, "com.apple.Notes", "Notes", 100);
+    _ = try f.store.add(.{ .text = "newer note" }, "com.apple.Notes", "Notes", 200);
+    f.p.showClipboard();
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.2);
+    const p = &f.p;
+    const tester = &f.tester;
 
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-    p.showClipboard();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.2);
     try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down }));
     tester.frame();
     p.notePresented();
 
     p.hide();
-    hooks.clock.advance(10);
+    f.hooks.clock.advance(10);
     p.showClipboard();
     try t.expectEqual(@as(usize, 1), p.board.list.selected);
     try t.expect(p.lastFrameValid());
@@ -493,32 +457,26 @@ test "a retained board's last frame stays valid within the minute its ages were 
     tester.frame();
     p.notePresented();
     p.hide();
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showClipboard();
     try t.expectEqual(@as(usize, 1), p.board.list.selected);
     try t.expect(!p.lastFrameValid());
 }
 
 test "a slow file index publishes apps on the keystroke's frame and file rows on the next; a retained reopen shows both at once" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, 0.1);
+    const p = &f.p;
+    const tester = &f.tester;
 
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
-
-    hooks.clock.step = 0.01;
+    f.hooks.clock.step = 0.01;
     tester.typeText("a");
     tester.frame();
-    try t.expect(cat.hasPending());
+    try t.expect(f.cat.hasPending());
     try t.expect(tester.hasText("Calculator"));
     try t.expectEqual(@as(usize, 2), countRows(p.list.visible, .app));
     try t.expectEqual(@as(usize, 0), countRows(p.list.visible, .file));
@@ -531,32 +489,25 @@ test "a slow file index publishes apps on the keystroke's frame and file rows on
     try t.expectEqual(@as(usize, 0), p.list.selected);
 
     p.hide();
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showSearch();
-    try t.expect(!cat.hasPending());
+    try t.expect(!f.cat.hasPending());
     try t.expect(countRows(p.list.visible, .file) > 0);
 }
 
 test "switching to the clipboard board while file search is in flight retains the file rows on return" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(100);
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .clock_now = 100, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.1);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("return");
     tester.frame();
-    try t.expect(cat.hasPending());
+    try t.expect(f.cat.hasPending());
     try t.expectEqual(@as(usize, 0), countRows(p.list.visible, .file));
 
     p.showClipboard();
@@ -564,9 +515,9 @@ test "switching to the clipboard board while file search is in flight retains th
     wake.wait();
     try t.expect(!p.poll());
 
-    hooks.clock.advance(30);
+    f.hooks.clock.advance(30);
     p.showSearch();
-    if (cat.hasPending()) {
+    if (f.cat.hasPending()) {
         wake.wait();
         try t.expect(p.poll());
     }
@@ -576,26 +527,16 @@ test "switching to the clipboard board while file search is in flight retains th
 }
 
 test "board retention restores query, kind filter, and selection or selects the newest matching copy" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
-    _ = try store.add(.{ .file = "/tmp/report.pdf" }, "com.apple.finder", "Finder", 100);
-    _ = try store.add(.{ .text = "hello older note" }, "com.apple.Notes", "Notes", 200);
-    _ = try store.add(.{ .text = "hello newer note" }, "com.apple.Notes", "Notes", 300);
-
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-    p.showClipboard();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.2);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000, .with_tester = false });
+    defer f.deinit();
+    _ = try f.store.add(.{ .file = "/tmp/report.pdf" }, "com.apple.finder", "Finder", 100);
+    _ = try f.store.add(.{ .text = "hello older note" }, "com.apple.Notes", "Notes", 200);
+    _ = try f.store.add(.{ .text = "hello newer note" }, "com.apple.Notes", "Notes", 300);
+    f.p.showClipboard();
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.2);
+    const p = &f.p;
+    const tester = &f.tester;
 
     try t.expect(tester.shortcut(.{ .key = '2', .cmd = true }));
     try t.expectEqual(clipboard.Filter.text, p.board.list.filter);
@@ -608,9 +549,9 @@ test "board retention restores query, kind filter, and selection or selects the 
 
     p.hide();
     // An unrelated copy while hidden does not match the query+filter, so the remembered selection stays.
-    _ = try store.add(.{ .file = "/tmp/hello-other.pdf" }, "com.apple.finder", "Finder", 1050);
-    _ = try store.add(.{ .text = "unrelated text" }, "com.apple.Notes", "Notes", 1060);
-    hooks.clock.advance(4 * 60);
+    _ = try f.store.add(.{ .file = "/tmp/hello-other.pdf" }, "com.apple.finder", "Finder", 1050);
+    _ = try f.store.add(.{ .text = "unrelated text" }, "com.apple.Notes", "Notes", 1060);
+    f.hooks.clock.advance(4 * 60);
     p.showClipboard();
     tester.frame();
     try t.expectEqualStrings("hello", p.field.text());
@@ -620,8 +561,8 @@ test "board retention restores query, kind filter, and selection or selects the 
     try t.expectEqual(@as(usize, 5), tester.ctx.focused_text.?.caret);
 
     p.hide();
-    _ = try store.add(.{ .text = "hello brand new" }, "com.apple.Notes", "Notes", 1300);
-    hooks.clock.advance(60);
+    _ = try f.store.add(.{ .text = "hello brand new" }, "com.apple.Notes", "Notes", 1300);
+    f.hooks.clock.advance(60);
     p.showClipboard();
     tester.frame();
     try t.expectEqualStrings("hello", p.field.text());
@@ -636,33 +577,21 @@ test "board retention restores query, kind filter, and selection or selects the 
 }
 
 test "search and clipboard board sessions expire separately, and zero retention forgets on hide" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
-    _ = try store.add(.{ .file = "/tmp/report.pdf" }, "com.apple.finder", "Finder", 50);
-    _ = try store.add(.{ .text = "alpha clip" }, "com.apple.Notes", "Notes", 60);
-
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(100);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_store = true, .clock_now = 100, .with_tester = false });
+    defer f.deinit();
+    _ = try f.store.add(.{ .file = "/tmp/report.pdf" }, "com.apple.finder", "Finder", 50);
+    _ = try f.store.add(.{ .text = "alpha clip" }, "com.apple.Notes", "Notes", 60);
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.1);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     tester.settle(0.1);
     try t.expect(tester.shortcut(.{ .key = '2', .cmd = true }));
     p.hide();
 
-    hooks.clock.advance(3 * 60);
+    f.hooks.clock.advance(3 * 60);
     p.showClipboard();
     tester.frame();
     try t.expect(tester.shortcut(.{ .key = '3', .cmd = true }));
@@ -672,7 +601,7 @@ test "search and clipboard board sessions expire separately, and zero retention 
     p.hide();
 
     // Search is 6m old (expired) while the board is 3m old (still retained).
-    hooks.clock.advance(3 * 60);
+    f.hooks.clock.advance(3 * 60);
     try t.expect(!p.expire());
     p.showSearch();
     tester.frame();
@@ -721,21 +650,17 @@ test "a board action keeps the entry it named when a copy lands before the shell
 }
 
 test "a search action keeps the row it named when the file rows land before the shell runs it" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
     tester.typeText("cal");
     tester.settle(0.2);
-    try t.expect(cat.hasPending());
+    try t.expect(f.cat.hasPending());
     p.list.selected = p.list.visible.len - 1;
     tester.key(.enter);
     const asked = (p.pending orelse return error.NoAction).open;
@@ -783,16 +708,15 @@ test "a copy stored while pinned entries alone fill the byte budget stays in his
 }
 
 test "hiding again within the retention window arms no second expiry timer" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_tester = false });
+    defer f.deinit();
+    const p = &f.p;
     p.showSearch();
     p.field.set("notes");
     p.hide();
     try t.expect(p.armExpiry() != null);
-    hooks.clock.advance(60);
+    f.hooks.clock.advance(60);
     p.showSearch();
     p.hide();
     try t.expect(p.armExpiry() == null);
@@ -803,17 +727,10 @@ test "hiding again within the retention window arms no second expiry timer" {
 }
 
 test "a released surface draws the same frame again" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true });
+    defer f.deinit();
+    const tester = &f.tester;
 
     tester.typeText("cal");
     tester.settle(0.2);
@@ -856,11 +773,10 @@ test "scroll position survives a release" {
 }
 
 test "extreme clock and retention values do not overflow expiry or frame keys" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_tester = false });
+    defer f.deinit();
+    const p = &f.p;
     p.retention_seconds = std.math.inf(f64);
     p.showSearch();
     p.field.set("notes");
@@ -872,7 +788,7 @@ test "extreme clock and retention values do not overflow expiry or frame keys" {
     p.hide();
     try t.expectEqual(std.math.maxInt(u32), p.nextExpiryMs().?);
 
-    hooks.clock.advance(1e20);
+    f.hooks.clock.advance(1e20);
     p.showClipboard();
     p.notePresented();
     try t.expect(p.lastFrameValid());

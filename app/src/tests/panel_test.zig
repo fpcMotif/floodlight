@@ -17,7 +17,7 @@ const StubHooks = h.StubHooks;
 const countRows = h.countRows;
 const addNumberedApps = h.addNumberedApps;
 const TmpStore = h.TmpStore;
-const openMemory = h.openMemory;
+const PanelFixture = h.PanelFixture;
 const fillAlphaBehind = h.fillAlphaBehind;
 const pointAt = h.pointAt;
 
@@ -129,44 +129,32 @@ fn clickText(tester: *ui.Tester, s: []const u8) !void {
 }
 
 test "the search footer counts the rows and opens, reveals or copies the selection" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
     tester.typeText("cal");
     tester.settle(0.2);
 
     try t.expect(tester.hasText(tester.ctx.print("{d} results", .{p.list.visible.len})));
     const path = p.list.selection().?.path;
-    try clickText(&tester, "Show in Finder");
+    try clickText(tester, "Show in Finder");
     try t.expectEqualStrings(path, (p.pending orelse return error.NoAction).reveal);
     p.pending = null;
-    try clickText(&tester, "Copy");
+    try clickText(tester, "Copy");
     try t.expectEqualStrings(path, (p.pending orelse return error.NoAction).copy.path);
     p.pending = null;
-    try clickText(&tester, "Open");
+    try clickText(tester, "Open");
     try t.expectEqualStrings(path, (p.pending orelse return error.NoAction).open);
 }
 
 test "typing shows rows; Return opens the selected one; hiding keeps the session within the window and forgets it after" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.2);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .settle = 0.2 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
     try t.expectEqual(chrome.metrics.search_height, p.panelHeight());
     try t.expect(tester.hasText("Nanospot"));
     try t.expect(tester.hasText(panel_mod.summon_label));
@@ -181,7 +169,7 @@ test "typing shows rows; Return opens the selected one; hiding keeps the session
     try t.expect(tester.hasText("Google"));
     try t.expect(!tester.hasText(panel_mod.summon_label));
     try t.expectEqual(chrome.metrics.expanded_height, p.panelHeight());
-    try t.expect(hooks.requests > 0);
+    try t.expect(f.hooks.requests > 0);
 
     try t.expect(tester.shortcut(.{ .key = ui.Shortcut.up }));
     try t.expectEqual(@as(usize, 0), p.list.selected);
@@ -203,7 +191,7 @@ test "typing shows rows; Return opens the selected one; hiding keeps the session
     try t.expectEqualStrings(chosen_path, p.list.selection().?.path);
 
     p.hide();
-    hooks.clock.advance(4 * 60);
+    f.hooks.clock.advance(4 * 60);
     p.showSearch();
     tester.frame();
     try t.expectEqualStrings("cal", p.field.text());
@@ -220,7 +208,7 @@ test "typing shows rows; Return opens the selected one; hiding keeps the session
 
     // Each hide starts a fresh 5-minute window.
     p.hide();
-    hooks.clock.advance(4 * 60);
+    f.hooks.clock.advance(4 * 60);
     p.showSearch();
     try t.expect(tester.shortcut(.{ .key = '1', .cmd = true }));
     tester.typeText("ret");
@@ -231,7 +219,7 @@ test "typing shows rows; Return opens the selected one; hiding keeps the session
     try t.expectEqual(p.list.visible.len - 1, p.list.selected);
 
     p.hide();
-    hooks.clock.advance(6 * 60);
+    f.hooks.clock.advance(6 * 60);
     p.showSearch();
     tester.frame();
     try t.expectEqual(@as(usize, 0), p.list.rows.len);
@@ -275,18 +263,11 @@ test "typed links normalize to URLs while prose and source files stay searches" 
 }
 
 test "typing a link selects Open <host>, Return opens it, Cmd+C copies it, and an exact title match stays first" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("github.com");
     tester.settle(0.2);
@@ -305,8 +286,8 @@ test "typing a link selects Open <host>, Return opens it, Cmd+C copies it, and a
     try t.expectEqualStrings("https://github.com", (p.pending orelse return error.NoAction).copy.path);
     p.pending = null;
 
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/github.com", .data = "" });
-    cat.rebuildIndex();
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/github.com", .data = "" });
+    f.cat.rebuildIndex();
     try t.expect(p.poll());
     try t.expect(p.list.visible.len >= 3);
     try t.expectEqual(search.Kind.file, p.list.visible[0].kind);
@@ -317,17 +298,11 @@ test "typing a link selects Open <host>, Return opens it, Cmd+C copies it, and a
 }
 
 test "filter chips count, narrow the rows, and drop Top Hit" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("return");
     tester.settle(0.2);
@@ -351,18 +326,12 @@ test "filter chips count, narrow the rows, and drop Top Hit" {
 }
 
 test "a filter chip past the bar's edge scrolls into reach, and a click on a cut one brings it whole into view" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
     const narrow: f32 = 300;
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = narrow, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .width = narrow, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
     tester.typeText("return");
     tester.settle(0.2);
 
@@ -386,15 +355,12 @@ test "a filter chip past the bar's edge scrolls into reach, and a click on a cut
 }
 
 test "a Top Hit's title starts where every other row's does" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addNumberedApps(&cat, 3);
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    try addNumberedApps(&f.cat, 3);
+    const p = &f.p;
+    const tester = &f.tester;
     tester.typeText("app");
     tester.settle(0.1);
     try t.expect(p.isTopHit(0));
@@ -404,71 +370,36 @@ test "a Top Hit's title starts where every other row's does" {
 }
 
 test "a row held down already wears the selection's fill" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addNumberedApps(&cat, 3);
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    try addNumberedApps(&f.cat, 3);
+    const p = &f.p;
+    const tester = &f.tester;
     tester.typeText("app");
     tester.settle(0.1);
     const title = p.list.visible[1].title;
-    try pointAt(&tester, title);
-    const hovered = fillAlphaBehind(&tester, title) orelse return error.TextNotDrawn;
+    try pointAt(tester, title);
+    const hovered = fillAlphaBehind(tester, title) orelse return error.TextNotDrawn;
     tester.ctx.pointerDown();
     tester.frame();
     try t.expectEqual(@as(usize, 0), p.list.selected);
-    try t.expect(fillAlphaBehind(&tester, title).? > hovered);
+    try t.expect(fillAlphaBehind(tester, title).? > hovered);
 }
 
 test "Escape asks to hide" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = 120 });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .height = 120, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
     try t.expect(tester.shortcut(.{ .key = ui.Shortcut.escape }));
     try t.expect(p.pending != null and p.pending.? == .hide);
 }
 
-const CompletionFixture = struct {
-    tmp: std.testing.TmpDir,
-    cat: search.Catalog = undefined,
-    hooks: StubHooks = .{},
-    p: panel_mod.Panel = undefined,
-    tester: ui.Tester = undefined,
-
-    fn init(f: *CompletionFixture, extra_apps: []const []const u8) !void {
-        f.tmp = t.tmpDir(.{});
-        errdefer f.tmp.cleanup();
-        for (extra_apps) |app| try f.tmp.dir.createDirPath(t.io, app);
-        f.cat = try tmpCatalog(&f.tmp);
-        errdefer f.cat.deinit();
-        f.hooks = .{};
-        f.p = panel_mod.Panel.init(t.allocator, &f.cat, null, f.hooks.hooks());
-        errdefer f.p.deinit();
-        try f.tester.init(t.allocator, .init(&f.p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-        f.tester.settle(0.1);
-    }
-
-    fn deinit(f: *CompletionFixture) void {
-        f.tester.deinit();
-        f.p.deinit();
-        f.cat.deinit();
-        f.tmp.cleanup();
-    }
-};
-
 test "top hit offers a case-preserving inline completion suffix without changing the rows" {
-    var fx: CompletionFixture = .{ .tmp = undefined };
-    try fx.init(&.{ "Apps/Antigravity.app/Contents", "Apps/Grant.app/Contents" });
+    var fx: PanelFixture = undefined;
+    try fx.init(.{ .extra_apps = &.{ "Apps/Antigravity.app/Contents", "Apps/Grant.app/Contents" }, .settle = 0.1 });
     defer fx.deinit();
 
     fx.tester.typeText("ant");
@@ -487,8 +418,8 @@ test "top hit offers a case-preserving inline completion suffix without changing
 }
 
 test "Right arrow and Tab accept the full completion on the same frame while Return opens the selected row" {
-    var fx: CompletionFixture = .{ .tmp = undefined };
-    try fx.init(&.{ "Apps/Antigravity.app/Contents", "Apps/Grant.app/Contents" });
+    var fx: PanelFixture = undefined;
+    try fx.init(.{ .extra_apps = &.{ "Apps/Antigravity.app/Contents", "Apps/Grant.app/Contents" }, .settle = 0.1 });
     defer fx.deinit();
 
     fx.tester.typeText("ant");
@@ -517,8 +448,8 @@ test "Right arrow and Tab accept the full completion on the same frame while Ret
 }
 
 test "Option-Right accepts a multi-word completion one word at a time" {
-    var fx: CompletionFixture = .{ .tmp = undefined };
-    try fx.init(&.{"Apps/Visual Studio Code.app/Contents"});
+    var fx: PanelFixture = undefined;
+    try fx.init(.{ .extra_apps = &.{"Apps/Visual Studio Code.app/Contents"}, .settle = 0.1 });
     defer fx.deinit();
 
     fx.tester.typeText("vi");
@@ -541,8 +472,8 @@ test "Option-Right accepts a multi-word completion one word at a time" {
 }
 
 test "completion hides on Backspace, mid-text caret, IME composition, Link Row query, and exact match" {
-    var fx: CompletionFixture = .{ .tmp = undefined };
-    try fx.init(&.{ "Apps/Antigravity.app/Contents", "Apps/github.com Desktop.app/Contents", "Apps/localhost Helper.app/Contents" });
+    var fx: PanelFixture = undefined;
+    try fx.init(.{ .extra_apps = &.{ "Apps/Antigravity.app/Contents", "Apps/github.com Desktop.app/Contents", "Apps/localhost Helper.app/Contents" }, .settle = 0.1 });
     defer fx.deinit();
 
     fx.tester.typeText("ant");
@@ -601,14 +532,11 @@ test "running a Selected-Result Action records its query across store restarts a
     {
         var store = try clipboard.Store.open(ts.db, ts.images);
         defer store.close();
-        var hooks: StubHooks = .{};
-        hooks.clock.advance(100);
-        var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-        defer p.deinit();
-        var tester: ui.Tester = undefined;
-        try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-        defer tester.deinit();
-        tester.settle(0.1);
+        var f: PanelFixture = undefined;
+        try f.init(.{ .catalog = &cat, .store = &store, .clock_now = 100, .settle = 0.1 });
+        defer f.deinit();
+        const p = &f.p;
+        const tester = &f.tester;
 
         tester.typeText("github.com");
         tester.key(.enter);
@@ -624,14 +552,11 @@ test "running a Selected-Result Action records its query across store restarts a
 
     var store = try clipboard.Store.open(ts.db, ts.images);
     defer store.close();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(200);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .catalog = &cat, .store = &store, .clock_now = 200, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("git");
     const link_comp = p.currentCompletion() orelse return error.NoCompletion;
@@ -648,16 +573,14 @@ test "running a Selected-Result Action records its query across store restarts a
 }
 
 test "Query History ranks by recency and frequency, evicts lowest-ranked entries at its bound, and falls back to the top hit when cleared" {
-    var fx: CompletionFixture = .{ .tmp = undefined };
-    try fx.init(&.{ "Apps/Antigravity.app/Contents", "Apps/Anthropic Console.app/Contents", "Apps/Anthem Studio.app/Contents" });
+    var fx: PanelFixture = undefined;
+    try fx.init(.{
+        .extra_apps = &.{ "Apps/Antigravity.app/Contents", "Apps/Anthropic Console.app/Contents", "Apps/Anthem Studio.app/Contents" },
+        .with_store = true,
+        .settle = 0.1,
+    });
     defer fx.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
-    store.budget = .{ .queries = 3 };
-    fx.p.store = &store;
-    fx.p.board.store = &store;
+    fx.store.budget = .{ .queries = 3 };
 
     fx.hooks.clock.advance(100);
     fx.tester.typeText("anthropic console");
@@ -702,7 +625,7 @@ test "Query History ranks by recency and frequency, evicts lowest-ranked entries
     fx.tester.typeText("calendar notes");
     fx.tester.key(.enter);
     fx.p.pending = null;
-    try t.expectEqual(@as(usize, 3), store.queryCount());
+    try t.expectEqual(@as(usize, 3), fx.store.queryCount());
 
     fx.p.forget();
     fx.tester.frame();
@@ -710,7 +633,7 @@ test "Query History ranks by recency and frequency, evicts lowest-ranked entries
     fx.tester.typeText("calculator pro");
     fx.tester.key(.enter);
     fx.p.pending = null;
-    try t.expectEqual(@as(usize, 3), store.queryCount());
+    try t.expectEqual(@as(usize, 3), fx.store.queryCount());
 
     fx.p.forget();
     fx.tester.frame();
@@ -724,31 +647,21 @@ test "Query History ranks by recency and frequency, evicts lowest-ranked entries
     try t.expectEqual(panel_mod.CompletionSource.history, fx.p.currentCompletion().?.source);
 
     try t.expect(fx.tester.shortcut(.{ .key = chrome.backspace, .cmd = true, .shift = true }));
-    try t.expectEqual(@as(usize, 0), store.queryCount());
+    try t.expectEqual(@as(usize, 0), fx.store.queryCount());
     try t.expectEqualStrings("igravity", fx.p.currentCompletion().?.suffix);
     try t.expectEqual(panel_mod.CompletionSource.top_hit, fx.p.currentCompletion().?.source);
 }
 
 test "the board field completes from past board queries and skips queries matching a sensitive entry" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
-    _ = try store.add(.{ .text = "quarterly invoice summary" }, "com.apple.Notes", "Notes", 100);
-    _ = try store.add(.{ .text = "vault-recovery-phrase-99" }, "com.1password.1password", "1Password", 200);
-
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(300);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-    p.showClipboard();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = board_mod.board_metrics.width, .height = board_mod.board_metrics.height });
-    defer tester.deinit();
-    tester.settle(0.2);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 300, .with_tester = false });
+    defer f.deinit();
+    _ = try f.store.add(.{ .text = "quarterly invoice summary" }, "com.apple.Notes", "Notes", 100);
+    _ = try f.store.add(.{ .text = "vault-recovery-phrase-99" }, "com.1password.1password", "1Password", 200);
+    f.p.showClipboard();
+    try f.startTester(board_mod.board_metrics.width, board_mod.board_metrics.height, 0.2);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("quarterly invoice");
     tester.key(.enter);
@@ -820,19 +733,13 @@ const SuggestSpy = struct {
 };
 
 test "the first frame after a keystroke does not wait for suggestions, and arrival adds up to four bold-tail rows under Google without moving selection" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     try t.expectEqual(@as(usize, 1), spy.queries.items.len);
@@ -884,17 +791,13 @@ test "the first frame after a keystroke does not wait for suggestions, and arriv
 }
 
 test "YouTube, X and Grok rows follow Google and its suggestions and open that engine's search, but never for links, paths or the board" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("lofi & chill");
     try t.expectEqual(@as(usize, 4), p.list.visible.len);
@@ -948,17 +851,13 @@ test "YouTube, X and Grok rows follow Google and its suggestions and open that e
 }
 
 test "Return on X and Grok opens their searches, and an engine row stays selected when suggestions arrive late" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("lofi");
     try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down }));
@@ -990,33 +889,24 @@ fn addApps(cat: *search.Catalog, names: []const []const u8) !void {
 }
 
 test "an empty panel lists the apps opened most, recent ones first on a tie, and the chord opens the row" {
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addApps(&cat, &.{ "Alpha", "Beta", "Gamma" });
-    var store = try clipboard.Store.open(ts.db, ts.images);
-    defer store.close();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000, .settle = 0.1 });
+    defer f.deinit();
+    try addApps(&f.cat, &.{ "Alpha", "Beta", "Gamma" });
+    const p = &f.p;
+    const tester = &f.tester;
 
     p.showSearch();
     tester.frame();
     try t.expectEqual(@as(usize, 0), p.list.visible.len);
     try t.expectEqual(chrome.metrics.search_height, p.panelHeight());
 
-    openByQuery(&p, &tester, "gamma");
-    hooks.clock.advance(7200);
-    openByQuery(&p, &tester, "alpha");
-    openByQuery(&p, &tester, "alpha");
-    hooks.clock.advance(7200);
-    openByQuery(&p, &tester, "beta");
+    openByQuery(p, tester, "gamma");
+    f.hooks.clock.advance(7200);
+    openByQuery(p, tester, "alpha");
+    openByQuery(p, tester, "alpha");
+    f.hooks.clock.advance(7200);
+    openByQuery(p, tester, "beta");
 
     p.forget();
     p.showSearch();
@@ -1045,17 +935,12 @@ test "typing replaces the suggestions and clearing brings them back, the board s
     {
         var store = try clipboard.Store.open(ts.db, ts.images);
         defer store.close();
-        var hooks: StubHooks = .{};
-        hooks.clock.advance(1000);
-        var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-        defer p.deinit();
-        var tester: ui.Tester = undefined;
-        try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-        defer tester.deinit();
-        tester.settle(0.1);
-        openByQuery(&p, &tester, "alpha");
-        openByQuery(&p, &tester, "alpha");
-        openByQuery(&p, &tester, "beta");
+        var f: PanelFixture = undefined;
+        try f.init(.{ .catalog = &cat, .store = &store, .clock_now = 1000, .settle = 0.1 });
+        defer f.deinit();
+        openByQuery(&f.p, &f.tester, "alpha");
+        openByQuery(&f.p, &f.tester, "alpha");
+        openByQuery(&f.p, &f.tester, "beta");
     }
 
     var gone: search.Catalog = .{ .gpa = t.allocator };
@@ -1063,14 +948,11 @@ test "typing replaces the suggestions and clearing brings them back, the board s
     try addApps(&gone, &.{"Beta"});
     var store = try clipboard.Store.open(ts.db, ts.images);
     defer store.close();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &gone, &store, hooks.hooks());
-    defer p.deinit();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .catalog = &gone, .store = &store, .clock_now = 1000, .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     p.showSearch();
     tester.frame();
@@ -1100,17 +982,13 @@ test "typing replaces the suggestions and clearing brings them back, the board s
 }
 
 test "a late reply for an old query or superseded request is ignored, and an empty failure leaves no rows" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("wea");
     const first_seq = spy.seqs.items[0];
@@ -1138,21 +1016,13 @@ test "a late reply for an old query or superseded request is ignored, and an emp
 }
 
 test "with the setting off, or for a Link Row, a path-like query, or Clipboard mode, the suggestion source receives no request" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     p.setWebSuggestionsEnabled(false);
     tester.typeText("weather");
@@ -1193,18 +1063,14 @@ test "with the setting off, or for a Link Row, a path-like query, or Clipboard m
 }
 
 test "a cached query reuses suggestions within five minutes without sending a second request, then refetches after expiry" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
     spy.hooks_base.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("weather");
     try t.expectEqual(@as(usize, 1), spy.queries.items.len);
@@ -1230,24 +1096,14 @@ test "a cached query reuses suggestions within five minutes without sending a se
 }
 
 test "the first web suggestion becomes the completion only when neither query history nor top hit matches" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var mem = try TmpStore.init();
-    defer mem.deinit();
-    var store = try openMemory(&mem);
-    defer store.close();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
     spy.hooks_base.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_store = true, .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("WEA");
     try t.expect(p.currentCompletion() == null);
@@ -1274,7 +1130,7 @@ test "the first web suggestion becomes the completion only when neither query hi
     try t.expectEqual(panel_mod.CompletionSource.top_hit, p.currentCompletion().?.source);
     try t.expectEqualStrings("endar", p.currentCompletion().?.suffix);
 
-    try store.recordQuery(.search, "weather radar", 1000);
+    try f.store.recordQuery(.search, "weather radar", 1000);
     p.forget();
     tester.frame();
     tester.typeText("wea");
@@ -1334,16 +1190,13 @@ const CountingHooks = struct {
 };
 
 test "rows out of view ask for no icon" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addNumberedApps(&cat, 60);
     var ch: CountingHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, ch.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = ch.hooks() });
+    defer f.deinit();
+    try addNumberedApps(&f.cat, 60);
+    const p = &f.p;
+    const tester = &f.tester;
 
     p.field.set("app");
     p.refresh();
@@ -1354,17 +1207,12 @@ test "rows out of view ask for no icon" {
 }
 
 test "a date is described once per result set" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var ch: CountingHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, ch.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .hooks = ch.hooks() });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     p.field.set("t");
     p.refresh();
@@ -1377,16 +1225,12 @@ test "a date is described once per result set" {
 }
 
 test "the selection scrolls into view from far below" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addNumberedApps(&cat, 60);
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    try addNumberedApps(&f.cat, 60);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("app");
     tester.settle(0.1);
@@ -1397,16 +1241,12 @@ test "the selection scrolls into view from far below" {
 }
 
 test "the top hit stays the first row after scrolling back" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try addNumberedApps(&cat, 60);
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    try addNumberedApps(&f.cat, 60);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("app");
     tester.settle(0.1);
@@ -1425,23 +1265,18 @@ test "the top hit stays the first row after scrolling back" {
 }
 
 test "a late file row keeps its date" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("return");
     tester.settle(0.1);
-    try t.expect(cat.hasPending());
+    try t.expect(f.cat.hasPending());
     wake.wait();
     try t.expect(p.poll());
     tester.frame();
@@ -1470,17 +1305,13 @@ test "a keystroke stats only the rows in view" {
     defer tmp.cleanup();
     var cat = try manyFilesCatalog(&tmp, 40);
     defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .catalog = &cat });
+    defer f.deinit();
 
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-
-    tester.typeText("item");
+    f.tester.typeText("item");
     var stamped_count: usize = 0;
-    for (p.list.visible) |r| stamped_count += @intFromBool(r.stamped);
+    for (f.p.list.visible) |r| stamped_count += @intFromBool(r.stamped);
     try t.expect(stamped_count > 0);
     try t.expect(stamped_count <= 12);
 }
@@ -1490,13 +1321,11 @@ test "a row scrolled into view shows its size and date" {
     defer tmp.cleanup();
     var cat = try manyFilesCatalog(&tmp, 40);
     defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .catalog = &cat });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("item");
     try t.expect(!p.list.visible[30].stamped);
@@ -1539,27 +1368,17 @@ test "bundle contents do not use result slots" {
 }
 
 test "history completion is asked once per query" {
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var store = try openMemory(&ts);
-    defer store.close();
-    try store.recordQuery(.search, "calendar", 1000);
-
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000 });
+    defer f.deinit();
+    try f.store.recordQuery(.search, "calendar", 1000);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     try t.expectEqualStrings("endar", p.currentCompletion().?.suffix);
 
-    for (0..5) |i| try store.recordQuery(.search, "calculator", @floatFromInt(1001 + i));
+    for (0..5) |i| try f.store.recordQuery(.search, "calculator", @floatFromInt(1001 + i));
     tester.frame();
     tester.frame();
     tester.frame();
@@ -1567,27 +1386,17 @@ test "history completion is asked once per query" {
 }
 
 test "a recorded query refreshes the completion" {
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var store = try openMemory(&ts);
-    defer store.close();
-    try store.recordQuery(.search, "calendar", 1000);
-
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000 });
+    defer f.deinit();
+    try f.store.recordQuery(.search, "calendar", 1000);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     try t.expectEqualStrings("endar", p.currentCompletion().?.suffix);
 
-    for (0..5) |i| try store.recordQuery(.search, "calculator", @floatFromInt(1001 + i));
+    for (0..5) |i| try f.store.recordQuery(.search, "calculator", @floatFromInt(1001 + i));
     tester.key(.enter);
     p.pending = null;
     tester.frame();
@@ -1595,25 +1404,15 @@ test "a recorded query refreshes the completion" {
 }
 
 test "a query with no history is asked once" {
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var store = try openMemory(&ts);
-    defer store.close();
-
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("zzz");
     try t.expect(p.currentCompletion() == null);
-    try store.recordQuery(.search, "zzzz", 1000);
+    try f.store.recordQuery(.search, "zzzz", 1000);
     tester.frame();
     try t.expect(p.currentCompletion() == null);
 
@@ -1624,22 +1423,12 @@ test "a query with no history is asked once" {
 }
 
 test "clearing history clears the completion" {
-    var ts = try TmpStore.init();
-    defer ts.deinit();
-    var store = try openMemory(&ts);
-    defer store.close();
-    try store.recordQuery(.search, "calendar", 1000);
-
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    hooks.clock.advance(1000);
-    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .with_store = true, .clock_now = 1000 });
+    defer f.deinit();
+    try f.store.recordQuery(.search, "calendar", 1000);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     try t.expectEqualStrings("endar", p.currentCompletion().?.suffix);
@@ -1652,23 +1441,18 @@ test "clearing history clears the completion" {
 }
 
 test "app rows show before file rows land" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("a");
     tester.frame();
-    try t.expect(cat.hasPending());
+    try t.expect(f.cat.hasPending());
     try t.expectEqual(@as(usize, 2), countRows(p.list.visible, .app));
     try t.expectEqual(@as(usize, 0), countRows(p.list.visible, .file));
 
@@ -1678,19 +1462,14 @@ test "app rows show before file rows land" {
 }
 
 test "a late answer for an old query is dropped" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("re");
     tester.frame();
@@ -1702,7 +1481,7 @@ test "a late answer for an old query is dropped" {
     try t.expect(p.poll());
     try t.expectEqual(@as(usize, 0), countRows(p.list.visible, .file));
     try t.expectEqualStrings("rez", p.list.answered());
-    try t.expect(!cat.hasPending());
+    try t.expect(!f.cat.hasPending());
 
     tester.typeText(" ");
     p.clearField();
@@ -1711,19 +1490,14 @@ test "a late answer for an old query is dropped" {
 }
 
 test "late file rows keep the selection" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("a");
     tester.frame();
@@ -1741,19 +1515,14 @@ test "late file rows keep the selection" {
 }
 
 test "a selected file row and dynamic filter survive an async index refresh and a retained reopen" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
     var wake: WakeSignal = .{};
-    cat.startWorker(t.io, wake.binding());
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true, .with_tester = false });
+    defer f.deinit();
+    f.cat.startWorker(t.io, wake.binding());
+    try f.startTester(chrome.metrics.width, chrome.metrics.expanded_height, null);
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("a");
     wake.wait();
@@ -1771,8 +1540,8 @@ test "a selected file row and dynamic filter survive an async index refresh and 
     const chosen_path = try t.allocator.dupe(u8, p.list.selection().?.path);
     defer t.allocator.free(chosen_path);
 
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/aardvark.txt", .data = "" });
-    cat.rebuildIndex();
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/aardvark.txt", .data = "" });
+    f.cat.rebuildIndex();
     wake.wait();
     try t.expect(p.poll());
     wake.wait();
@@ -1782,9 +1551,9 @@ test "a selected file row and dynamic filter survive an async index refresh and 
     try t.expectEqualStrings(chosen_path, p.list.selection().?.path);
 
     p.hide();
-    hooks.clock.advance(30);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/abacus.txt", .data = "" });
-    cat.rebuildIndex();
+    f.hooks.clock.advance(30);
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/abacus.txt", .data = "" });
+    f.cat.rebuildIndex();
     wake.wait();
     try t.expect(!p.poll());
 
@@ -1802,7 +1571,7 @@ test "a selected file row and dynamic filter survive an async index refresh and 
     tester.frame();
     p.selectFilter(.pdfs);
     try t.expectEqual(panel_mod.Filter.pdfs, p.list.filter);
-    cat.rebuildIndex();
+    f.cat.rebuildIndex();
     wake.wait();
     try t.expect(p.poll());
     try t.expectEqual(panel_mod.Filter.pdfs, p.list.filter);
@@ -1813,36 +1582,24 @@ test "a selected file row and dynamic filter survive an async index refresh and 
 }
 
 test "the synchronous path still returns file rows" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var cat = try tmpCatalog(&tmp);
-    defer cat.deinit();
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
+    var f: PanelFixture = undefined;
+    try f.init(.{ .tmp_catalog = true });
+    defer f.deinit();
 
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-
-    tester.typeText("return");
-    tester.frame();
-    try t.expect(!cat.hasPending());
-    try t.expect(countRows(p.list.visible, .file) > 0);
+    f.tester.typeText("return");
+    f.tester.frame();
+    try t.expect(!f.cat.hasPending());
+    try t.expect(countRows(f.p.list.visible, .file) > 0);
 }
 
 test "a one-byte query asks for no suggestions, a two-byte query and a single CJK character do" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
     var spy: SuggestSpy = .{};
     defer spy.deinit();
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .hooks = spy.hooks(), .settle = 0.1 });
+    defer f.deinit();
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("w");
     try t.expectEqual(@as(usize, 0), spy.queries.items.len);
@@ -1859,17 +1616,12 @@ test "a one-byte query asks for no suggestions, a two-byte query and a single CJ
 }
 
 test "a file filter with no File Index says so instead of reporting no match" {
-    var cat: search.Catalog = .{ .gpa = t.allocator };
-    defer cat.deinit();
-    try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calculator.app"));
-    var hooks: StubHooks = .{};
-    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
-    defer p.deinit();
-
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
-    defer tester.deinit();
-    tester.settle(0.1);
+    var f: PanelFixture = undefined;
+    try f.init(.{ .settle = 0.1 });
+    defer f.deinit();
+    try f.cat.addApp(try t.allocator.dupe(u8, "/Applications/Calculator.app"));
+    const p = &f.p;
+    const tester = &f.tester;
 
     tester.typeText("cal");
     tester.settle(0.1);
@@ -1877,7 +1629,7 @@ test "a file filter with no File Index says so instead of reporting no match" {
     tester.settle(0.1);
 
     try t.expectEqual(panel_mod.Filter.files, p.list.filter);
-    try t.expect(!cat.hasFileIndex());
+    try t.expect(!f.cat.hasFileIndex());
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
 }
