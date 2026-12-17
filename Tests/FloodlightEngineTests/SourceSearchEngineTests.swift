@@ -407,6 +407,85 @@ struct SourceSearchEngineTests {
         #expect(files.lifecycle == ["start", "rebuild"])
     }
 
+    @Test func failedRebuildResumesActiveQueryOnSameStream() async throws {
+        let file = SearchFixtures.file(name: "report.txt")
+        let files = ScriptedFileSource(indexed: [file], rebuildError: Failure.expected)
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var iterator = await engine.search("report", immediate: true).makeAsyncIterator()
+        _ = await iterator.next()
+
+        do {
+            try await engine.rebuild()
+            Issue.record("Expected rebuild to fail")
+        } catch Failure.expected {}
+
+        let next = await iterator.next()
+        let invalidated = try #require(next)
+        #expect(invalidated.candidates.isEmpty)
+        let resumed = try await nextSettled(&iterator)
+        #expect(resumed.candidates == [file])
+    }
+
+    @Test func newQueryDuringRebuildRemainsCurrent() async throws {
+        let file = SearchFixtures.file(name: "result.txt")
+        let files = ScriptedFileSource(
+            indexed: [file],
+            rebuildDelay: TestBudget.duration(.milliseconds(50))
+        )
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var old = await engine.search("old", immediate: true).makeAsyncIterator()
+        _ = await old.next()
+        let rebuild = Task { try await engine.rebuild() }
+        try await lifecycleEventIsInFlight("rebuild", in: files)
+        let newStream = Task { await engine.search("new", immediate: true) }
+
+        try await rebuild.value
+        var current = await newStream.value.makeAsyncIterator()
+        let settled = try await nextSettled(&current)
+
+        #expect(settled.candidates == [file])
+        var oldEnd = await old.next()
+        while oldEnd != nil {
+            oldEnd = await old.next()
+        }
+        #expect(oldEnd == nil)
+    }
+
+    @Test func rebuildSerializesBehindInFlightScopeChange() async throws {
+        let file = SearchFixtures.file(name: "ordered.txt")
+        let files = ScriptedFileSource(
+            indexed: [file],
+            changeScopeDelay: TestBudget.duration(.milliseconds(50))
+        )
+        let engine = SourceSearchEngine(
+            files: files,
+            applications: ScriptedCatalog(),
+            settings: ScriptedCatalog()
+        )
+        var active = await engine.search("ordered", immediate: true).makeAsyncIterator()
+        _ = try await nextSettled(&active)
+        let scopeChange = Task {
+            try await engine.changeScope(to: URL(fileURLWithPath: "/new-scope"))
+        }
+        try await scopeChangeIsInFlight(files)
+        let rebuild = Task { try await engine.rebuild() }
+
+        try await scopeChange.value
+        try await rebuild.value
+        let resumed = try await nextSettled(&active)
+
+        #expect(files.lifecycle == ["start", "scope", "rebuild"])
+        #expect(resumed.candidates == [file])
+    }
+
     @Test func concurrentStartupFailureAndRetryRemainSingleFlight() async {
         let applications = ScriptedCatalog(.init(
             startDelay: TestBudget.duration(.milliseconds(30)),
@@ -453,12 +532,20 @@ struct SourceSearchEngineTests {
         _ files: ScriptedFileSource,
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
+        try await lifecycleEventIsInFlight("scope", in: files, sourceLocation: sourceLocation)
+    }
+
+    private func lifecycleEventIsInFlight(
+        _ event: String,
+        in files: ScriptedFileSource,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
         let deadline = Date().addingTimeInterval(TestBudget.seconds(5))
         while Date() < deadline {
-            if files.lifecycle.contains("scope") { return }
+            if files.lifecycle.contains(event) { return }
             try await Task.sleep(for: .milliseconds(1))
         }
-        Issue.record("the scope change never started", sourceLocation: sourceLocation)
+        Issue.record("the \(event) mutation never started", sourceLocation: sourceLocation)
     }
 
     @concurrent

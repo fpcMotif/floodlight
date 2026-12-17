@@ -11,6 +11,8 @@ package final class ScriptedFileSource: FileSource, @unchecked Sendable {
     private let startError: (any Error)?
     private var changeScopeError: (any Error)?
     private let changeScopeDelay: Duration
+    private let rebuildError: (any Error)?
+    private let rebuildDelay: Duration
     private var recordedTracks: [(String, URL)] = []
     private var recordedLifecycle: [String] = []
 
@@ -22,7 +24,9 @@ package final class ScriptedFileSource: FileSource, @unchecked Sendable {
         startDelay: Duration = .zero,
         startError: (any Error)? = nil,
         changeScopeError: (any Error)? = nil,
-        changeScopeDelay: Duration = .zero
+        changeScopeDelay: Duration = .zero,
+        rebuildError: (any Error)? = nil,
+        rebuildDelay: Duration = .zero
     ) {
         self.indexed = indexed
         self.content = content
@@ -32,6 +36,8 @@ package final class ScriptedFileSource: FileSource, @unchecked Sendable {
         self.startError = startError
         self.changeScopeError = changeScopeError
         self.changeScopeDelay = changeScopeDelay
+        self.rebuildError = rebuildError
+        self.rebuildDelay = rebuildDelay
     }
 
     package var tracked: [(query: String, url: URL)] {
@@ -66,6 +72,8 @@ package final class ScriptedFileSource: FileSource, @unchecked Sendable {
 
     package func rebuild() async throws {
         lock.withLock { recordedLifecycle.append("rebuild") }
+        if rebuildDelay > .zero { try await Task.sleep(for: rebuildDelay) }
+        if let rebuildError { throw rebuildError }
     }
 
     package func track(query: String, selectedURL: URL) {
