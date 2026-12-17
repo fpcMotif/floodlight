@@ -21,10 +21,10 @@ pub fn render(p: anytype, c: *ui.Context) void {
     if (p.mode == .clipboard) {
         const cx: board_mod.Context = .{ .ctx = p.hooks.ctx, .app_icon = p.hooks.app_icon, .lookup_image = p.hooks.lookup_image, .decode_image = p.hooks.decode_image, .detailed_date = p.hooks.detailed_date, .query = p.field.text() };
         if (p.board.view(c, &cx)) |a| p.ask(.{ .clipboard = a });
-    } else if (p.field.text().len > 0 or p.list.visible.len > 0) {
+    } else if (p.hasQuery() or p.list.visible.len > 0) {
         const well = chrome.well(c);
         defer well.end();
-        if (p.field.text().len > 0) {
+        if (p.hasQuery()) {
             filterBar(p, c);
         } else {
             const bar = chrome.filterBar(c);
@@ -113,10 +113,16 @@ fn resultList(p: anytype, c: *ui.Context) void {
                     .title = "No File Index yet",
                     .hint = "Grant Full Disk Access so Nanospot can index your files.",
                 }
+        else if (p.catalog.hasPending())
+            .{
+                .symbol = f.symbol(),
+                .title = if (f == .all) "Searching\u{2026}" else c.print("Searching {s}\u{2026}", .{chrome.sentenceNoun(c, f)}),
+                .hint = if (f == .all) null else "Press \u{2318}1 to search everything.",
+            }
         else
             .{
                 .symbol = f.symbol(),
-                .title = c.print("No {s} match \u{201C}{s}\u{201D}", .{ chrome.sentenceNoun(c, f), p.field.text() }),
+                .title = c.print("No {s} match \u{201C}{s}\u{201D}", .{ if (f == .all) "results" else chrome.sentenceNoun(c, f), p.field.text() }),
                 .hint = if (f == .all) null else "Press \u{2318}1 to search everything.",
             };
         return chrome.emptyState(c, metrics.list_height, message);
@@ -186,7 +192,7 @@ fn rowView(p: anytype, c: *ui.Context, i: usize) void {
     }
     chrome.rowKey(c, if (selected)
         .enter
-    else if (p.field.text().len == 0 and i > 0 and i < search.max_suggested_apps)
+    else if (!p.hasQuery() and i > 0 and i < search.max_suggested_apps)
         .{ .label = c.print("\u{2318}{d}", .{i + 1}) }
     else
         .none);
@@ -203,7 +209,7 @@ fn suggestionTitle(p: anytype, c: *ui.Context, title: []const u8) void {
     else
         0;
     const style: ui.TextStyle = .{ .size = type_size.row_title, .weight = .regular, .truncate = .ellipsis };
-    if (prefix_len >= title.len) return ui.text(c, title, style);
+    if (prefix_len == 0 or prefix_len >= title.len) return ui.text(c, title, style);
     const spans = c.arena.allocator().dupe(ui.Span, &.{
         .{ .start = @intCast(prefix_len), .end = @intCast(title.len), .weight = .bold },
     }) catch return ui.text(c, title, style);
@@ -214,7 +220,12 @@ fn subtitleLine(c: *ui.Context, row: *const search.Row, top_hit: bool) void {
     const style: ui.TextStyle = .{ .size = type_size.chip, .weight = .medium, .color = chrome.tone(c.theme).secondary };
     const line = ui.div(c).row().gap(space.snug).itemsCenter();
     defer line.end();
-    ui.text(c, row.subtitle, .{ .size = style.size, .weight = style.weight, .color = style.color, .truncate = .ellipsis });
+    ui.text(c, row.subtitle, .{
+        .size = style.size,
+        .weight = style.weight,
+        .color = style.color,
+        .truncate = if (row.kind == .file or row.kind == .folder) .middle else .ellipsis,
+    });
     if (row.size) |size| if (size > 0) {
         ui.text(c, "·", style);
         ui.text(c, chrome.formatSize(c, size), style);

@@ -44,7 +44,7 @@ test "a query finds apps and files, apps first" {
     const tax = try cat.query(arena.allocator(), "return");
     try t.expect(tax.len >= 2);
     try t.expectEqualStrings("2025-return.pdf", tax[0].title);
-    try t.expectEqualStrings("Documents/tax/2025-return.pdf", tax[0].subtitle);
+    try t.expectEqualStrings("Documents/tax", tax[0].subtitle);
     try t.expect(!tax[0].stamped);
     search.stamp(arena.allocator(), &tax[0]);
     try t.expect(tax[0].stamped);
@@ -1880,4 +1880,268 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(!cat.hasFileIndex());
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
+}
+
+test "fallback Google rows are never Top Hit while local matches and link rows stay eligible" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try tmpCatalog(&tmp);
+    defer cat.deinit();
+    var spy: SuggestSpy = .{};
+    defer spy.deinit();
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
+    defer p.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("weather tomorrow");
+    tester.settle(0.1);
+    try t.expectEqualStrings("Google", p.list.visible[0].title);
+    try t.expect(!p.isTopHit(0));
+    try t.expect(!tester.hasText("Top Hit"));
+
+    p.receiveSuggestions("weather tomorrow", &.{"weather tomorrow hourly"});
+    tester.frame();
+    try t.expect(!p.isTopHit(0));
+    try t.expect(!tester.hasText("Top Hit"));
+
+    p.forget();
+    tester.frame();
+    tester.typeText("github.com");
+    tester.settle(0.1);
+    try t.expectEqualStrings("Open github.com", p.list.visible[0].title);
+    try t.expect(p.isTopHit(0));
+    try t.expect(tester.hasText("Top Hit"));
+
+    p.forget();
+    tester.frame();
+    tester.typeText("calc");
+    tester.settle(0.1);
+    try t.expectEqualStrings("Calculator", p.list.visible[0].title);
+    try t.expect(p.isTopHit(0));
+    try t.expect(tester.hasText("Top Hit"));
+}
+
+test "non-prefix web suggestions render without bold spans while prefix suggestions bold only the suffix" {
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    var spy: SuggestSpy = .{};
+    defer spy.deinit();
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, spy.hooks());
+    defer p.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("weather");
+    p.receiveSuggestions("weather", &.{ "weather tomorrow", "forecast for tomorrow" });
+    tester.frame();
+
+    var saw_prefix = false;
+    var saw_non_prefix = false;
+    for (tester.ctx.nodes.items) |n| {
+        if (n.content != .text) continue;
+        if (std.mem.eql(u8, n.content.text.str, "weather tomorrow")) {
+            saw_prefix = true;
+            try t.expectEqual(ui.Weight.regular, n.content.text.style.weight);
+            try t.expectEqual(@as(usize, 1), n.content.text.spans.len);
+            try t.expectEqual(@as(u32, "weather".len), n.content.text.spans[0].start);
+            try t.expectEqual(@as(u32, "weather tomorrow".len), n.content.text.spans[0].end);
+            try t.expectEqual(@as(?ui.Weight, .bold), n.content.text.spans[0].weight);
+        } else if (std.mem.eql(u8, n.content.text.str, "forecast for tomorrow")) {
+            saw_non_prefix = true;
+            try t.expectEqual(ui.Weight.regular, n.content.text.style.weight);
+            try t.expectEqual(@as(usize, 0), n.content.text.spans.len);
+        }
+    }
+    try t.expect(saw_prefix);
+    try t.expect(saw_non_prefix);
+}
+
+test "whitespace-only queries stay collapsed or show frequent suggestions and never render No all match" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try addApps(&cat, &.{"Alpha"});
+    var store = try openMemory(&ts);
+    defer store.close();
+    var hooks: StubHooks = .{};
+    hooks.clock.advance(1000);
+    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
+    defer p.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("   ");
+    tester.settle(0.1);
+    try t.expectEqual(chrome.metrics.search_height, p.panelHeight());
+    try t.expectEqual(@as(usize, 0), p.list.visible.len);
+    try t.expect(!tester.hasText("No all match"));
+    try t.expect(!tester.hasText("All"));
+
+    openByQuery(&p, &tester, "alpha");
+    p.forget();
+    tester.frame();
+    tester.typeText("   ");
+    tester.settle(0.1);
+    try t.expectEqual(chrome.metrics.expanded_height, p.panelHeight());
+    try t.expect(tester.hasText("Suggestions"));
+    try t.expect(!tester.hasText("No all match"));
+    try t.expect(!p.isTopHit(0));
+
+    p.forget();
+    tester.frame();
+    p.field.set("zzz");
+    p.list.filter = .all;
+    p.list.visible = &.{};
+    tester.frame();
+    try t.expect(tester.hasText("No results match \u{201C}zzz\u{201D}"));
+    try t.expect(!tester.hasText("No all match"));
+}
+
+test "pending async file search shows a searching state and invalidates frameKey once poll completes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try tmpCatalog(&tmp);
+    defer cat.deinit();
+    var wake: WakeSignal = .{};
+    cat.startWorker(t.io, wake.binding());
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    tester.typeText("zzznomatch");
+    try t.expect(tester.shortcut(.{ .key = '3', .cmd = true }));
+    tester.frame();
+    try t.expect(cat.hasPending());
+    try t.expectEqual(@as(usize, 0), p.list.visible.len);
+    try t.expect(tester.hasText("Searching files\u{2026}"));
+    try t.expect(!tester.hasText("No files match \u{201C}zzznomatch\u{201D}"));
+
+    p.notePresented();
+    try t.expect(p.lastFrameValid());
+
+    wake.wait();
+    try t.expect(p.poll());
+    try t.expect(!cat.hasPending());
+    try t.expect(!p.lastFrameValid());
+
+    tester.frame();
+    try t.expect(tester.hasText("No files match \u{201C}zzznomatch\u{201D}"));
+    try t.expect(!tester.hasText("Searching files\u{2026}"));
+
+    p.clearField();
+    tester.typeText("return");
+    try t.expect(tester.shortcut(.{ .key = '3', .cmd = true }));
+    tester.frame();
+    try t.expect(cat.hasPending());
+    try t.expect(tester.hasText("Searching files\u{2026}"));
+    wake.wait();
+    try t.expect(p.poll());
+    tester.frame();
+    try t.expect(tester.hasText("2025-return.pdf"));
+}
+
+test "async merge through replaceRows reveals a shifted selection and scrolls it into view" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try manyFilesCatalog(&tmp, 12);
+    defer cat.deinit();
+    var wake: WakeSignal = .{};
+    cat.startWorker(t.io, wake.binding());
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    tester.typeText("item");
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down }));
+    tester.frame();
+    try t.expectEqual(@as(usize, 1), p.list.selected);
+    try t.expectEqualStrings("YouTube", p.list.selection().?.title);
+    try t.expect(!p.list.reveal);
+
+    wake.wait();
+    try t.expect(p.poll());
+    try t.expectEqualStrings("YouTube", p.list.selection().?.title);
+    try t.expect(p.list.selected > chrome.metrics.max_visible_rows);
+    try t.expect(p.list.reveal);
+
+    tester.frame();
+    try t.expect(tester.hasText("YouTube"));
+}
+
+test "file and folder subtitles show parent paths without repeating the basename and truncate in the middle" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "Documents/nested/deep");
+    try tmp.dir.createDirPath(t.io, "Documents/nested/folderhit");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top-level.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Documents/nested/deep/report.txt", .data = "" });
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+    defer t.allocator.free(idx);
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.buildIndex(idx, root);
+
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    tester.typeText("top-level");
+    tester.frame();
+    try t.expectEqualStrings("top-level.txt", p.list.visible[0].title);
+    try t.expectEqualStrings("~", p.list.visible[0].subtitle);
+
+    p.clearField();
+    tester.typeText("report");
+    tester.frame();
+    try t.expectEqualStrings("report.txt", p.list.visible[0].title);
+    try t.expectEqualStrings("Documents/nested/deep", p.list.visible[0].subtitle);
+
+    var saw_file_middle = false;
+    for (tester.ctx.nodes.items) |n| {
+        if (n.content == .text and std.mem.eql(u8, n.content.text.str, "Documents/nested/deep")) {
+            saw_file_middle = true;
+            try t.expectEqual(@as(@TypeOf(n.content.text.style.truncate), .middle), n.content.text.style.truncate);
+        }
+    }
+    try t.expect(saw_file_middle);
+
+    p.clearField();
+    tester.typeText("folderhit");
+    tester.frame();
+    try t.expectEqual(search.Kind.folder, p.list.visible[0].kind);
+    try t.expectEqualStrings("folderhit", p.list.visible[0].title);
+    try t.expectEqualStrings("Documents/nested", p.list.visible[0].subtitle);
+
+    var saw_folder_middle = false;
+    for (tester.ctx.nodes.items) |n| {
+        if (n.content == .text and std.mem.eql(u8, n.content.text.str, "Documents/nested")) {
+            saw_folder_middle = true;
+            try t.expectEqual(@as(@TypeOf(n.content.text.style.truncate), .middle), n.content.text.style.truncate);
+        }
+    }
+    try t.expect(saw_folder_middle);
 }

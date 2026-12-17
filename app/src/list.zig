@@ -105,7 +105,7 @@ pub fn List(comptime Item: type, comptime Filter: type, comptime Key: type, comp
                 l.selected = i;
                 break;
             };
-            l.reveal = reveal;
+            l.reveal = reveal or (l.selected != at);
         }
 
         /// What the current rows live in, until the next `beginQuery`.

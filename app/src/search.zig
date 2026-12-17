@@ -410,10 +410,13 @@ pub const Catalog = struct {
             // Bundles are apps, listed above from the catalog; their insides are no one's.
             if (std.mem.endsWith(u8, rel, ".app") or std.mem.indexOf(u8, rel, ".app/") != null) continue;
             const path = try std.fs.path.join(arena, &.{ root, rel });
-            const subtitle = if (path.len >= rel.len and std.mem.eql(u8, path[path.len - rel.len ..], rel))
-                path[path.len - rel.len ..]
+            const subtitle = if (std.fs.path.dirname(rel)) |dir|
+                if (path.len >= rel.len and std.mem.eql(u8, path[path.len - rel.len ..], rel))
+                    path[path.len - rel.len ..][0..dir.len]
+                else
+                    try arena.dupe(u8, dir)
             else
-                try arena.dupe(u8, rel);
+                "~";
             try rows.append(arena, .{
                 .kind = if (v.isDir(h.id)) .folder else .file,
                 .title = std.fs.path.basename(path),
