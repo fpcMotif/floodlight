@@ -1881,3 +1881,180 @@ test "a file filter with no File Index says so instead of reporting no match" {
     try t.expect(tester.hasText("No File Index yet"));
     try t.expect(!tester.hasText("No files match \u{201C}cal\u{201D}"));
 }
+
+test "Cmd+C with highlighted query text leaves copy to the field while Alt+Return and collapsed selection copy the row" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try tmpCatalog(&tmp);
+    defer cat.deinit();
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("cal");
+    tester.settle(0.2);
+    const path = p.list.selection().?.path;
+
+    p.hide();
+    hooks.clock.advance(60);
+    p.showSearch();
+    // Before the first frame consumes want_selection, Cmd+C must not copy the row.
+    try t.expect(!tester.shortcut(.{ .key = 'c', .cmd = true }));
+    try t.expect(p.pending == null);
+    // After the field applies the selection into c.edits, Cmd+C still leaves copy to the field.
+    try t.expect(!tester.shortcut(.{ .key = 'c', .cmd = true }));
+    try t.expect(p.pending == null);
+
+    // Alt+Return stays bound to row copy even while query text is highlighted.
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.enter, .alt = true }));
+    try t.expectEqualStrings(path, (p.pending orelse return error.NoAction).copy.path);
+    p.pending = null;
+
+    // Collapsing the selection restores Cmd+C row copy.
+    tester.key(.right);
+    try t.expect(tester.shortcut(.{ .key = 'c', .cmd = true }));
+    try t.expectEqualStrings(path, (p.pending orelse return error.NoAction).copy.path);
+}
+
+test "Cmd+6 and Cmd+7 select dynamic filter chips and scroll them into view" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "Documents/doc-guide.pdf",
+        "Documents/doc-photo.png",
+        "Documents/doc-notes.txt",
+    }) |rel| {
+        try tmp.dir.createDirPath(t.io, std.fs.path.dirname(rel).?);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = rel, .data = "" });
+    }
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+    defer t.allocator.free(idx);
+    try cat.buildIndex(idx, root);
+
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+    const narrow: f32 = 300;
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = narrow, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("doc");
+    tester.settle(0.2);
+    const bar_left = chrome.metrics.well_inset + chrome.space.edge;
+    const bar_right = narrow - chrome.metrics.well_inset - chrome.space.edge;
+    const initial_doc = tester.findText("Documents") orelse return error.TextNotDrawn;
+    try t.expect(initial_doc.x + initial_doc.w > bar_right);
+
+    try t.expect(tester.shortcut(.{ .key = '6', .cmd = true }));
+    tester.settle(0.1);
+    try t.expectEqual(panel_mod.Filter.images, p.list.filter);
+    const img = tester.findText("Images") orelse return error.TextNotDrawn;
+    try t.expect(img.x + img.w <= bar_right);
+
+    try t.expect(tester.shortcut(.{ .key = '7', .cmd = true }));
+    tester.settle(0.1);
+    try t.expectEqual(panel_mod.Filter.documents, p.list.filter);
+    const doc = tester.findText("Documents") orelse return error.TextNotDrawn;
+    try t.expect(doc.x + doc.w <= bar_right);
+
+    try t.expect(tester.shortcut(.{ .key = '1', .cmd = true }));
+    tester.settle(0.1);
+    try t.expectEqual(panel_mod.Filter.all, p.list.filter);
+    const all = tester.findText("All") orelse return error.TextNotDrawn;
+    try t.expect(all.x >= bar_left);
+}
+
+test "empty-query Cmd+1 opens the first suggested app and shows ⌘1 when unselected" {
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try addApps(&cat, &.{ "Alpha", "Beta", "Gamma" });
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    var hooks: StubHooks = .{};
+    hooks.clock.advance(1000);
+    var p = panel_mod.Panel.init(t.allocator, &cat, &store, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    openByQuery(&p, &tester, "gamma");
+    hooks.clock.advance(7200);
+    openByQuery(&p, &tester, "alpha");
+    hooks.clock.advance(7200);
+    openByQuery(&p, &tester, "beta");
+
+    p.forget();
+    p.showSearch();
+    tester.frame();
+    try t.expectEqual(@as(usize, 3), p.list.visible.len);
+    try t.expect(!tester.hasText("\u{2318}1"));
+
+    try t.expect(tester.shortcut(.{ .key = ui.Shortcut.down }));
+    tester.frame();
+    try t.expectEqual(@as(usize, 1), p.list.selected);
+    try t.expect(tester.hasText("\u{2318}1"));
+
+    try t.expect(tester.shortcut(.{ .key = '1', .cmd = true }));
+    try t.expectEqualStrings(p.list.visible[0].path, (p.pending orelse return error.NoAction).open);
+    try t.expectEqual(panel_mod.Filter.all, p.list.filter);
+}
+
+test "clicking a result row selects it, refocuses the search field, and lets Return open it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try tmpCatalog(&tmp);
+    defer cat.deinit();
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("cal");
+    tester.settle(0.2);
+    try clickText(&tester, "Calendar");
+    try t.expectEqual(@as(usize, 1), p.list.selected);
+    try t.expect(tester.ctx.focused_text != null);
+
+    tester.key(.enter);
+    tester.settle(0.1);
+    try t.expectEqualStrings(p.list.visible[1].path, (p.pending orelse return error.NoAction).open);
+}
+
+test "Ctrl+N and Ctrl+P move the search selection down and up" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cat = try tmpCatalog(&tmp);
+    defer cat.deinit();
+    var hooks: StubHooks = .{};
+    var p = panel_mod.Panel.init(t.allocator, &cat, null, hooks.hooks());
+    defer p.deinit();
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&p, panel_mod.Panel.view), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+    tester.settle(0.1);
+
+    tester.typeText("cal");
+    tester.settle(0.2);
+    try t.expectEqual(@as(usize, 0), p.list.selected);
+    try t.expect(tester.shortcut(.{ .key = 'n', .ctrl = true }));
+    try t.expectEqual(@as(usize, 1), p.list.selected);
+    try t.expect(tester.shortcut(.{ .key = 'p', .ctrl = true }));
+    try t.expectEqual(@as(usize, 0), p.list.selected);
+}

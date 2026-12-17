@@ -681,3 +681,26 @@ test "holding cmd or copying keeps partial first page while switching filter loa
     try t.expect(!f.p.board.hasPartialRows());
     try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
 }
+
+test "Ctrl+N and Ctrl+P move the board selection and Ctrl+N expands a partial first page" {
+    var f: BoardFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.seed(board_mod.board_metrics.first_page_rows + 10);
+    _ = f.p.board.warmFirstPage();
+    try f.show();
+
+    try t.expect(f.p.board.hasPartialRows());
+    try t.expectEqual(@as(usize, 0), f.p.board.list.selected);
+    try t.expect(f.tester.shortcut(.{ .key = 'n', .ctrl = true }));
+    try t.expectEqual(@as(usize, 1), f.p.board.list.selected);
+    try t.expect(f.tester.shortcut(.{ .key = 'p', .ctrl = true }));
+    try t.expectEqual(@as(usize, 0), f.p.board.list.selected);
+
+    f.p.board.list.selected = f.p.board.list.visible.len - 1;
+    try t.expect(f.p.board.hasPartialRows());
+    try t.expect(f.tester.shortcut(.{ .key = 'n', .ctrl = true }));
+    try t.expect(!f.p.board.hasPartialRows());
+    try t.expectEqual(board_mod.board_metrics.first_page_rows + 10, f.p.board.list.rows.len);
+    try t.expectEqual(board_mod.board_metrics.first_page_rows, f.p.board.list.selected);
+}

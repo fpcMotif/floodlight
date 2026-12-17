@@ -960,6 +960,14 @@ pub const Panel = struct {
         return false;
     }
 
+    fn fieldHasSelection(p: *const Panel, c: *const ui.Context) bool {
+        const len = p.field.text().len;
+        if (p.field.want_selection) |sel| return @min(sel[0], len) != @min(sel[1], len);
+        if (p.field.want_caret != null) return false;
+        if (c.edits.get(p.field.last_id)) |e| return @min(e.caret, len) != @min(e.anchor, len);
+        return false;
+    }
+
     fn keys(p: *Panel, c: *ui.Context) void {
         const S = ui.Shortcut;
         if (c.shortcut(.{ .key = S.escape })) return p.ask(.hide);
@@ -976,23 +984,30 @@ pub const Panel = struct {
             return;
         }
         if (p.field.text().len == 0) {
-            for (2..search.max_suggested_apps + 1) |n| {
+            for (1..search.max_suggested_apps + 1) |n| {
                 if (!c.shortcut(.{ .key = '0' + @as(u21, @intCast(n)), .cmd = true })) continue;
                 if (n <= p.list.visible.len) p.ask(.{ .open = p.list.visible[n - 1].path });
                 return;
             }
         }
         var buf: [Filter.primary.len + Filter.dynamic.len]Filter = undefined;
-        const options = p.filterOptions(&buf);
+        const options: []const Filter = if (p.field.text().len > 0) blk: {
+            const all = p.filterOptions(&buf);
+            break :blk all[0..@min(all.len, 9)];
+        } else &.{};
         const prev_sel = p.list.selected;
         const prev_filter = p.list.filter;
-        if (chrome.listKeys(c, &p.list, options[0..@min(options.len, 5)])) p.field.focus();
+        if (chrome.listKeys(c, &p.list, options)) p.field.focus();
         if (p.list.selected != prev_sel or p.list.filter != prev_filter) p.pending_select_key = null;
         const row = p.list.selection() orelse return;
         if (c.shortcut(.{ .key = S.enter, .cmd = true }) or c.shortcut(.{ .key = 'r', .cmd = true })) {
             if (row.kind != .web) p.ask(.{ .reveal = row.path });
         }
-        if (c.shortcut(.{ .key = S.enter, .alt = true }) or c.shortcut(.{ .key = 'c', .cmd = true })) p.ask(.{ .copy = row });
+        if (c.shortcut(.{ .key = S.enter, .alt = true }) or
+            (!p.fieldHasSelection(c) and c.shortcut(.{ .key = 'c', .cmd = true })))
+        {
+            p.ask(.{ .copy = row });
+        }
     }
 
     /// ⌫ on an empty filter drops the board's session and switches to search in place.
