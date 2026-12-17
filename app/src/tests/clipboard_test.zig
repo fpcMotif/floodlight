@@ -942,3 +942,51 @@ test "changeToken is per Store and ignores failed compaction" {
     try t.expectEqual(tok1_after_add, store1.changeToken());
     try t.expect(store1.nextCompaction(8 * day) == null);
 }
+
+fn entryMode(tmp: *std.testing.TmpDir, sub: []const u8) !std.posix.mode_t {
+    const stat = try tmp.dir.statFile(t.io, sub, .{});
+    return stat.permissions.toMode() & 0o777;
+}
+
+test "disk-backed store restricts database, WAL, SHM, and images directory to owner-only permissions" {
+    const prev_umask = std.c.umask(0o022);
+    defer _ = std.c.umask(prev_umask);
+
+    var ts = try TmpStore.init();
+    defer ts.deinit();
+
+    var store = try clipboard.Store.open(ts.db, ts.images);
+    defer store.close();
+    _ = try store.add(.{ .text = "secret clipboard item" }, "", "Notes", 100);
+
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3-wal"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3-shm"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o700), try entryMode(&ts.tmp, "images"));
+
+    // Simulate an upgrade from an earlier build with world-readable files.
+    const wal_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}-wal", .{ts.db}, 0);
+    defer t.allocator.free(wal_path);
+    const shm_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}-shm", .{ts.db}, 0);
+    defer t.allocator.free(shm_path);
+    const images_z = try t.allocator.dupeSentinel(u8, ts.images, 0);
+    defer t.allocator.free(images_z);
+
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(ts.db, 0o644));
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(wal_path, 0o644));
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(shm_path, 0o644));
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(images_z, 0o755));
+
+    var reopened = try clipboard.Store.open(ts.db, ts.images);
+    defer reopened.close();
+
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3-wal"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), try entryMode(&ts.tmp, "clipboard.sqlite3-shm"));
+    try t.expectEqual(@as(std.posix.mode_t, 0o700), try entryMode(&ts.tmp, "images"));
+
+    // In-memory stores must not create a literal ":memory:" file on disk.
+    var mem = try clipboard.Store.open(":memory:", ts.images);
+    defer mem.close();
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, ":memory:", .{}));
+}

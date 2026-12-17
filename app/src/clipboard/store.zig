@@ -184,6 +184,15 @@ pub fn recompress(images: []const u8, arena: std.mem.Allocator, job: Compaction,
     return bytes.len;
 }
 
+fn restrictStoreFiles(path: [:0]const u8) void {
+    _ = std.c.chmod(path, 0o600);
+    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+        var buf: [std.posix.PATH_MAX]u8 = undefined;
+        const sidecar = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ path, suffix }, 0) catch continue;
+        _ = std.c.chmod(sidecar, 0o600);
+    }
+}
+
 pub const Store = struct {
     db: *lite.Db,
     /// The folder that holds full pictures, one file per picture.
@@ -193,6 +202,12 @@ pub const Store = struct {
 
     /// `path` may be `:memory:`; pictures still go to `images`.
     pub fn open(path: [:0]const u8, images: []const u8) !Store {
+        const on_disk = path.len > 0 and !std.mem.eql(u8, path, ":memory:");
+        if (on_disk) {
+            const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+            if (fd >= 0) _ = std.c.close(fd);
+            _ = std.c.chmod(path, 0o600);
+        }
         var db: ?*lite.Db = null;
         if (lite.sqlite3_open_v2(path, &db, lite.open_flags, null) != lite.ok) {
             if (db) |d| _ = lite.sqlite3_close_v2(d);
@@ -208,10 +223,12 @@ pub const Store = struct {
         var buf: [std.posix.PATH_MAX]u8 = undefined;
         const dir_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{images}, 0) catch return error.ClipboardStore;
         _ = std.c.mkdir(dir_z, 0o700);
+        _ = std.c.chmod(dir_z, 0o700);
         const moved = try s.moveInlineImagesOut();
         s.clearStrayFiles(dir_z);
         if (moved or s.int("PRAGMA auto_vacuum", .{}) != 2)
             _ = lite.sqlite3_exec(s.db, "PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);", null, null, null);
+        if (on_disk) restrictStoreFiles(path);
         return s;
     }
 
