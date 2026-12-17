@@ -640,7 +640,7 @@ const WakeCounter = struct {
     }
 };
 
-test "two files with one extension cause one fetch, folders share one key, and apps keep bundle keys" {
+test "two files with one extension cause one fetch, and folders and apps keep path keys" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(t.io, "docs");
@@ -699,15 +699,15 @@ test "two files with one extension cause one fetch, folders share one key, and a
         wake.wait();
         _ = sh.pollIcons();
     }
-    try t.expectEqual(@as(usize, 4), spy.icon_calls.load(.seq_cst));
-    try t.expectEqual(@as(usize, 4), sh.icons.count());
+    try t.expectEqual(@as(usize, 5), spy.icon_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 5), sh.icons.count());
 
     tester.frame();
-    try t.expectEqual(@as(usize, 4), tester.ctx.text.images.entries.count());
-    try t.expectEqual(@as(usize, 4), spy.icon_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 5), tester.ctx.text.images.entries.count());
+    try t.expectEqual(@as(usize, 5), spy.icon_calls.load(.seq_cst));
 }
 
-test "many icons arriving together cause one redraw and cache caps at max_icons" {
+test "many icons arriving together cause one redraw and cache evicts oldest past max_icons" {
     var ts = try h.TmpStore.init();
     defer ts.deinit();
     var store = try h.openMemory(&ts);
@@ -754,8 +754,176 @@ test "many icons arriving together cause one redraw and cache caps at max_icons"
         wake.sem.waitUncancelable(t.io);
         _ = sh.pollIcons();
     }
+    try t.expectEqual(@as(usize, 70), sh.icons.count());
+    try t.expect(sh.icons.entries.contains("app:/Applications/App 00.app"));
+
+    var extra_buf: [64]u8 = undefined;
+    const extra_count = shell_mod.max_icons;
+    for (0..extra_count) |i| {
+        const path = try std.fmt.bufPrint(&extra_buf, "/Applications/Extra {d}.app", .{i});
+        sh.icons.prefetch(path, .app);
+        if (sh.icons.in_flight >= shell_mod.max_icons / 2) {
+            while (sh.icons.hasPending()) {
+                wake.sem.waitUncancelable(t.io);
+                _ = sh.pollIcons();
+            }
+        }
+    }
+    while (sh.icons.hasPending()) {
+        wake.sem.waitUncancelable(t.io);
+        _ = sh.pollIcons();
+    }
     try t.expectEqual(shell_mod.max_icons, sh.icons.count());
-    try t.expectEqual(shell_mod.max_icons, spy.icon_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 70 + extra_count), spy.icon_calls.load(.seq_cst));
+    try t.expect(!sh.icons.entries.contains("app:/Applications/App 00.app"));
+    const newest_key = try std.fmt.bufPrint(&extra_buf, "app:/Applications/Extra {d}.app", .{extra_count - 1});
+    try t.expect(sh.icons.entries.contains(newest_key));
+}
+
+test "transient icon and clipboard decode failures retry after cooldown while permanent failures stop" {
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+    _ = try store.add(.{ .image = .{ .name = "Shot", .png = "img-1", .thumbnail = &h.valid_png, .width = 100, .height = 100 } }, "com.apple.Preview", "Preview", 900);
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    try cat.addApp(try t.allocator.dupe(u8, "/Applications/Calendar.app"));
+
+    var spy: HostSpy = .{ .null_icons = true };
+    defer spy.deinit();
+    var wake: h.WakeSignal = .{};
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+    sh.startIconWorker(t.io, wake.iconBinding());
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, sh.view(), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    // First icon fetch fails; immediate redraw does not spin.
+    _ = sh.hotKey(.search, false);
+    tester.typeText("cal");
+    tester.frame();
+    while (sh.icons.hasPending()) {
+        wake.wait();
+        try t.expect(!sh.pollIcons().redraw);
+    }
+    try t.expectEqual(@as(usize, 1), spy.icon_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 0), sh.icons.count());
+
+    tester.frame();
+    try t.expect(!sh.icons.hasPending());
+    try t.expectEqual(@as(usize, 1), spy.icon_calls.load(.seq_cst));
+
+    // After cooldown expires, icon fetch retries and succeeds.
+    spy.clock.advance(icons_mod.retry_cooldown_seconds);
+    spy.null_icons = false;
+    tester.frame();
+    try t.expect(sh.icons.hasPending());
+    while (sh.icons.hasPending()) {
+        wake.wait();
+        try t.expect(sh.pollIcons().redraw);
+    }
+    try t.expectEqual(@as(usize, 2), spy.icon_calls.load(.seq_cst));
+    try t.expectEqual(@as(usize, 1), sh.icons.count());
+
+    // Clipboard preview decode fails transiently, then recovers after cooldown.
+    spy.null_icons = true;
+    _ = sh.hotKey(.clipboard, false);
+    tester.frame();
+    while (sh.icons.hasPending()) {
+        wake.wait();
+        try t.expect(!sh.pollIcons().redraw);
+    }
+    const failed_decodes = spy.decode_calls.load(.seq_cst);
+    try t.expect(failed_decodes >= 1);
+
+    spy.clock.advance(icons_mod.retry_cooldown_seconds);
+    spy.null_icons = false;
+    tester.frame();
+    try t.expect(sh.icons.hasPending());
+    while (sh.icons.hasPending()) {
+        wake.wait();
+        try t.expect(sh.pollIcons().redraw);
+    }
+    try t.expect(spy.decode_calls.load(.seq_cst) > failed_decodes);
+}
+
+test "uncached local rows render neutral placeholder tiles while web rows stay blue" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "cal_folder");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cal_notes.txt", .data = "" });
+    try tmp.dir.createDirPath(t.io, "Apps/Calendar.app/Contents");
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    var cat: search.Catalog = .{ .gpa = t.allocator };
+    defer cat.deinit();
+    const apps = try std.fs.path.join(t.allocator, &.{ root, "Apps" });
+    defer t.allocator.free(apps);
+    try search.scanApps(&cat, t.io, apps);
+    const idx = try std.fs.path.join(t.allocator, &.{ root, "names.flix" });
+    defer t.allocator.free(idx);
+    try cat.buildIndex(idx, root);
+
+    var ts = try h.TmpStore.init();
+    defer ts.deinit();
+    var store = try h.openMemory(&ts);
+    defer store.close();
+
+    var spy: HostSpy = .{};
+    defer spy.deinit();
+    var sh: shell_mod.Shell = undefined;
+    sh.init(t.allocator, &cat, &store, spy.host());
+    defer sh.deinit();
+
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, sh.view(), .{ .width = chrome.metrics.width, .height = chrome.metrics.expanded_height });
+    defer tester.deinit();
+
+    _ = sh.hotKey(.search, false);
+    sh.panel.field.set("cal");
+    sh.panel.refresh();
+    tester.frame();
+
+    const neutral = chrome.tone(tester.ctx.theme).secondary;
+    const blue = chrome.hue(tester.ctx.theme, .blue);
+    const nodes = tester.ctx.nodes.items;
+    var saw_app = false;
+    var saw_folder = false;
+    var saw_file = false;
+    var saw_web = false;
+    for (nodes) |n| switch (n.content) {
+        .icon => |ic| if (n.parent < nodes.len) {
+            const tile = nodes[n.parent];
+            if (std.mem.eql(u8, ic.name, search.Kind.app.symbol())) {
+                try t.expectEqual(neutral, ic.color);
+                try t.expectEqual(neutral.alpha(chrome.fill.tile), tile.style.background.?);
+                saw_app = true;
+            } else if (std.mem.eql(u8, ic.name, search.Kind.folder.symbol())) {
+                try t.expectEqual(neutral, ic.color);
+                try t.expectEqual(neutral.alpha(chrome.fill.tile), tile.style.background.?);
+                saw_folder = true;
+            } else if (std.mem.eql(u8, ic.name, search.Kind.file.symbol())) {
+                try t.expectEqual(neutral, ic.color);
+                try t.expectEqual(neutral.alpha(chrome.fill.tile), tile.style.background.?);
+                saw_file = true;
+            } else if (std.mem.eql(u8, ic.name, search.Kind.web.symbol())) {
+                try t.expectEqual(blue, ic.color);
+                try t.expectEqual(blue.alpha(chrome.fill.tile), tile.style.background.?);
+                saw_web = true;
+            }
+        },
+        else => {},
+    };
+    try t.expect(saw_app);
+    try t.expect(saw_folder);
+    try t.expect(saw_file);
+    try t.expect(saw_web);
 }
 
 test "frequent apps prefetch at launch and at hide without redrawing while hidden" {

@@ -246,8 +246,8 @@ fn iconView(p: anytype, c: *ui.Context, row: *const search.Row, size: f32) void 
         _ = ui.image(c, .{ .key = img.key, .source = .{ .pixels = img.pixels }, .max_width = size, .max_height = size, .radius = 0 });
         return;
     };
-    const blue = chrome.hue(c.theme, .blue);
-    const tile = ui.div(c).w(size).h(size).center().rounded(metrics.icon_tile_radius).bg(blue.alpha(chrome.fill.tile));
+    const tint = if (row.kind == .web) chrome.hue(c.theme, .blue) else chrome.tone(c.theme).secondary;
+    const tile = ui.div(c).w(size).h(size).center().rounded(metrics.icon_tile_radius).bg(tint.alpha(chrome.fill.tile));
     defer tile.end();
-    ui.icon(c, row.kind.symbol(), .{ .size = size * metrics.tile_symbol_scale, .color = blue });
+    ui.icon(c, row.kind.symbol(), .{ .size = size * metrics.tile_symbol_scale, .color = tint });
 }
