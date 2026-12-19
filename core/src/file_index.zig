@@ -386,6 +386,7 @@ test "open removes the temp files a crashed build left" {
     defer f.tmp.cleanup();
     try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix.tmp", .data = "" });
     try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix.4242.7.tmp", .data = "" });
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "names.flix.0123456789abcdef.tmp", .data = "" });
     try f.tmp.dir.writeFile(t.io, .{ .sub_path = "other.tmp", .data = "" });
 
     var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
@@ -393,5 +394,6 @@ test "open removes the temp files a crashed build left" {
 
     try t.expect(!f.exists("names.flix.tmp"));
     try t.expect(!f.exists("names.flix.4242.7.tmp"));
+    try t.expect(!f.exists("names.flix.0123456789abcdef.tmp"));
     try t.expect(f.exists("other.tmp"));
 }
