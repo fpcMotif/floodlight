@@ -267,9 +267,7 @@ pub const Cache = struct {
                 dead_seen_n += 1;
             }
         }
-        for (dead_seen[0..dead_seen_n]) |k| {
-            if (c.kept_seen.fetchRemove(k)) |old| c.gpa.free(old.key);
-        }
+        for (dead_seen[0..dead_seen_n]) |k| c.removeSeen(&c.kept_seen, k);
     }
 
     fn enqueueImage(
@@ -329,7 +327,7 @@ pub const Cache = struct {
                 .key = job_key,
                 .payload = payload,
             }) catch {
-                if (seen_map.fetchRemove(key)) |old| c.gpa.free(old.key);
+                c.removeSeen(seen_map, key);
                 c.gpa.free(job_key);
                 return false;
             };
@@ -353,101 +351,90 @@ pub const Cache = struct {
 
         var changed = false;
         for (batch.items) |res| {
-            const added = switch (res.bucket) {
+            changed = switch (res.bucket) {
                 .icon => c.pollIcon(res),
                 .kept_image => c.pollKeptImage(res),
                 .transient_image => c.pollTransientImage(res),
-            };
-            changed = changed or added;
+            } or changed;
         }
         return changed;
     }
 
-    fn pollIcon(c: *Cache, res: Result) bool {
-        if (res.seq != c.session_seq) {
-            c.gpa.free(res.key);
-            if (res.icon) |ic| ic.deinit(c.gpa);
-            return false;
+    fn freeResult(c: *Cache, res: Result) void {
+        c.gpa.free(res.key);
+        if (res.icon) |ic| ic.deinit(c.gpa);
+    }
+
+    fn discardResult(c: *Cache, res: Result) bool {
+        c.freeResult(res);
+        return false;
+    }
+
+    fn removeSeen(c: *Cache, seen_map: *std.StringHashMapUnmanaged(SeenState), key: []const u8) void {
+        if (seen_map.fetchRemove(key)) |old| c.gpa.free(old.key);
+    }
+
+    fn failResult(c: *Cache, seen_map: *std.StringHashMapUnmanaged(SeenState), key: []u8) bool {
+        if (seen_map.getPtr(key)) |st| st.* = .failed;
+        c.gpa.free(key);
+        return false;
+    }
+
+    fn rejectResult(c: *Cache, seen_map: *std.StringHashMapUnmanaged(SeenState), res: Result) bool {
+        c.removeSeen(seen_map, res.key);
+        c.freeResult(res);
+        return false;
+    }
+
+    fn completeHashBucket(c: *Cache, map: *std.StringHashMapUnmanaged(mac.Icon), seen_map: *std.StringHashMapUnmanaged(SeenState), max_count: usize, res: Result) bool {
+        const ic = res.icon orelse return c.failResult(seen_map, res.key);
+        if (map.count() < max_count and !map.contains(res.key)) {
+            if (map.put(c.gpa, res.key, ic)) |_| {
+                c.removeSeen(seen_map, res.key);
+                return true;
+            } else |_| {}
         }
+        return c.rejectResult(seen_map, res);
+    }
+
+    fn pollIcon(c: *Cache, res: Result) bool {
+        if (res.seq != c.session_seq) return c.discardResult(res);
         std.debug.assert(c.in_flight > 0);
         c.in_flight -= 1;
-        if (res.icon) |ic| {
-            if (c.entries.count() < max_icons and !c.entries.contains(res.key)) {
-                if (c.entries.put(c.gpa, res.key, ic)) |_| {
-                    if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                    return true;
-                } else |_| {}
-            }
-            if (c.seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-            c.gpa.free(res.key);
-            ic.deinit(c.gpa);
-            return false;
-        }
-        if (c.seen.getPtr(res.key)) |st| st.* = .failed;
-        c.gpa.free(res.key);
-        return false;
+        return c.completeHashBucket(&c.entries, &c.seen, max_icons, res);
     }
 
     fn pollKeptImage(c: *Cache, res: Result) bool {
         std.debug.assert(c.kept_in_flight > 0);
         c.kept_in_flight -= 1;
-        if (!c.kept_seen.contains(res.key)) {
-            c.gpa.free(res.key);
-            if (res.icon) |ic| ic.deinit(c.gpa);
-            return false;
-        }
-        if (res.icon) |ic| {
-            if (c.kept_images.count() < max_kept_thumbnails and !c.kept_images.contains(res.key)) {
-                if (c.kept_images.put(c.gpa, res.key, ic)) |_| {
-                    if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                    return true;
-                } else |_| {}
-            }
-            if (c.kept_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-            c.gpa.free(res.key);
-            ic.deinit(c.gpa);
-            return false;
-        }
-        if (c.kept_seen.getPtr(res.key)) |st| st.* = .failed;
-        c.gpa.free(res.key);
-        return false;
+        if (!c.kept_seen.contains(res.key)) return c.discardResult(res);
+        return c.completeHashBucket(&c.kept_images, &c.kept_seen, max_kept_thumbnails, res);
     }
 
     fn pollTransientImage(c: *Cache, res: Result) bool {
-        if (res.seq != c.session_seq) {
-            c.gpa.free(res.key);
-            if (res.icon) |ic| ic.deinit(c.gpa);
-            return false;
-        }
+        if (res.seq != c.session_seq) return c.discardResult(res);
         std.debug.assert(c.transient_in_flight > 0);
         c.transient_in_flight -= 1;
-        if (res.icon) |ic| {
-            if (!c.transient_images.contains(res.key) and ic.bgra.len <= max_transient_bytes) {
-                while (c.transient_images.count() >= max_transient_images or
-                    (c.transient_bytes + ic.bgra.len > max_transient_bytes and c.transient_images.count() > 0))
-                {
-                    const old_key = c.transient_images.keys()[0];
-                    const old_val = c.transient_images.values()[0];
-                    std.debug.assert(c.transient_bytes >= old_val.bgra.len);
-                    c.transient_bytes -= old_val.bgra.len;
-                    c.transient_images.orderedRemoveAt(0);
-                    c.gpa.free(old_key);
-                    old_val.deinit(c.gpa);
-                }
-                if (c.transient_images.put(c.gpa, res.key, ic)) |_| {
-                    c.transient_bytes += ic.bgra.len;
-                    if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-                    return true;
-                } else |_| {}
+        const ic = res.icon orelse return c.failResult(&c.transient_seen, res.key);
+        if (!c.transient_images.contains(res.key) and ic.bgra.len <= max_transient_bytes) {
+            while (c.transient_images.count() >= max_transient_images or
+                (c.transient_bytes + ic.bgra.len > max_transient_bytes and c.transient_images.count() > 0))
+            {
+                const old_key = c.transient_images.keys()[0];
+                const old_val = c.transient_images.values()[0];
+                std.debug.assert(c.transient_bytes >= old_val.bgra.len);
+                c.transient_bytes -= old_val.bgra.len;
+                c.transient_images.orderedRemoveAt(0);
+                c.gpa.free(old_key);
+                old_val.deinit(c.gpa);
             }
-            if (c.transient_seen.fetchRemove(res.key)) |old| c.gpa.free(old.key);
-            c.gpa.free(res.key);
-            ic.deinit(c.gpa);
-            return false;
+            if (c.transient_images.put(c.gpa, res.key, ic)) |_| {
+                c.transient_bytes += ic.bgra.len;
+                c.removeSeen(&c.transient_seen, res.key);
+                return true;
+            } else |_| {}
         }
-        if (c.transient_seen.getPtr(res.key)) |st| st.* = .failed;
-        c.gpa.free(res.key);
-        return false;
+        return c.rejectResult(&c.transient_seen, res);
     }
 
     pub fn clear(c: *Cache) void {
@@ -485,10 +472,7 @@ pub const Cache = struct {
         }
         c.pending_head = 0;
         c.pending_jobs.clearRetainingCapacity();
-        for (c.ready.items) |res| {
-            c.gpa.free(res.key);
-            if (res.icon) |ic| ic.deinit(c.gpa);
-        }
+        for (c.ready.items) |res| c.freeResult(res);
         c.ready.clearRetainingCapacity();
     }
 
@@ -511,10 +495,7 @@ pub const Cache = struct {
             if (res.bucket == .kept_image) {
                 c.ready.items[write_res] = res;
                 write_res += 1;
-            } else {
-                c.gpa.free(res.key);
-                if (res.icon) |ic| ic.deinit(c.gpa);
-            }
+            } else c.freeResult(res);
         }
         c.ready.items.len = write_res;
         if (write_res == 0) c.wake_scheduled = false;
@@ -588,14 +569,13 @@ pub const Cache = struct {
             {
                 c.mutex.lockUncancelable(c.io);
                 defer c.mutex.unlock(c.io);
+                const res: Result = .{ .bucket = job.bucket, .seq = job.seq, .key = job.key, .icon = icon };
                 if (c.stopped or !c.isJobLive(job.bucket, job.seq)) {
-                    c.gpa.free(job.key);
-                    if (icon) |ic| ic.deinit(c.gpa);
+                    c.freeResult(res);
                     continue;
                 }
-                c.ready.append(c.gpa, .{ .bucket = job.bucket, .seq = job.seq, .key = job.key, .icon = icon }) catch {
-                    c.gpa.free(job.key);
-                    if (icon) |ic| ic.deinit(c.gpa);
+                c.ready.append(c.gpa, res) catch {
+                    c.freeResult(res);
                     continue;
                 };
                 const has_more = c.hasCurrentJobLocked();
@@ -636,4 +616,88 @@ test "keyFor normalizes bundles, folders, extensions, and unknown paths" {
     try t.expect(keyFor(&tiny, "/Applications/Calendar.app", .app) == null);
     try t.expect(keyFor(&tiny, "/Users/f/first.pdf", .file) == null);
     try t.expect(keyFor(&tiny, "/Users/f/Makefile", .unknown) == null);
+}
+
+fn makeResult(gpa: std.mem.Allocator, bucket: Cache.Bucket, seq: u64, key: []const u8, byte_len: ?usize) !Cache.Result {
+    const icon: ?mac.Icon = if (byte_len) |n| blk: {
+        const bgra = try gpa.alloc(u8, n);
+        @memset(bgra, 0xaa);
+        break :blk .{ .bgra = bgra, .width = 1, .height = 1 };
+    } else null;
+    return .{ .bucket = bucket, .seq = seq, .key = try gpa.dupe(u8, key), .icon = icon };
+}
+
+fn seedSeen(c: *Cache, seen_map: *std.StringHashMapUnmanaged(Cache.SeenState), key: []const u8) !void {
+    try seen_map.put(c.gpa, try c.gpa.dupe(u8, key), .queued);
+}
+
+test "Cache poll helpers handle stale results, failures, insertions, and rejections without leaks" {
+    var cache = Cache.init(t.allocator, 32);
+    defer cache.deinit();
+
+    // Stale icon result is discarded without decrementing in_flight.
+    try t.expect(!cache.pollIcon(try makeResult(t.allocator, .icon, cache.session_seq + 1, "app:/Stale.app", 16)));
+    try t.expectEqual(@as(usize, 0), cache.count());
+
+    // Icon success inserts and removes seen key; duplicate is rejected and freed; null marks .failed.
+    try seedSeen(&cache, &cache.seen, "app:/One.app");
+    cache.in_flight = 1;
+    try t.expect(cache.pollIcon(try makeResult(t.allocator, .icon, cache.session_seq, "app:/One.app", 16)));
+    try t.expectEqual(@as(usize, 1), cache.count());
+    try t.expect(!cache.seen.contains("app:/One.app"));
+
+    try seedSeen(&cache, &cache.seen, "app:/One.app");
+    cache.in_flight = 1;
+    try t.expect(!cache.pollIcon(try makeResult(t.allocator, .icon, cache.session_seq, "app:/One.app", 16)));
+    try t.expect(!cache.seen.contains("app:/One.app"));
+
+    try seedSeen(&cache, &cache.seen, "app:/Missing.app");
+    cache.in_flight = 1;
+    try t.expect(!cache.pollIcon(try makeResult(t.allocator, .icon, cache.session_seq, "app:/Missing.app", null)));
+    try t.expectEqual(Cache.SeenState.failed, cache.seen.get("app:/Missing.app").?);
+
+    // Kept image: pruned from kept_seen discards after decrement; success inserts; null marks .failed.
+    cache.kept_in_flight = 1;
+    try t.expect(!cache.pollKeptImage(try makeResult(t.allocator, .kept_image, 0, "thumb:pruned", 16)));
+    try t.expectEqual(@as(usize, 0), cache.kept_in_flight);
+
+    try seedSeen(&cache, &cache.kept_seen, "thumb:ok");
+    cache.kept_in_flight = 1;
+    try t.expect(cache.pollKeptImage(try makeResult(t.allocator, .kept_image, 0, "thumb:ok", 32)));
+    try t.expectEqual(@as(usize, 1), cache.keptCount());
+    try t.expect(!cache.kept_seen.contains("thumb:ok"));
+
+    try seedSeen(&cache, &cache.kept_seen, "thumb:fail");
+    cache.kept_in_flight = 1;
+    try t.expect(!cache.pollKeptImage(try makeResult(t.allocator, .kept_image, 0, "thumb:fail", null)));
+    try t.expectEqual(Cache.SeenState.failed, cache.kept_seen.get("thumb:fail").?);
+}
+
+test "Cache pollTransientImage handles stale discard, failure, oversize rejection, and FIFO byte eviction" {
+    var cache = Cache.init(t.allocator, 32);
+    defer cache.deinit();
+
+    try t.expect(!cache.pollTransientImage(try makeResult(t.allocator, .transient_image, cache.session_seq + 1, "img:stale", 16)));
+
+    try seedSeen(&cache, &cache.transient_seen, "img:bad");
+    cache.transient_in_flight = 1;
+    try t.expect(!cache.pollTransientImage(try makeResult(t.allocator, .transient_image, cache.session_seq, "img:bad", null)));
+    try t.expectEqual(Cache.SeenState.failed, cache.transient_seen.get("img:bad").?);
+
+    try seedSeen(&cache, &cache.transient_seen, "img:huge");
+    cache.transient_in_flight = 1;
+    try t.expect(!cache.pollTransientImage(try makeResult(t.allocator, .transient_image, cache.session_seq, "img:huge", max_transient_bytes + 1)));
+    try t.expect(!cache.transient_seen.contains("img:huge"));
+    try t.expectEqual(@as(usize, 0), cache.transient_bytes);
+
+    const half = max_transient_bytes / 2;
+    for ([_][]const u8{ "img:1", "img:2", "img:3" }) |k| {
+        try seedSeen(&cache, &cache.transient_seen, k);
+        cache.transient_in_flight = 1;
+        try t.expect(cache.pollTransientImage(try makeResult(t.allocator, .transient_image, cache.session_seq, k, half)));
+    }
+    try t.expect(!cache.transient_images.contains("img:1"));
+    try t.expect(cache.transient_images.contains("img:2"));
+    try t.expect(cache.transient_images.contains("img:3"));
+    try t.expectEqual(max_transient_bytes, cache.transient_bytes);
 }
