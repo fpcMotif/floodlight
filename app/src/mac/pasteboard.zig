@@ -196,7 +196,8 @@ pub extern "c" fn CGImageSourceCreateImageAtIndex(src: *anyopaque, index: usize,
 pub extern "c" fn CGImageGetWidth(image: *anyopaque) usize;
 pub extern "c" fn CGImageGetHeight(image: *anyopaque) usize;
 extern "c" fn CGImageGetAlphaInfo(image: *anyopaque) u32;
-extern "c" fn CGColorSpaceCreateDeviceRGB() ?*anyopaque;
+pub extern "c" const kCGColorSpaceSRGB: *const anyopaque;
+pub extern "c" fn CGColorSpaceCreateWithName(name: *const anyopaque) ?*anyopaque;
 pub extern "c" fn CGBitmapContextCreate(data: ?*anyopaque, width: usize, height: usize, bits: usize, row_bytes: usize, space: *anyopaque, info: u32) ?*anyopaque;
 pub extern "c" fn CGContextDrawImage(context: *anyopaque, rect: objc.CGRect, image: *anyopaque) void;
 extern "c" fn CGImageDestinationCreateWithData(data: objc.Object, kind: objc.Object, count: usize, options: ?objc.Object) ?*anyopaque;
@@ -239,7 +240,7 @@ fn everyPixelOpaque(image: *anyopaque) bool {
     const pixels = std.heap.page_allocator.alloc(u8, byte_len) catch return false;
     defer std.heap.page_allocator.free(pixels);
 
-    const space = CGColorSpaceCreateDeviceRGB() orelse return false;
+    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse return false;
     defer CFRelease(space);
 
     const context = CGBitmapContextCreate(pixels.ptr, w, h, 8, row_bytes, space, alpha_premultiplied_last) orelse return false;

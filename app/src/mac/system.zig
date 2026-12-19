@@ -413,8 +413,6 @@ pub fn bundlePath() []const u8 {
     return objc.fromNSString(objc.msg(?objc.Object, bundle, "bundlePath", .{}));
 }
 
-extern "c" const kCGColorSpaceSRGB: *const anyopaque;
-extern "c" fn CGColorSpaceCreateWithName(name: *const anyopaque) ?*anyopaque;
 extern "c" fn CGContextSetInterpolationQuality(context: *anyopaque, quality: c_int) void;
 const bgra_premultiplied: u32 = 2 | (2 << 12);
 const cg_interpolation_high: c_int = 3;
@@ -452,7 +450,7 @@ pub fn iconPixels(gpa: std.mem.Allocator, path: []const u8, px: f64) ?Icon {
     const out = gpa.alloc(u8, @as(usize, side) * side * 4) catch return null;
     @memset(out, 0);
 
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
+    const space = pasteboard.CGColorSpaceCreateWithName(pasteboard.kCGColorSpaceSRGB) orelse {
         gpa.free(out);
         return null;
     };
@@ -498,7 +496,7 @@ pub fn decodePixels(gpa: std.mem.Allocator, bytes: []const u8, max_w: u32, max_h
     const out = gpa.alloc(u8, @as(usize, dw) * dh * 4) catch return null;
     @memset(out, 0);
 
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse {
+    const space = pasteboard.CGColorSpaceCreateWithName(pasteboard.kCGColorSpaceSRGB) orelse {
         gpa.free(out);
         return null;
     };
