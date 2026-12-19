@@ -6,6 +6,7 @@
 //! one blocking syscall on a path that is already off the main thread.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const system = posix.system;
 const assert = std.debug.assert;
@@ -57,9 +58,17 @@ pub fn openat(dir: fd_t, path: []const u8, mode: OpenMode) Error!fd_t {
         // NOFOLLOW so a symlinked folder is indexed as a plain entry, never walked:
         // a link loop would otherwise recurse until max_depth.
         .dir => .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        .create => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        // EXCL and NOFOLLOW so a temporary write cannot follow or clobber an existing entry.
+        .create => .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
     };
-    return posix.openat(dir, path, flags, 0o644) catch |e| mapOpenError(e);
+    const perm: posix.mode_t = if (mode == .create) 0o600 else 0;
+    return posix.openat(dir, path, flags, perm) catch |e| mapOpenError(e);
 }
 
 /// Opens the root of a scan, which unlike its children may be a symlink
@@ -166,6 +175,34 @@ pub fn pid() i32 {
     return @intCast(system.getpid());
 }
 
+pub fn fillRandom(buf: []u8) Error!void {
+    assert(buf.len > 0);
+    if (builtin.link_libc and @TypeOf(system.arc4random_buf) != void) {
+        system.arc4random_buf(buf.ptr, buf.len);
+        return;
+    }
+    if (@TypeOf(system.getrandom) != void) {
+        var done: usize = 0;
+        var spins: u32 = 0;
+        while (done < buf.len) : (spins += 1) {
+            if (spins >= max_eintr_retries) return error.Unexpected;
+            const rc = system.getrandom(buf.ptr + done, buf.len - done, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    const got = std.math.cast(usize, rc) orelse return error.Unexpected;
+                    if (got == 0) return error.Unexpected;
+                    done += got;
+                },
+                .INTR => continue,
+                else => |e| return fail(e),
+            }
+        }
+        assert(done == buf.len);
+        return;
+    }
+    @compileError("no OS random source available for this target");
+}
+
 pub fn monotonicNs() u64 {
     var ts: posix.timespec = std.mem.zeroes(posix.timespec);
     if (posix.errno(system.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
@@ -185,4 +222,40 @@ test "a mapping larger than the address space reports OutOfMemory" {
     defer close(fd);
 
     try t.expectError(error.OutOfMemory, mmapRead(fd, @divFloor(std.math.maxInt(usize), 2)));
+}
+
+test "openat create rejects existing files and symlinks and uses 0o600 permissions" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fd = try openat(tmp.dir.handle, "fresh", .create);
+    close(fd);
+    const st = try tmp.dir.statFile(t.io, "fresh", .{});
+    try t.expectEqual(@as(posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+
+    // Existing regular file must be rejected.
+    try t.expectError(error.PathAlreadyExists, openat(tmp.dir.handle, "fresh", .create));
+
+    // Existing symlink to a target must be rejected without clobbering the target.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target", .data = "keep" });
+    try tmp.dir.symLink(t.io, "target", "link", .{});
+    if (openat(tmp.dir.handle, "link", .create)) |unexpected_fd| {
+        close(unexpected_fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try t.expect(err == error.PathAlreadyExists or err == error.Unexpected);
+    }
+    var target_buf: [16]u8 = undefined;
+    const target_data = try tmp.dir.readFile(t.io, "target", &target_buf);
+    try t.expectEqualStrings("keep", target_data);
+
+    // Dangling symlink must also be rejected.
+    try tmp.dir.symLink(t.io, "missing-target", "dangling", .{});
+    if (openat(tmp.dir.handle, "dangling", .create)) |unexpected_fd| {
+        close(unexpected_fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try t.expect(err == error.PathAlreadyExists or err == error.Unexpected);
+    }
 }

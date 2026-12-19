@@ -201,10 +201,17 @@ pub const Builder = struct {
     /// Writes to `path` through a temporary sibling and a rename, so a reader
     /// mapping the old index never sees a half-written one.
     pub fn writeFile(b: *const Builder, dir: sys.fd_t, path: []const u8) !void {
+        assert(path.len > 0);
         var tmp_buf: [std.posix.PATH_MAX]u8 = undefined;
-        const tmp = try tempPath(&tmp_buf, path);
+        var tmp: []const u8 = "";
+        const fd: sys.fd_t = for (0..max_temp_open_attempts) |_| {
+            tmp = try tempPath(&tmp_buf, path);
+            break sys.openat(dir, tmp, .create) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+        } else return error.PathAlreadyExists;
 
-        const fd = try sys.openat(dir, tmp, .create);
         errdefer sys.unlinkat(dir, tmp);
         {
             defer sys.close(fd);
@@ -253,11 +260,14 @@ pub const Builder = struct {
     }
 };
 
-var temp_seq: std.atomic.Value(u32) = .init(0);
+const max_temp_open_attempts: u32 = 16;
 
 fn tempPath(buf: []u8, path: []const u8) ![]const u8 {
-    const seq = temp_seq.fetchAdd(1, .monotonic);
-    return std.fmt.bufPrint(buf, "{s}.{d}.{d}.tmp", .{ path, sys.pid(), seq });
+    assert(path.len > 0);
+    var rand_bytes: [8]u8 = undefined;
+    try sys.fillRandom(&rand_bytes);
+    const token = std.mem.readInt(u64, &rand_bytes, .little);
+    return std.fmt.bufPrint(buf, "{s}.{x:0>16}.tmp", .{ path, token });
 }
 
 fn take(off: *u64, len: u64) u64 {
@@ -506,7 +516,22 @@ test "every write gets its own temp file beside the index" {
     for ([_][]const u8{ a, b }) |p| {
         try t.expectStringStartsWith(p, "dir/idx.");
         try t.expectStringEndsWith(p, ".tmp");
+        // "{path}." + 16 hex chars + ".tmp"
+        try t.expectEqual("dir/idx.".len + 16 + ".tmp".len, p.len);
     }
+}
+
+test "writeFile creates an owner-only 0o600 index file" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var b = Builder.init(t.allocator);
+    defer b.deinit();
+    try b.setRoot("/Users/me");
+    _ = try b.add(no_parent, "secret.txt", .{});
+    try b.writeFile(tmp.dir.handle, "idx");
+
+    const st = try tmp.dir.statFile(t.io, "idx", .{});
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 }
 
 test "rejects a truncated file" {
