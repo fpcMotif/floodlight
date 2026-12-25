@@ -3,6 +3,7 @@ const std = @import("std");
 const clipboard = @import("../clipboard.zig");
 const board_mod = @import("../board.zig");
 const mac = @import("../mac.zig");
+const pasteboard = @import("../mac/pasteboard.zig");
 const h = @import("helpers.zig");
 const t = std.testing;
 
@@ -521,11 +522,24 @@ fn crc(kind: []const u8, data: []const u8) u32 {
     return h_crc.final();
 }
 
-fn uncompressedGradientPng(a: std.mem.Allocator, side: u32, see_through: bool) ![]u8 {
+const PixelPos = struct { x: u32, y: u32 };
+
+fn uncompressedGradientPng(a: std.mem.Allocator, width: u32, height: u32, clear_pixel: ?PixelPos) ![]u8 {
     var raw: std.ArrayList(u8) = .empty;
-    for (0..side) |y| {
+    for (0..height) |y| {
         try raw.append(a, 0);
-        for (0..side) |x| try raw.appendSlice(a, &.{ @truncate(x * 255 / side), @truncate(y * 255 / side), @truncate((x + y) * 127 / side), if (see_through and x == 0 and y == 0) 0 else 255 });
+        for (0..width) |x| {
+            const alpha: u8 = if (clear_pixel) |p|
+                if (x == p.x and y == p.y) 0 else 255
+            else
+                255;
+            try raw.appendSlice(a, &.{
+                @truncate(x * 255 / width),
+                @truncate(y * 255 / height),
+                @truncate((x * 127 / width) + (y * 127 / height)),
+                alpha,
+            });
+        }
     }
     var z: std.ArrayList(u8) = .empty;
     try z.appendSlice(a, &.{ 0x78, 0x01 });
@@ -544,8 +558,8 @@ fn uncompressedGradientPng(a: std.mem.Allocator, side: u32, see_through: bool) !
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "\x89PNG\r\n\x1a\n");
     var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], side, .big);
-    std.mem.writeInt(u32, ihdr[4..8], side, .big);
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
     ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
     for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z.items }, .{ "IEND", "" } }) |chunk| {
         try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(chunk[1].len))));
@@ -556,11 +570,40 @@ fn uncompressedGradientPng(a: std.mem.Allocator, side: u32, see_through: bool) !
     return out.items;
 }
 
+test "opaque strip plan bounds memory, clamps final band, and falls back to one row for wide images" {
+    try t.expect(pasteboard.OpaqueStripPlan.init(0, 100) == null);
+    try t.expect(pasteboard.OpaqueStripPlan.init(100, 0) == null);
+    try t.expect(pasteboard.OpaqueStripPlan.init(4096, 4097) == null);
+
+    // Shorter than one strip: single band covers the entire image.
+    const short = pasteboard.OpaqueStripPlan.init(64, 32).?;
+    try t.expectEqual(@as(usize, 256), short.row_bytes);
+    try t.expectEqual(@as(usize, 32), short.strip_height);
+    try t.expectEqual(@as(usize, 64 * 32 * 4), short.strip_bytes);
+    try t.expectEqual(@as(usize, 0), short.bandY(0, 32));
+
+    // Multi-strip image not divisible by strip_height: final band clamps to h - strip_height.
+    const multi = pasteboard.OpaqueStripPlan.init(256, 520).?;
+    try t.expectEqual(@as(usize, 1024), multi.row_bytes);
+    try t.expectEqual(@as(usize, 256), multi.strip_height);
+    try t.expectEqual(@as(usize, 256 * 1024), multi.strip_bytes);
+    try t.expectEqual(@as(usize, 0), multi.bandY(0, 520));
+    try t.expectEqual(@as(usize, 256), multi.bandY(256, 520));
+    try t.expectEqual(@as(usize, 264), multi.bandY(512, 520));
+
+    // Wide image where one row exceeds 256 KiB falls back to strip_height = 1.
+    const wide = pasteboard.OpaqueStripPlan.init(65537, 4).?;
+    try t.expectEqual(@as(usize, 65537 * 4), wide.row_bytes);
+    try t.expectEqual(@as(usize, 1), wide.strip_height);
+    try t.expectEqual(wide.row_bytes, wide.strip_bytes);
+    try t.expectEqual(@as(usize, 3), wide.bandY(3, 4));
+}
+
 test "an opaque picture compacts to a far smaller AVIF that pastes back as PNG; a see-through one is kept" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const opaque_png = try uncompressedGradientPng(a, 256, false);
+    const opaque_png = try uncompressedGradientPng(a, 256, 256, null);
     const small = mac.compactImage(a, opaque_png).?;
     try t.expectEqualStrings("ftypavif", small[4..12]);
     try t.expect(small.len * 5 < opaque_png.len);
@@ -568,7 +611,33 @@ test "an opaque picture compacts to a far smaller AVIF that pastes back as PNG; 
     try t.expect(std.mem.startsWith(u8, back, "\x89PNG"));
     try t.expect(mac.pngBytes(a, opaque_png).?.ptr == opaque_png.ptr);
 
-    try t.expect(mac.compactImage(a, try uncompressedGradientPng(a, 256, true)) == null);
+    try t.expect(mac.compactImage(a, try uncompressedGradientPng(a, 256, 256, .{ .x = 0, .y = 0 })) == null);
+}
+
+test "strip compaction handles multi-strip opaque images, first/last row translucency, and short images" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Multi-strip opaque image (256x520 spans 3 bands with a clamped final band).
+    const multi_opaque = try uncompressedGradientPng(a, 256, 520, null);
+    const multi_avif = mac.compactImage(a, multi_opaque).?;
+    try t.expectEqualStrings("ftypavif", multi_avif[4..12]);
+    try t.expect(multi_avif.len * 5 < multi_opaque.len);
+    const multi_back = mac.pngBytes(a, multi_avif).?;
+    try t.expect(std.mem.startsWith(u8, multi_back, "\x89PNG"));
+
+    // Single translucent pixel in the first row (last strip in CG bottom-up coordinates).
+    try t.expect(mac.compactImage(a, try uncompressedGradientPng(a, 256, 520, .{ .x = 0, .y = 0 })) == null);
+    // Single translucent pixel in the last row (first strip in CG bottom-up coordinates).
+    try t.expect(mac.compactImage(a, try uncompressedGradientPng(a, 256, 520, .{ .x = 255, .y = 519 })) == null);
+
+    // Image shorter than one strip (64x32 < 256 KiB).
+    const short_opaque = try uncompressedGradientPng(a, 64, 32, null);
+    const short_avif = mac.compactImage(a, short_opaque).?;
+    try t.expectEqualStrings("ftypavif", short_avif[4..12]);
+    try t.expect(short_avif.len * 10 <= short_opaque.len * 9);
+    try t.expect(mac.compactImage(a, try uncompressedGradientPng(a, 64, 32, .{ .x = 32, .y = 16 })) == null);
 }
 
 test "a copied app is an Application, and any other folder a Folder" {

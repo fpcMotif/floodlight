@@ -171,6 +171,11 @@ pub fn nsData(bytes: []const u8) objc.Object {
     return objc.msg(objc.Object, objc.class("NSData"), "dataWithBytes:length:", .{ bytes.ptr, bytes.len });
 }
 
+fn nsDataNoCopy(bytes: []const u8) objc.Object {
+    if (bytes.len == 0) return objc.msg(objc.Object, objc.class("NSData"), "data", .{});
+    return objc.msg(objc.Object, objc.class("NSData"), "dataWithBytesNoCopy:length:freeWhenDone:", .{ bytes.ptr, bytes.len, objc.NO });
+}
+
 fn isPng(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n");
 }
@@ -198,9 +203,10 @@ pub extern "c" fn CGImageGetHeight(image: *anyopaque) usize;
 extern "c" fn CGImageGetAlphaInfo(image: *anyopaque) u32;
 extern "c" fn CGColorSpaceCreateDeviceRGB() ?*anyopaque;
 pub extern "c" fn CGBitmapContextCreate(data: ?*anyopaque, width: usize, height: usize, bits: usize, row_bytes: usize, space: *anyopaque, info: u32) ?*anyopaque;
+extern "c" fn CGContextClearRect(context: *anyopaque, rect: objc.CGRect) void;
 pub extern "c" fn CGContextDrawImage(context: *anyopaque, rect: objc.CGRect, image: *anyopaque) void;
 extern "c" fn CGImageDestinationCreateWithData(data: objc.Object, kind: objc.Object, count: usize, options: ?objc.Object) ?*anyopaque;
-extern "c" fn CGImageDestinationAddImageFromSource(dest: *anyopaque, src: *anyopaque, index: usize, properties: ?objc.Object) void;
+extern "c" fn CGImageDestinationAddImage(dest: *anyopaque, image: *anyopaque, properties: ?objc.Object) void;
 extern "c" fn CGImageDestinationFinalize(dest: *anyopaque) bool;
 extern "c" const kCGImageDestinationLossyCompressionQuality: objc.Object;
 
@@ -212,6 +218,32 @@ const avif_quality: f64 = 0.75;
 const avif_most_of_png = 9;
 const max_image_pixels: usize = 64 * 1024 * 1024;
 const max_opaque_check_pixels: usize = 16 * 1024 * 1024;
+const opaque_strip_target_bytes: usize = 256 * 1024;
+
+pub const OpaqueStripPlan = struct {
+    row_bytes: usize,
+    strip_height: usize,
+    strip_bytes: usize,
+
+    pub fn init(width: usize, height: usize) ?OpaqueStripPlan {
+        if (width == 0 or height == 0) return null;
+        const pixel_count = std.math.mul(usize, width, height) catch return null;
+        if (pixel_count > max_opaque_check_pixels) return null;
+        const row_bytes = std.math.mul(usize, width, 4) catch return null;
+        const max_rows = @max(@as(usize, 1), opaque_strip_target_bytes / row_bytes);
+        const strip_height = @min(height, max_rows);
+        const strip_bytes = std.math.mul(usize, row_bytes, strip_height) catch return null;
+        std.debug.assert(strip_height >= 1 and strip_height <= height);
+        std.debug.assert(strip_bytes == row_bytes * strip_height);
+        return .{ .row_bytes = row_bytes, .strip_height = strip_height, .strip_bytes = strip_bytes };
+    }
+
+    pub fn bandY(plan: OpaqueStripPlan, y: usize, height: usize) usize {
+        std.debug.assert(y < height);
+        std.debug.assert(plan.strip_height <= height);
+        return @min(y, height - plan.strip_height);
+    }
+};
 
 fn allPixelsOpaque(pixels: []const u8) bool {
     std.debug.assert(pixels.len > 0);
@@ -230,30 +262,37 @@ fn everyPixelOpaque(image: *anyopaque) bool {
     }
     const w = CGImageGetWidth(image);
     const h = CGImageGetHeight(image);
-    if (w == 0 or h == 0) return false;
-    const pixel_count = std.math.mul(usize, w, h) catch return false;
-    if (pixel_count > max_opaque_check_pixels) return false;
-    const row_bytes = std.math.mul(usize, w, 4) catch return false;
-    const byte_len = std.math.mul(usize, pixel_count, 4) catch return false;
+    const plan = OpaqueStripPlan.init(w, h) orelse return false;
 
-    const pixels = std.heap.page_allocator.alloc(u8, byte_len) catch return false;
+    const pixels = std.heap.page_allocator.alloc(u8, plan.strip_bytes) catch return false;
     defer std.heap.page_allocator.free(pixels);
 
     const space = CGColorSpaceCreateDeviceRGB() orelse return false;
     defer CFRelease(space);
 
-    const context = CGBitmapContextCreate(pixels.ptr, w, h, 8, row_bytes, space, alpha_premultiplied_last) orelse return false;
+    const context = CGBitmapContextCreate(pixels.ptr, w, plan.strip_height, 8, plan.row_bytes, space, alpha_premultiplied_last) orelse return false;
     defer CFRelease(context);
 
-    CGContextDrawImage(context, .{ .size = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) } }, image);
-    return allPixelsOpaque(pixels);
+    const strip_rect: objc.CGRect = .{ .size = .{ .width = @floatFromInt(w), .height = @floatFromInt(plan.strip_height) } };
+    const image_size: objc.CGSize = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    var y: usize = 0;
+    while (y < h) : (y += plan.strip_height) {
+        const band_y = plan.bandY(y, h);
+        CGContextClearRect(context, strip_rect);
+        CGContextDrawImage(context, .{
+            .origin = .{ .x = 0, .y = -@as(f64, @floatFromInt(band_y)) },
+            .size = image_size,
+        }, image);
+        if (!allPixelsOpaque(pixels)) return false;
+    }
+    return true;
 }
 
 pub fn compactImage(arena: std.mem.Allocator, png: []const u8) ?[]const u8 {
     if (png.len == 0) return null;
     const pool = objc.Pool.push();
     defer pool.pop();
-    const src = CGImageSourceCreateWithData(nsData(png), null) orelse return null;
+    const src = CGImageSourceCreateWithData(nsDataNoCopy(png), null) orelse return null;
     defer CFRelease(src);
     const image = CGImageSourceCreateImageAtIndex(src, 0, null) orelse return null;
     defer CFRelease(image);
@@ -263,7 +302,7 @@ pub fn compactImage(arena: std.mem.Allocator, png: []const u8) ?[]const u8 {
     defer CFRelease(dest);
     const quality = objc.msg(objc.Object, objc.class("NSNumber"), "numberWithDouble:", .{avif_quality});
     const props = objc.msg(objc.Object, objc.class("NSDictionary"), "dictionaryWithObject:forKey:", .{ quality, kCGImageDestinationLossyCompressionQuality });
-    CGImageDestinationAddImageFromSource(dest, src, 0, props);
+    CGImageDestinationAddImage(dest, image, props);
     if (!CGImageDestinationFinalize(dest)) return null;
     const bytes = dataBytes(out);
     if (@as(u128, bytes.len) * 10 > @as(u128, png.len) * avif_most_of_png) return null;
