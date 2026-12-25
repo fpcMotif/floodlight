@@ -1,0 +1,23 @@
+/// Bloodlight's window: a panel on Control-Option-Space that finds apps, files and folders by name,
+/// and on Control-Option-C the clipboard history.
+Package {
+    name: "bloodlight.app"
+    version: "0.1.0"
+    entry: "bloodlight.app.main"
+    deps: [
+        Dep { name: "bloodlight", caps: [.Fs] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["bloodlight_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link {
+            c_sources: ["mac/clipboard_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreGraphics", "Foundation", "ImageIO"]
+        }
+        linux: Link { c_sources: ["clipboard_none.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

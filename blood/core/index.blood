@@ -1,0 +1,275 @@
+/// The file index: every name once, with a link to its folder, in columns. This is version 2 of the
+/// `FLIX` file that `core/src/index.zig` reads and writes, so either app can open the other's index.
+/// Bloodlight adds columns of its own after the end the header gives, where the Zig reader never
+/// looks: the first letters of every name, and one row per folder.
+namespace bloodlight
+
+pub const NO_PARENT: u32 = 0xffff_ffff
+const VERSION: u32 = 2
+const HEADER: u64 = 104
+const ALIGN: u64 = 16
+const DEEPEST: u64 = 1024
+
+@derive(Eq, Show)
+pub enum BadIndex { Corrupt, TooLarge, BadName, NoExtras }
+
+/// Read-only columns over the bytes of an index file. Numbers are little-endian.
+@derive(Copy)
+pub struct View {
+    pub count: u64
+    pub path_mask: [u8]
+    pub name_mask: [u8]
+    parent: [u8]
+    name_off: [u8]
+    name_len: [u8]
+    flags: [u8]
+    depth: [u8]
+    names: [u8]
+    root: [u8]
+    /// `head_of` every name.
+    pub heads: [u8]
+    /// One bit per entry: `has_hump`.
+    pub humps: [u8]
+    /// A run is a stretch of entries in the same folder. A scan writes one per folder.
+    pub runs: u64
+    run_start: [u8]
+    run_names: [u8]
+    pub run_paths: [u8]
+}
+
+const EXTRAS: u32 = 0x5844_4c42
+const EXTRAS_VERSION: u32 = 1
+const EXTRAS_HEADER: u64 = 64
+
+priv fn section(bytes: [u8], header_at: u64, len: u64) -> [u8] fails { BadIndex } {
+    let at = std.bytes.load_u64_le(bytes, header_at)
+    if at % ALIGN != 0 || at > bytes.len() || len > bytes.len() - at { fail BadIndex.Corrupt }
+    bytes[at..at + len]
+}
+
+/// The columns both apps share, with Bloodlight's own left empty.
+priv fn plain_view(bytes: [u8]) -> View fails { BadIndex } {
+    if bytes.len() < HEADER || std.bytes.load_u32_le(bytes, 0) != 0x5849_4c46 { fail BadIndex.Corrupt }
+    if std.bytes.load_u32_le(bytes, 4) != VERSION { fail BadIndex.Corrupt }
+    let entries = std.bytes.load_u32_le(bytes, 8)
+    let total = std.bytes.load_u64_le(bytes, 96)
+    if entries == NO_PARENT || total < HEADER || total > bytes.len() || total % ALIGN != 0 { fail BadIndex.Corrupt }
+    let n = entries.to_u64()
+    let none = bytes[0..0]
+    View {
+        count: n
+        path_mask: section(bytes, 24, n * 4)?
+        name_mask: section(bytes, 32, n * 4)?
+        parent: section(bytes, 40, n * 4)?
+        name_off: section(bytes, 48, n * 4)?
+        name_len: section(bytes, 56, n * 2)?
+        flags: section(bytes, 64, n)?
+        depth: section(bytes, 72, n)?
+        names: section(bytes, 80, std.bytes.load_u64_le(bytes, 16))?
+        root: section(bytes, 88, std.bytes.load_u32_le(bytes, 12).to_u64())?
+        heads: none, humps: none, runs: 0, run_start: none, run_names: none, run_paths: none
+    }
+}
+
+/// Fails with `NoExtras` for a sound file that only the Zig app has written; see `add_extras`.
+pub fn View.of(bytes: [u8]) -> View fails { BadIndex } {
+    let v = plain_view(bytes)?
+    let more = std.bytes.load_u64_le(bytes, 96)
+    if bytes.len() - more < EXTRAS_HEADER || std.bytes.load_u32_le(bytes, more) != EXTRAS || std.bytes.load_u32_le(bytes, more + 4) != EXTRAS_VERSION {
+        fail BadIndex.NoExtras
+    }
+    let n = v.count
+    let runs = std.bytes.load_u64_le(bytes, more + 8)
+    if runs > n || (n > 0 && runs == 0) { fail BadIndex.Corrupt }
+    v.heads = section(bytes, more + 16, n * 4)?
+    v.humps = section(bytes, more + 24, (n + 63) / 64 * 8)?
+    v.runs = runs
+    v.run_start = section(bytes, more + 32, runs * 4)?
+    v.run_names = section(bytes, more + 40, runs * 4)?
+    v.run_paths = section(bytes, more + 48, runs * 4)?
+    if n > 0 && v.run_from(0) != 0 { fail BadIndex.Corrupt }
+    for r in 0..runs {
+        if v.run_from(r) >= v.run_to(r) { fail BadIndex.Corrupt }
+    }
+    v
+}
+
+@inline pub fn View.run_from(v: View, r: u64) -> u64 { std.bytes.load_u32_le(v.run_start, r * 4).to_u64() }
+@inline pub fn View.run_to(v: View, r: u64) -> u64 { if r + 1 < v.runs { v.run_from(r + 1) } else { v.count } }
+/// Every character in any name of the run.
+@inline pub fn View.run_names_of(v: View, r: u64) -> u32 { std.bytes.load_u32_le(v.run_names, r * 4) }
+@inline pub fn View.hump(v: View, id: u64) -> bool { (v.humps[id / 8] >> (id % 8).to_u8()) & 1 == 1 }
+@inline pub fn View.head(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.heads, id * 4) }
+@inline pub fn View.name_length(v: View, id: u64) -> u64 { std.bytes.load_u16_le(v.name_len, id * 2).to_u64() }
+
+@inline pub fn View.parent_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.parent, id * 4) }
+@inline pub fn View.name_mask_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.name_mask, id * 4) }
+@inline pub fn View.is_dir(v: View, id: u64) -> bool { v.flags[id] & 1 == 1 }
+@inline pub fn View.depth_of(v: View, id: u64) -> u8 { v.depth[id] }
+pub fn View.root_text(v: View) -> str { std.text.from_utf8_lossy(v.root) }
+
+/// Empty when a damaged file points outside its names.
+@inline
+pub fn View.name(v: View, id: u64) -> [u8] {
+    let at = std.bytes.load_u32_le(v.name_off, id * 4).to_u64()
+    let len = std.bytes.load_u16_le(v.name_len, id * 2).to_u64()
+    if at + len > v.names.len() { return v.names[0..0] }
+    v.names[at..at + len]
+}
+
+/// Puts the path below the root in `out`, without allocating once `out` is large enough. False when
+/// a damaged file has a loop in its folders.
+pub fn View.path_into(v: View, id: u64, mut out: std.bytes.Bytes) -> bool {
+    let total: u64 = 0
+    let at = id
+    let steps: u64 = 0
+    while true {
+        if at >= v.count || steps == DEEPEST { return false }
+        total += v.name(at).len() + 1
+        steps += 1
+        let up = v.parent_of(at)
+        if up == NO_PARENT { break }
+        if up.to_u64() >= at { return false }
+        at = up.to_u64()
+    }
+    out.clear()
+    out.resize(total - 1, 47)
+    let end = total
+    at = id
+    for _ in 0..steps {
+        let name = v.name(at)
+        end -= name.len() + 1
+        std.slice.copy_bytes(mut out.slice_mut(end, end + name.len()), name)
+        at = v.parent_of(at).to_u64()
+    }
+    true
+}
+
+pub fn View.path(v: View, id: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    if !v.path_into(id, mut out) { return .None }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+pub struct Builder {
+    root: str
+    path_mask: Vec<u32>
+    name_mask: Vec<u32>
+    parent: Vec<u32>
+    name_off: Vec<u32>
+    name_len: Vec<u16>
+    flags: Vec<u8>
+    depth: Vec<u8>
+    names: std.bytes.Bytes
+}
+
+pub fn Builder.new(root: str) -> Builder {
+    Builder { root: root.clone(), path_mask: [], name_mask: [], parent: [], name_off: [], name_len: [], flags: [], depth: [], names: std.bytes.Bytes.new() }
+}
+
+pub fn Builder.len(b: Builder) -> u64 { b.parent.len() }
+pub fn Builder.is_dir(b: Builder, id: u64) -> bool { b.flags[id] == 1 }
+
+/// Adds one entry and returns its id. A folder has to be added before what it holds.
+pub fn Builder.add(mut b: Builder, parent: u32, name: [u8], dir: bool) -> u32 fails { BadIndex } {
+    let id = b.parent.len()
+    if name.len() > 0xffff || std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { fail BadIndex.BadName }
+    if id >= NO_PARENT.to_u64() || b.names.len() + name.len() > 0xffff_ffff { fail BadIndex.TooLarge }
+    if parent != NO_PARENT && parent.to_u64() >= id { fail BadIndex.Corrupt }
+    let own = mask_of(name)
+    let top = parent == NO_PARENT
+    let above = if top { 0 } else { b.path_mask[parent.to_u64()] }
+    let up: u8 = if top { 0 } else { b.depth[parent.to_u64()] }
+    b.path_mask.push(own | above)
+    b.name_mask.push(own)
+    b.parent.push(parent)
+    b.name_off.push(b.names.len().to_u32())
+    b.name_len.push(name.len().to_u16())
+    b.flags.push(if dir { 1 } else { 0 })
+    b.depth.push(if up == 255 { 255 } else { up + 1 })
+    b.names.push_bytes(name)
+    id.to_u32()
+}
+
+priv fn pad(mut out: Vec<u8>) { while out.len() % ALIGN != 0 { out.push(0) } }
+
+priv fn start_section(mut out: Vec<u8>, header_at: u64) {
+    pad(mut out)
+    out.put_u64_le(header_at, out.len())
+}
+
+priv fn put_u32s(mut out: Vec<u8>, header_at: u64, column: Vec<u32>) {
+    start_section(mut out, header_at)
+    for x in column { out.push_u32_le(x) }
+}
+
+/// Adds Bloodlight's columns to an index file that has none.
+pub fn add_extras(mut out: Vec<u8>) fails { BadIndex } {
+    if out.len() < HEADER || std.bytes.load_u32_le(out, 0) != 0x5849_4c46 { fail BadIndex.Corrupt }
+    let total = std.bytes.load_u64_le(out, 96)
+    if total < HEADER || total > out.len() || total % ALIGN != 0 { fail BadIndex.Corrupt }
+    out.truncate(total)
+    let n = std.bytes.load_u32_le(out, 8).to_u64()
+    let heads: Vec<u32> = Vec.with_capacity(n)
+    let humps: Vec<u64> = []
+    let (starts, names, paths): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    {
+        let v = plain_view(out)?
+        for id in 0..n {
+            let parent = v.parent_of(id)
+            if parent != NO_PARENT && parent.to_u64() >= id { fail BadIndex.Corrupt }
+            if id == 0 || parent != v.parent_of(id - 1) {
+                starts.push(id.to_u32())
+                names.push(0)
+                paths.push(0)
+            }
+            let r = starts.len() - 1
+            names[r] = names[r] | v.name_mask_of(id)
+            paths[r] = paths[r] | std.bytes.load_u32_le(v.path_mask, id * 4)
+            let name = v.name(id)
+            heads.push(head_of(name))
+            if id % 64 == 0 { humps.push(0) }
+            if has_hump(name) { humps[id / 64] = humps[id / 64] | (1u64 << (id % 64)) }
+        }
+    }
+    out.push_u32_le(EXTRAS)
+    out.push_u32_le(EXTRAS_VERSION)
+    out.push_u64_le(starts.len())
+    while out.len() < total + EXTRAS_HEADER { out.push(0) }
+    put_u32s(mut out, total + 16, heads)
+    start_section(mut out, total + 24)
+    for x in humps { out.push_u64_le(x) }
+    put_u32s(mut out, total + 32, starts)
+    put_u32s(mut out, total + 40, names)
+    put_u32s(mut out, total + 48, paths)
+}
+
+/// The whole index file.
+pub fn Builder.encode(b: Builder) -> Vec<u8> {
+    let n = b.parent.len()
+    let out: Vec<u8> = Vec.with_capacity(HEADER + n * 20 + b.names.len() + b.root.len() + 160)
+    out.push_u32_le(0x5849_4c46)
+    out.push_u32_le(VERSION)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(b.root.len().to_u32())
+    out.push_u64_le(b.names.len())
+    while out.len() < HEADER { out.push(0) }
+    put_u32s(mut out, 24, b.path_mask)
+    put_u32s(mut out, 32, b.name_mask)
+    put_u32s(mut out, 40, b.parent)
+    put_u32s(mut out, 48, b.name_off)
+    start_section(mut out, 56)
+    for x in b.name_len { out.push_u16_le(x) }
+    start_section(mut out, 64)
+    out.push_bytes(b.flags)
+    start_section(mut out, 72)
+    out.push_bytes(b.depth)
+    start_section(mut out, 80)
+    out.push_bytes(b.names.view_of())
+    start_section(mut out, 88)
+    out.push_bytes(b.root)
+    pad(mut out)
+    out.put_u64_le(96, out.len())
+    add_extras(mut out) catch { _ => {} }
+    out
+}

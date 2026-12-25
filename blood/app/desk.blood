@@ -1,0 +1,206 @@
+/// Keeps the window and the clipboard history in step: takes in new copies, readies the rows near
+/// the screen, and lets go of everything else as soon as the window is put away.
+namespace bloodlight.app
+
+/// A picture is loaded in full once the choice has rested on it, so holding an arrow stays quick.
+pub const REST_MILLIS: i64 = 60
+const REST_NS: u64 = 90_000_000
+
+@derive(Copy) priv struct Thumb { id: u64, image: ui.ImageId }
+
+pub linear struct Desk {
+    /// The history, or nothing when it could not be opened.
+    priv book: Vec<bloodlight.History>
+    priv folder: str
+    /// The clipboard's counter when it was last looked at.
+    priv seen: i64
+    /// The copies that answer the query, as places in the history.
+    priv listing: Vec<u32>
+    priv thumbs: Vec<Thumb>
+    priv picture: ui.ImageId
+    /// When the choice last moved.
+    priv moved: u64
+    /// Something was shown or changed since the window was last put away.
+    priv used: bool
+}
+
+pub fn Desk.open(folder: str, now: u64) -> Desk needs { Mac, std.sys.Fs } {
+    let d = Desk { book: [], folder: folder.clone(), seen: clipboard_count(), listing: [], thumbs: [], picture: ui.ImageId.none(), moved: 0, used: false }
+    d.open_book(now)
+    d
+}
+
+priv fn Desk.open_book(mut d: Desk, now: u64) needs { std.sys.Fs } {
+    try { d.book.push(bloodlight.History.open(d.folder, bloodlight.ClipLimits {}, now)?) } catch { _ => {} }
+}
+
+pub fn Desk.is_open(d: Desk) -> bool { !d.book.is_empty() }
+
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs } {
+    let Desk { book, .. } = move d
+    for h in move book { (move h).close() }
+}
+
+/// Does what one turn of the window asks for. Answers whether the window has to be drawn again.
+pub fn Desk.turn(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) -> bool
+    needs { Mac, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    if d.book.is_empty() {
+        if s.board == .Clips && s.stale { s.take_clips(0, false) ; return true }
+        return false
+    }
+    if !s.posed { d.take_in(mut s, now) }
+    d.act(mut s, now)
+    if !s.visible {
+        if d.used { d.put_away(mut r, now) }
+        return false
+    }
+    if s.board != .Clips { return false }
+    let changed = false
+    if s.stale {
+        let start = std.sys.Clock.now()
+        d.listing = d.book[0].list(s.query, CLIP_FILTERS[s.clip_filter])
+        s.search_ns = std.sys.Clock.now() - start
+        if s.keep_row {
+            // A pin moves the chosen copy, and the choice goes with it. After a delete the next copy is chosen.
+            for i in 0..d.listing.len() { if d.book[0].clips[d.listing[i].to_u64()].id == s.preview.id { s.selected = i } }
+        }
+        s.take_clips(d.listing.len(), s.keep_row)
+        s.keep_row = false
+        changed = true
+    }
+    if d.ready_rows(mut s, mut r, now) { changed = true }
+    if d.ready_preview(mut s, mut r, now) { changed = true }
+    changed
+}
+
+/// Adds a new copy. Also runs just before the window shows, so what was copied last is always there.
+priv fn Desk.take_in(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.Fs } {
+    let count = clipboard_count()
+    if count == d.seen { return }
+    d.seen = count
+    let added = try { capture(mut d.book[0], now)? } catch { _ => {
+        s.problem = "Could not save the last copy"
+        false
+    } }
+    if added {
+        d.used = true
+        if s.board == .Clips && s.visible { s.stale = true }
+    }
+}
+
+priv fn Desk.act(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.Fs } {
+    let id = match s.action { .Use { id, .. } => id, .Pin { id } => id, .Forget { id } => id, _ => { return } }
+    let action = std.mem.replace(mut s.action, .None)
+    let place: Option<u64> = .None
+    for i in 0..d.book[0].clips.len() { if d.book[0].clips[i].id == id { place = .Some(i) } }
+    let .Some(i) = place else { return }
+    let done = try {
+        match action {
+            .Use { paste: press, .. } => {
+                let ok = put_back(d.book[0], d.book[0].clips[i])
+                // This change is Bloodlight's own.
+                d.seen = clipboard_count()
+                if ok && press { let _ = paste() }
+                ok
+            }
+            .Pin { .. } => { d.book[0].toggle_pin(i, now)?; true }
+            _ => { d.book[0].remove_at(i)?; true }
+        }
+    } catch { _ => false }
+    if !done { s.problem = "Could not do that with this copy" }
+    if s.visible { s.stale = true; s.keep_row = true }
+    d.used = true
+}
+
+/// Lets go of the pictures, then tidies the file while nobody is waiting.
+priv fn Desk.put_away(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) needs { ui.WindowHost, std.sys.Fs } {
+    d.used = false
+    d.listing = []
+    let old = std.mem.replace(mut d.thumbs, [])
+    let big = std.mem.replace(mut d.picture, ui.ImageId.none())
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        for t in old { w.release_image(t.image) }
+        w.release_image(big)
+    }
+    let sound = try {
+        d.book[0].drop_old(now)?
+        let _ = d.book[0].tidy()?
+        true
+    } catch { _ => false }
+    if sound { return }
+    // After a failure the open file may be the old one.
+    if d.book.try_remove(0) is .Some(h) { (move h).close() }
+    d.open_book(now)
+}
+
+/// Makes the rows near the screen, when some of those on it are missing.
+priv fn Desk.ready_rows(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) -> bool needs { ui.WindowHost } {
+    if s.clip_count == 0 { return false }
+    let at = list_at(s.top, s.clip_count)
+    if s.clip(at.first) is .Some(_) { if s.clip(at.end - 1) is .Some(_) { return false } }
+    let (from, end) = s.clips_wanted()
+    let rows: Vec<ClipRow> = []
+    let kept: Vec<Thumb> = []
+    let old = std.mem.replace(mut d.thumbs, [])
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        for i in from..end {
+            let c = d.book[0].clips[d.listing[i].to_u64()]
+            let row = row_of(d.book[0], c, now)
+            let (tw, th) = d.book[0].thumb_size(c)
+            if tw > 0 && th > 0 && !c.secret {
+                for t in old { if t.id == c.id { row.image = t.image } }
+                if row.image.is_none() { row.image = w.upload_image(d.book[0].thumb(c), tw, th) }
+                kept.push(Thumb { id: c.id, image: row.image })
+            }
+            rows.push(move row)
+        }
+        for t in old {
+            let gone = true
+            for k in kept { if k.id == t.id { gone = false } }
+            if gone { w.release_image(t.image) }
+        }
+    }
+    d.thumbs = move kept
+    s.clips = move rows
+    s.clips_from = from
+    d.used = true
+    true
+}
+
+/// Shows the chosen copy: its words at once, and its picture when the choice has rested.
+priv fn Desk.ready_preview(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) -> bool needs { Mac, ui.WindowHost } {
+    let .Some(k) = s.clip(s.selected) else {
+        if s.preview.id == 0 { return false }
+        s.preview = Preview {}
+        s.loading = false
+        return true
+    }
+    let c = d.book[0].clips[d.listing[s.selected].to_u64()]
+    if s.preview.id != c.id {
+        s.preview = preview_of(d.book[0], c)
+        d.moved = now
+        s.loading = c.kind == .Image && !c.secret
+        if s.loading {
+            // The thumbnail stands in for the picture.
+            s.preview.image = s.clips[k].image
+            let (w, h) = fitted(d.book[0].size(c))
+            s.preview.image_w = w
+            s.preview.image_h = h
+        }
+        return true
+    }
+    if !s.loading || now < d.moved + REST_NS { return false }
+    s.loading = false
+    let .Some(p) = load_picture(d.book[0].picture_path(d.book[0].fact(c)), (PICTURE_W * 2.0).to_u32()) else { return false }
+    let _ = r.with_window(ui.app.MAIN) { mut w => d.picture = w.replace_image(d.picture, p.rgba, p.w, p.h) }
+    if !d.picture.is_none() { s.preview.image = d.picture }
+    true
+}
+
+/// How large a picture is drawn in the preview, in points.
+pub fn fitted(size: (u32, u32)) -> (f32, f32) {
+    let w = std.num.max(size.0, 1).to_f32()
+    let h = std.num.max(size.1, 1).to_f32()
+    let scale = std.num.min(std.num.min(PICTURE_W / w, PICTURE_H / h), 1.0)
+    (w * scale, h * scale)
+}

@@ -1,0 +1,599 @@
+/// Clipboard history in one file that is only added to. Every record carries a checksum, so a crash
+/// or a damaged spot costs the records it touches and no others. The file is mapped, not read, so
+/// copied text stays out of the app's own memory: what is kept for each copy is one `Clip`.
+///
+/// A record is a header of `HEAD` bytes, then text, fact, app, app name and thumbnail, padded to a
+/// multiple of 8 bytes. Times are nanoseconds since 1970.
+namespace bloodlight
+
+const CLIP_MAGIC: u32 = 0x3143_4c42
+const HEAD: u64 = 72
+/// Longer than any record that is ever written.
+const MAX_RECORD: u64 = 160_000
+const MAX_SHORT: u64 = 4_096
+/// The wider side of a thumbnail, in pixels.
+pub const THUMB: u32 = 76
+
+const OP_CLIP: u8 = 1
+const OP_PIN: u8 = 2
+const OP_BLANK: u8 = 3
+
+const KEEP_NS: u64 = 30 * 86_400_000_000_000
+/// How many copies the list shows with nothing typed, and with something typed.
+pub const RECENT: u64 = 1000
+pub const FOUND: u64 = 200
+
+const HISTORY: str = "history.clips"
+const PICTURES: str = "pictures"
+
+/// How much history is kept. Pinned copies always stay.
+@derive(Copy) pub struct ClipLimits {
+    pub clips: u64 = 5000
+    pub bytes: u64 = 157_286_400
+    /// The history file is made again once this much of it is no longer used.
+    pub waste: u64 = 1_048_576
+}
+
+/// What is held in memory for one copy.
+@derive(Copy) pub struct Clip {
+    pub id: u64
+    pub when: u64
+    /// When it was pinned, or 0.
+    pub pinned: u64
+    /// Where its record is.
+    priv at: u64
+    /// Which characters its text has, as `mask_of` gives them.
+    priv mask: u32
+    pub kind: ClipKind
+    pub look: Look
+    pub secret: bool
+}
+
+/// A copy to add. `picture` is the name of an image's file.
+pub struct NewClip {
+    pub kind: ClipKind
+    /// The text, a file's path, or what to call an image.
+    pub text: str
+    pub app: str = ""
+    pub app_name: str = "Clipboard"
+    pub picture: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// How large the picture file is.
+    pub bytes: u64 = 0
+    /// Straight RGBA, `thumb_w` by `thumb_h`.
+    pub thumb: Vec<u8> = []
+    pub thumb_w: u32 = 0
+    pub thumb_h: u32 = 0
+}
+
+pub enum BadHistory { InUse }
+
+pub linear struct History {
+    priv folder: str
+    priv lock: std.os.Fd
+    priv file: std.os.Fd
+    priv map: std.ReadMap
+    /// Oldest first. Of copies made at the same moment, the last one comes first.
+    pub clips: Vec<Clip>
+    priv end: u64
+    /// How much of the file still counts.
+    priv used: u64
+    priv next_id: u64
+    /// The bytes of text, thumbnails and pictures. A picture that was copied twice counts once.
+    pub stored: u64
+    /// Damaged spots that were skipped when the file was opened.
+    pub damaged: u64
+    pub limits: ClipLimits
+}
+
+// ---- records
+
+priv struct Head {
+    op: u8
+    kind: u8 = 0
+    look: u8 = 0
+    secret: bool = false
+    id: u64 = 0
+    when: u64 = 0
+    pinned: u64 = 0
+    bytes: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    text: u64 = 0
+    fact: u64 = 0
+    app: u64 = 0
+    name: u64 = 0
+    thumb_w: u32 = 0
+    thumb_h: u32 = 0
+}
+
+priv fn push_head(mut r: std.bytes.Bytes, h: Head) {
+    for word in [CLIP_MAGIC, 0, 0] { r.push_u32_le(word) }
+    for byte in [h.op, h.kind, h.look, if h.secret { 1u8 } else { 0u8 }] { r.push_byte(byte) }
+    for word in [h.id, h.when, h.pinned, h.bytes] { r.push_u64_le(word) }
+    for word in [h.width, h.height, h.text.to_u32()] { r.push_u32_le(word) }
+    for half in [h.fact, h.app, h.name] { r.push_u16_le(half.to_u16()) }
+    r.push_byte(h.thumb_w.to_u8())
+    r.push_byte(h.thumb_h.to_u8())
+    r.push_u32_le(0)
+}
+
+/// Pads the record that starts at `from`, and writes its length and checksum.
+priv fn seal(mut r: std.bytes.Bytes, from: u64) {
+    while r.len() % 8 != 0 { r.push_byte(0) }
+    r.put_u32_le(from + 8, (r.len() - from).to_u32())
+    r.put_u32_le(from + 4, std.hash.crc32c(r.view_range(from + 8, r.len())))
+}
+
+/// The first `most` bytes of `s`, cut between characters.
+pub fn cut_text(s: str, most: u64) -> view str {
+    if s.len() <= most { return s[0..s.len()] }
+    let b = std.bytes.of_str(s)
+    let end = most
+    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1 }
+    s[0..end]
+}
+
+priv fn push_clip(mut r: std.bytes.Bytes, c: NewClip, look: Look, fact: str, id: u64, when: u64) {
+    let from = r.len()
+    let f = cut_text(fact, MAX_SHORT)
+    let app = cut_text(c.app, MAX_SHORT)
+    let name = cut_text(c.app_name, MAX_SHORT)
+    push_head(mut r, Head {
+        op: OP_CLIP, kind: c.kind.code(), look: look.code(), secret: is_secret_keeper(c.app, c.app_name), id, when,
+        bytes: c.bytes, width: c.width, height: c.height, text: c.text.len(), fact: f.len(), app: app.len(), name: name.len(),
+        thumb_w: c.thumb_w, thumb_h: c.thumb_h,
+    })
+    r.push_str(c.text)
+    r.push_str(f)
+    r.push_str(app)
+    r.push_str(name)
+    r.push_bytes(c.thumb)
+    seal(mut r, from)
+}
+
+priv fn push_pin(mut r: std.bytes.Bytes, id: u64, when: u64) {
+    let from = r.len()
+    push_head(mut r, Head { op: OP_PIN, id, pinned: when })
+    seal(mut r, from)
+}
+
+/// Whether a sound record starts at `at`.
+priv fn is_sound(b: [u8], at: u64) -> bool {
+    if b.len() - at < HEAD || std.bytes.load_u32_le(b, at) != CLIP_MAGIC { return false }
+    let len = std.bytes.load_u32_le(b, at + 8).to_u64()
+    if len < HEAD || len > MAX_RECORD || len % 8 != 0 || len > b.len() - at { return false }
+    if std.hash.crc32c(b[at + 8..at + len]) != std.bytes.load_u32_le(b, at + 4) { return false }
+    let p = parts_at(b, at)
+    p.end <= at + len
+}
+
+/// Where the parts of a record are.
+priv struct Parts { len: u64, text: u64, fact: u64, app: u64, name: u64, thumb: u64, end: u64 }
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+
+priv fn parts_at(b: [u8], at: u64) -> Parts {
+    let text = at + HEAD
+    let fact = text + std.bytes.load_u32_le(b, at + 56).to_u64()
+    let app = fact + u16_at(b, at + 60)
+    let name = app + u16_at(b, at + 62)
+    let thumb = name + u16_at(b, at + 64)
+    let end = thumb + b[at + 66].to_u64() * b[at + 67].to_u64() * 4
+    Parts { len: std.bytes.load_u32_le(b, at + 8).to_u64(), text, fact, app, name, thumb, end }
+}
+
+priv fn clip_at(b: [u8], at: u64) -> Clip {
+    let p = parts_at(b, at)
+    Clip {
+        id: std.bytes.load_u64_le(b, at + 16), when: std.bytes.load_u64_le(b, at + 24), pinned: std.bytes.load_u64_le(b, at + 32),
+        at, mask: mask_of(b[p.text..p.fact]), kind: ClipKind.of(b[at + 13]), look: Look.of(b[at + 14]), secret: b[at + 15] != 0,
+    }
+}
+
+// ---- opening and closing
+
+/// Opens the history in `folder`, which is made when it is not there. Nothing that cannot be read
+/// is thrown away: a file with no sound record in it is put aside under another name.
+pub fn History.open(folder: str, limits: ClipLimits, now: u64) -> History needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    std.sys.Fs.make_dir_all(std.path.join(folder, PICTURES))?
+    let lock = open_private(std.path.join(folder, "history.lock"))?
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => {
+        close_quietly(move lock)
+        fail BadHistory.InUse
+    } }
+    let file = open_private(std.path.join(folder, HISTORY)) catch { e => {
+        close_quietly(move lock)
+        fail e
+    } }
+    let h = History { folder: folder.clone(), lock, file, map: std.ReadMap.empty(), clips: [], end: 0, used: 0, next_id: 1, stored: 0, damaged: 0, limits }
+    try {
+        h.remap()?
+        h.read_records()
+        if h.end == 0 && !h.map.view_of().is_empty() { h.put_aside(now)? }
+        // What is left of a record that a crash cut short.
+        if h.end < h.map.len() { h.cut_to(h.end)? }
+        h.drop_old(now)?
+    } catch { e => {
+        (move h).close()
+        fail e
+    } }
+    // After damage a picture may still belong to a copy that was lost, so it stays.
+    if h.damaged == 0 { h.drop_stray_pictures() }
+    h
+}
+
+priv fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+}
+
+priv fn close_quietly(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) catch { _ => {} } }
+
+pub fn History.close(move h: History) needs { std.sys.Fs } {
+    let History { folder: _, lock, file, map, clips: _, end: _, used: _, next_id: _, stored: _, damaged: _, limits: _ } = move h
+    close_index(move map)
+    close_quietly(move file)
+    close_quietly(move lock)
+}
+
+priv fn History.remap(mut h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = if std.sys.Fs.size(h.file)? == 0 { std.ReadMap.empty() } else { std.sys.Fs.mmap_ro_fd(h.file)? }
+    close_index(std.mem.replace(mut h.map, move fresh))
+}
+
+/// Unmaps what is about to go before the file gets shorter.
+priv fn History.cut_to(mut h: History, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    close_index(std.mem.replace(mut h.map, std.ReadMap.empty()))
+    std.sys.Fs.truncate(h.file, len)?
+    h.remap()?
+}
+
+priv fn History.put_aside(mut h: History, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(h.folder, HISTORY)
+    std.sys.Fs.rename(path, "$path.damaged-${now / 1_000_000_000}")?
+    let fresh = open_private(path)?
+    close_quietly(std.mem.replace(mut h.file, move fresh))
+    h.remap()?
+}
+
+priv fn History.read_records(mut h: History) {
+    let b = h.map.view_of()
+    let clips: Vec<Clip> = []
+    let at: u64 = 0
+    let in_damage = false
+    while at + HEAD <= b.len() {
+        if !is_sound(b, at) {
+            if !in_damage { h.damaged += 1 }
+            in_damage = true
+            at += 8
+            continue
+        }
+        in_damage = false
+        let len = std.bytes.load_u32_le(b, at + 8).to_u64()
+        let id = std.bytes.load_u64_le(b, at + 16)
+        match b[at + 12] {
+            OP_CLIP => {
+                clips.push(clip_at(b, at))
+                h.used += len
+                h.next_id = std.num.max(h.next_id, id + 1)
+            }
+            OP_PIN => {
+                // Ids only grow along the file, and a pin comes after what it pins.
+                let i = clips.len()
+                while i > 0 && clips[i - 1].id > id { i -= 1 }
+                if i > 0 && clips[i - 1].id == id { clips[i - 1].pinned = std.bytes.load_u64_le(b, at + 32) }
+            }
+            _ => {}
+        }
+        at += len
+        h.end = at
+    }
+    // A tail with nothing sound after it is a write that did not finish, not damage.
+    if in_damage { h.damaged -= 1 }
+    // Stable, so of copies made at the same moment the last stays first.
+    clips.reverse()
+    clips.sort_by({ (a: Clip, b: Clip) -> std.Ordering => if a.when < b.when { .Less } else if a.when > b.when { .Greater } else { .Equal } })
+    h.clips = move clips
+    h.stored = h.count_stored()
+}
+
+priv fn History.count_stored(h: History) -> u64 {
+    let total: u64 = 0
+    let seen = std.Set.new<str>()
+    for c in h.clips {
+        total += h.own_bytes(c)
+        if c.kind == .Image && seen.insert(h.fact(c)) { total += h.picture_bytes(c) }
+    }
+    total
+}
+
+// ---- reading
+
+priv fn History.part(h: History, c: Clip) -> Parts { parts_at(h.map.view_of(), c.at) }
+
+/// The text and thumbnail of `c`, in bytes.
+priv fn History.own_bytes(h: History, c: Clip) -> u64 {
+    let p = h.part(c)
+    (p.fact - p.text) + (p.end - p.thumb)
+}
+
+pub fn History.picture_bytes(h: History, c: Clip) -> u64 { std.bytes.load_u64_le(h.map.view_of(), c.at + 40) }
+
+pub fn History.size(h: History, c: Clip) -> (u32, u32) {
+    let b = h.map.view_of()
+    (std.bytes.load_u32_le(b, c.at + 48), std.bytes.load_u32_le(b, c.at + 52))
+}
+
+pub fn History.text_bytes(h: History, c: Clip) -> [u8] {
+    let p = h.part(c)
+    h.map.view_of()[p.text..p.fact]
+}
+
+/// One line that says what `c` is: a file's name, an image's, or the start of the text.
+pub fn History.title(h: History, c: Clip) -> str {
+    if c.kind == .File { return file_name(h.text(c)) }
+    if c.look == .Path { return file_name(h.fact(c)) }
+    let b = h.text_bytes(c)
+    one_line(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 800)]), 200)
+}
+
+priv fn file_name(path: str) -> str {
+    let end = if path.len() > 1 && path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let b = std.bytes.of_str(path)
+    let from = end
+    while from > 0 && b[from - 1] != '/' { from -= 1 }
+    if from == end { path.clone() } else { path[from..end].clone() }
+}
+
+pub fn History.text(h: History, c: Clip) -> str { std.text.from_utf8_lossy(h.text_bytes(c)) }
+
+/// What `look_at` found in the text, or the name of an image's file.
+pub fn History.fact(h: History, c: Clip) -> str {
+    let p = h.part(c)
+    std.text.from_utf8_lossy(h.map.view_of()[p.fact..p.app])
+}
+
+pub fn History.app(h: History, c: Clip) -> str {
+    let p = h.part(c)
+    std.text.from_utf8_lossy(h.map.view_of()[p.app..p.name])
+}
+
+pub fn History.app_name(h: History, c: Clip) -> str {
+    let p = h.part(c)
+    std.text.from_utf8_lossy(h.map.view_of()[p.name..p.thumb])
+}
+
+/// The thumbnail's texels, and how wide and high it is.
+pub fn History.thumb(h: History, c: Clip) -> [u8] {
+    let p = h.part(c)
+    h.map.view_of()[p.thumb..p.end]
+}
+
+pub fn History.thumb_size(h: History, c: Clip) -> (u64, u64) {
+    let b = h.map.view_of()
+    (b[c.at + 66].to_u64(), b[c.at + 67].to_u64())
+}
+
+/// Where a picture named `name` is kept.
+pub fn History.picture_path(h: History, name: str) -> str { std.path.join(std.path.join(h.folder, PICTURES), "$name.png") }
+
+pub fn History.find(h: History, id: u64) -> Option<Clip> {
+    for c in h.clips { if c.id == id { return .Some(c) } }
+    .None
+}
+
+/// Places in `clips` that match `query`, pinned ones first by when they were pinned, then newest first.
+pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> {
+    let low = lower_bytes(query.trim())
+    let need = mask_of(low)
+    let out: Vec<u32> = []
+    for i in 0..h.clips.len() { if h.clips[i].pinned != 0 && h.fits(h.clips[i], kind, low, need) { out.push(i.to_u32()) } }
+    out.sort_by({ (a: u32, b: u32) -> std.Ordering =>
+        let x = h.clips[a.to_u64()]
+        let y = h.clips[b.to_u64()]
+        if x.pinned < y.pinned { .Less } else if x.pinned > y.pinned { .Greater }
+        else if a > b { .Less } else { .Greater }
+    })
+    let most = if low.is_empty() { out.len() + RECENT } else { FOUND }
+    out.truncate(most)
+    let i = h.clips.len()
+    while i > 0 && out.len() < most {
+        i -= 1
+        let c = h.clips[i]
+        if c.pinned == 0 && h.fits(c, kind, low, need) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+@inline
+priv fn History.fits(h: History, c: Clip, kind: Option<ClipKind>, low: [u8], need: u32) -> bool {
+    if kind is .Some(k) { if c.kind != k { return false } }
+    if low.is_empty() { return true }
+    if c.kind == .Image { return h.image_has(c, low) }
+    (c.mask & need) == need && has_fold(h.text_bytes(c), low)
+}
+
+/// An image is found by its name and its size, as in `Screenshot 1024×768`.
+priv fn History.image_has(h: History, c: Clip, low: [u8]) -> bool {
+    let (w, tall) = h.size(c)
+    has_fold(std.bytes.of_str("${h.text(c)} $w×$tall"), low)
+}
+
+// ---- changing
+
+/// Adds `copies`, which were made together, and drops what no longer fits. One that repeats the
+/// newest copy is left out. Answers whether any was added.
+pub fn History.add(mut h: History, copies: Vec<NewClip>, now: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    let last: Option<u64> = .None
+    for i in 0..copies.len() {
+        let c = copies[i]
+        let repeats = match last { .Some(k) => c.kind == copies[k].kind && c.text == copies[k].text && c.picture == copies[k].picture, .None => h.repeats_newest(c) }
+        if repeats || c.text.len() > MAX_TEXT { continue }
+        let (look, fact) = if c.kind == .Text { look_at(c.text) } else { (Look.Plain, c.picture.clone()) }
+        starts.push(h.end + r.len())
+        push_clip(mut r, c, look, fact, h.next_id, now)
+        h.next_id += 1
+        if last is .None { last = .Some(i) }
+    }
+    if starts.is_empty() { return false }
+    h.append(r)?
+    for at in starts {
+        let c = clip_at(h.map.view_of(), at)
+        h.stored += h.own_bytes(c)
+        if c.kind == .Image && h.sharing(c) == 0 { h.stored += h.picture_bytes(c) }
+        h.used += h.part(c).len
+        // The clock can go back, so the place is looked for from the end.
+        let i = h.clips.len()
+        while i > 0 && h.clips[i - 1].when >= now { i -= 1 }
+        h.clips.insert(i, c) catch { _ => {} }
+    }
+    h.keep_within_limits()?
+    true
+}
+
+/// Writes `r` at the end. A write that fails leaves the history as it was.
+priv fn History.append(mut h: History, r: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.write_at(h.file, h.end, r.view_of())?
+        h.remap()?
+    } catch { e => {
+        std.sys.Fs.truncate(h.file, h.end) catch { _ => {} }
+        fail e
+    } }
+    h.end += r.len()
+}
+
+priv fn History.newest(h: History) -> Option<Clip> {
+    let i = h.clips.len()
+    while i > 0 {
+        i -= 1
+        if h.clips[i].pinned == 0 { return .Some(h.clips[i]) }
+    }
+    if h.clips.is_empty() { .None } else { .Some(h.clips[h.clips.len() - 1]) }
+}
+
+priv fn History.repeats_newest(h: History, c: NewClip) -> bool {
+    let .Some(n) = h.newest() else { return false }
+    if n.kind != c.kind { return false }
+    if c.kind == .Image { h.fact(n) == c.picture } else { std.slice.eq(h.text_bytes(n), std.bytes.of_str(c.text)) }
+}
+
+/// How many copies have the same picture as `c`.
+priv fn History.sharing(h: History, c: Clip) -> u64 {
+    let name = h.fact(c)
+    let n: u64 = 0
+    for o in h.clips { if o.kind == .Image && h.fact(o) == name { n += 1 } }
+    n
+}
+
+priv fn History.keep_within_limits(mut h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loose: u64 = 0
+    for c in h.clips { if c.pinned == 0 { loose += 1 } }
+    while loose > h.limits.clips {
+        let .Some(i) = h.oldest(false) else { break }
+        h.remove_at(i)?
+        loose -= 1
+    }
+    // Pictures go first, and the copy that was just made stays.
+    while h.stored > h.limits.bytes {
+        if h.oldest(true) is .Some(i) { h.remove_at(i)? }
+        else if h.oldest(false) is .Some(i) { h.remove_at(i)? }
+        else { break }
+    }
+}
+
+/// The oldest copy that may go: neither pinned nor the newest.
+priv fn History.oldest(h: History, images: bool) -> Option<u64> {
+    for i in 0..h.clips.len() {
+        let c = h.clips[i]
+        if c.pinned == 0 && c.id + 1 != h.next_id && (!images || c.kind == .Image) { return .Some(i) }
+    }
+    .None
+}
+
+/// Forgets the copy at place `i`. Its record is written over, so the text is gone from the file too.
+pub fn History.remove_at(mut h: History, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = h.clips[i]
+    let len = h.part(c).len
+    let r = std.bytes.Bytes.new()
+    push_head(mut r, Head { op: OP_BLANK })
+    while r.len() < len { r.push_byte(0) }
+    seal(mut r, 0)
+    let own = h.own_bytes(c)
+    let alone = c.kind == .Image && h.sharing(c) == 1
+    let picture = if alone { h.picture_path(h.fact(c)) } else { "" }
+    let picture_bytes = if alone { h.picture_bytes(c) } else { 0 }
+    let _ = std.sys.Fs.write_at(h.file, c.at, r.view_of())?
+    h.remap()?
+    let _ = h.clips.try_remove(i)
+    h.used -= len
+    h.stored -= own + picture_bytes
+    if alone { std.sys.Fs.remove(picture) catch { _ => {} } }
+}
+
+/// Pins the copy at place `i`, or lets it go again.
+pub fn History.toggle_pin(mut h: History, i: u64, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let when = if h.clips[i].pinned == 0 { now } else { 0 }
+    let r = std.bytes.Bytes.new()
+    push_pin(mut r, h.clips[i].id, when)
+    h.append(r)?
+    h.clips[i].pinned = when
+}
+
+/// Drops copies older than 30 days that are not pinned.
+pub fn History.drop_old(mut h: History, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < h.clips.len() && h.clips[i].when + KEEP_NS < now {
+        if h.clips[i].pinned == 0 { h.remove_at(i)? } else { i += 1 }
+    }
+}
+
+/// Makes the file again without what is no longer used, when there is enough of that. It takes a
+/// few milliseconds, so it is for when nobody is waiting. Answers whether it did. After a failure
+/// the history has to be opened again, because the file may already be the new one.
+pub fn History.tidy(mut h: History) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.end - h.used < std.num.max(h.limits.waste, h.used / 2) { return false }
+    let path = std.path.join(h.folder, HISTORY)
+    // In the order of ids, which a pin relies on.
+    let order: Vec<u64> = []
+    for i in 0..h.clips.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => if h.clips[a].id < h.clips[b].id { .Less } else { .Greater } })
+    let places: Vec<u64> = std.Vec.filled(h.clips.len(), 0)
+    let at: u64 = 0
+    let out = std.sys.AtomicFile.create(path, 0o600)?
+    try {
+        for i in order {
+            let c = h.clips[i]
+            let len = h.part(c).len
+            out.write_all(h.map.view_of()[c.at..c.at + len])?
+            places[i] = at
+            at += len
+        }
+        let pins = std.bytes.Bytes.new()
+        for c in h.clips { if c.pinned != 0 { push_pin(mut pins, c.id, c.pinned) } }
+        out.write_all(pins.view_of())?
+        at += pins.len()
+    } catch { e => {
+        (move out).abort()
+        fail e
+    } }
+    (move out).commit_durable(.Ordered)?
+    let fresh = open_private(path)?
+    close_quietly(std.mem.replace(mut h.file, move fresh))
+    h.remap()?
+    for i in 0..places.len() { h.clips[i].at = places[i] }
+    h.end = at
+    true
+}
+
+/// Removes picture files that no copy names, as a crash between two steps can leave.
+priv fn History.drop_stray_pictures(h: History) needs { std.sys.Fs } {
+    let known = std.Set.new<str>()
+    for c in h.clips { if c.kind == .Image { let _ = known.insert("${h.fact(c)}.png") } }
+    let folder = std.path.join(h.folder, PICTURES)
+    let entries = try { std.sys.Fs.list(folder)? } catch { _ => { return } }
+    for e in entries { if !known.contains(e.name) { std.sys.Fs.remove(std.path.join(folder, e.name)) catch { _ => {} } } }
+}

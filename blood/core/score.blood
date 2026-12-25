@@ -1,0 +1,315 @@
+/// Fuzzy subsequence scoring, the same rules and numbers as `core/src/match.zig`: a forward pass
+/// finds where the first full match ends, a backward pass finds the tightest start, and only that
+/// window is scored.
+namespace bloodlight
+
+const MATCH: i32 = 16
+const BOUNDARY: i32 = 8
+const NAME_START: i32 = 12
+const CAMEL: i32 = 7
+const CONSECUTIVE: i32 = 5
+const IN_NAME: i32 = 3
+const GAP_START: i32 = 3
+const LONGEST_GAP: u64 = 32
+pub const EXACT_NAME: i32 = 120
+pub const NAME_PREFIX: i32 = 40
+
+const FIRST_MOST: i32 = 43 // MATCH + 2 * NAME_START + IN_NAME
+const NEXT_MOST: i32 = 32 // MATCH + BOUNDARY + IN_NAME + CONSECUTIVE
+const FIRST_INNER_MOST: i32 = 35 // MATCH + 2 * BOUNDARY + IN_NAME
+
+@inline
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+@inline
+priv fn is_separator(c: u8) -> bool { c == '/' || c == '-' || c == '_' || c == '.' || c == ' ' }
+
+/// First and last byte of the window to score.
+priv fn window(hay: [u8], needle: [u8]) -> Option<(u64, u64)> {
+    let j: u64 = 0
+    let i: u64 = 0
+    let want = needle[0]
+    while true {
+        if i == hay.len() { return .None }
+        if lower(hay[i]) == want {
+            j += 1
+            if j == needle.len() { break }
+            want = needle[j]
+        }
+        i += 1
+    }
+    let end = i
+    let k = end
+    while true {
+        if lower(hay[k]) == needle[j - 1] {
+            j -= 1
+            if j == 0 { return .Some((k, end)) }
+        }
+        k -= 1
+    }
+    .None
+}
+
+/// `needle` must be lowercase already. `name_start` is where the file name begins inside `hay`
+/// (0 when `hay` is only the name), so a match in the name outranks one spread over folders.
+pub fn score(hay: [u8], needle: [u8], name_start: u64) -> Option<i32> requires name_start <= hay.len() {
+    if needle.is_empty() { return .Some(0) }
+    if needle.len() > hay.len() { return .None }
+    let .Some(found) = window(hay, needle) else { return .None }
+    let (start, end) = found
+    let total: i32 = 0
+    let last = start
+    let j: u64 = 0
+    let k = start
+    while k <= end && j < needle.len() {
+        let c = hay[k]
+        if lower(c) == needle[j] {
+            let bonus: i32 = 0
+            if k == name_start { bonus = NAME_START }
+            else if k == 0 || is_separator(hay[k - 1]) { bonus = BOUNDARY }
+            else if c >= 'A' && c <= 'Z' && hay[k - 1] >= 'a' && hay[k - 1] <= 'z' { bonus = CAMEL }
+            if j == 0 { bonus = bonus * 2 }
+            total += MATCH + bonus
+            if k >= name_start { total += IN_NAME }
+            if j > 0 {
+                let gap = k - last - 1
+                if gap == 0 { total += CONSECUTIVE }
+                else { total -= GAP_START + std.num.min(gap, LONGEST_GAP).to_i32() - 1 }
+            }
+            last = k
+            j += 1
+        }
+        k += 1
+    }
+    .Some(total + name_bonus(hay[name_start..hay.len()], needle))
+}
+
+/// A match that has got as far as the end of a folder's path: `taken` bytes of the word, their
+/// score, and how many bytes follow the last of them. It starts as late as it can while leaving
+/// `x` bytes of the word to the folders. `folder` says whose path it is.
+@derive(Copy)
+pub struct Part { folder: u32, taken: u32, score: i32, gap: u32 }
+
+pub const NO_PART: Part = Part { folder: NO_PARENT, taken: 0, score: 0, gap: 0 }
+
+/// How many bytes of `word` are left when `text` takes as many as it can from the end of its
+/// first `x`, and where in `text` the last one taken is.
+@inline
+priv fn back_through(text: [u8], word: [u8], x: u64, end: u64) -> (u64, u64) {
+    let j = x
+    let k = end
+    while k > 0 && j > 0 {
+        k -= 1
+        if lower(text[k]) == word[j - 1] { j -= 1 }
+    }
+    (j, k)
+}
+
+/// Continues `p` over `text[from..to]`, a piece of a path that begins after a `/`.
+@inline
+priv fn Part.over(mut p: Part, text: [u8], word: [u8], from: u64, to: u64, is_name: bool) {
+    let k = from
+    while k < to {
+        if p.taken.to_u64() == word.len() { return }
+        let c = text[k]
+        if lower(c) == word[p.taken.to_u64()] {
+            let before: u8 = if k == 0 { 47 } else { text[k - 1] }
+            p.score += letter(c, before, is_name && k == 0, p.taken == 0, p.gap.to_u64()) + (if is_name { IN_NAME } else { 0 })
+            p.taken += 1
+            p.gap = 0
+        } else { p.gap += 1 }
+        k += 1
+    }
+}
+
+/// The folders of a path, outermost first, with what is known of matches that end below each.
+/// `piece[i]` is the name of folder `i` and the `/` after it, as a range of `path`. `parts` has a
+/// row of `width` for each folder, filled in when first asked for.
+pub struct Trail { path: std.bytes.Bytes, ids: Vec<u32>, ends: Vec<u64>, width: u64, parts: Vec<Part> }
+
+pub fn Trail.new(width: u64) -> Trail { Trail { path: std.bytes.Bytes.new(), ids: [], ends: [], width, parts: [] } }
+
+pub fn Trail.push(mut t: Trail, id: u32, name: [u8]) {
+    t.path.push_bytes(name)
+    t.path.push_byte('/')
+    t.ids.push(id)
+    t.ends.push(t.path.len())
+    while t.parts.len() < t.ids.len() * t.width { t.parts.push(NO_PART) }
+}
+
+pub fn Trail.truncate(mut t: Trail, levels: u64) {
+    t.ids.truncate(levels)
+    t.ends.truncate(levels)
+    t.path.truncate(if levels == 0 { 0 } else { t.ends[levels - 1] })
+}
+
+/// The part for the first `levels` folders when `x` bytes of `word` are left to them. The word's
+/// own columns begin at `column`. The folders must be able to supply those bytes.
+priv fn Trail.part(mut t: Trail, word: [u8], column: u64, levels: u64, x: u64) -> Part {
+    if x == 0 || levels == 0 { return NO_PART }
+    let at = (levels - 1) * t.width + column + x
+    let id = t.ids[levels - 1]
+    if t.parts[at].folder == id { return t.parts[at] }
+    let from = if levels == 1 { 0 } else { t.ends[levels - 2] }
+    let end = t.ends[levels - 1]
+    let (left, start) = back_through(t.path.view_range(from, end), word, x, end - from)
+    let p = t.part(word, column, levels - 1, left)
+    p.over(t.path.view_range(from, end), word, start, end - from, false)
+    p.folder = id
+    t.parts[at] = p
+    p
+}
+
+/// The score of one matched letter that comes `gap` bytes after the one before it.
+@inline
+priv fn letter(c: u8, before: u8, starts_name: bool, first: bool, gap: u64) -> i32 {
+    let bonus: i32 = 0
+    if starts_name { bonus = NAME_START }
+    else if is_separator(before) { bonus = BOUNDARY }
+    else if c >= 'A' && c <= 'Z' && before >= 'a' && before <= 'z' { bonus = CAMEL }
+    if first { return MATCH + bonus * 2 }
+    MATCH + bonus + (if gap == 0 { CONSECUTIVE } else { after_gap(gap) })
+}
+
+/// `score` of the path that `t` and `name` make, for a word whose first `reach` bytes fit in the
+/// folders and whose last do not. Only the name is read once the folders' parts are known.
+pub fn Trail.score(mut t: Trail, name: [u8], word: [u8], column: u64, reach: u64) -> Option<i32> {
+    let j = reach
+    let end: u64 = 0
+    while true {
+        if end == name.len() { return .None }
+        if lower(name[end]) == word[j] {
+            j += 1
+            if j == word.len() { break }
+        }
+        end += 1
+    }
+    let (left, start) = back_through(name, word, word.len(), end + 1)
+    let p = t.part(word, column, t.ids.len(), left)
+    p.over(name, word, start, end + 1, true)
+    .Some(p.score)
+}
+
+/// Nothing can match, as a score.
+pub const NEVER: i32 = -1_000_000
+
+/// The most each letter of a word can add in a name after the letters before it, summed from the
+/// end: `plain[j]` covers `word[j..]`, and `humped[j]` allows for capitals after small letters.
+pub struct Tails { plain: Vec<i32>, humped: Vec<i32> }
+
+pub fn Tails.of(word: [u8]) -> Tails {
+    let t = Tails { plain: std.Vec.filled(word.len() + 2, 0i32), humped: std.Vec.filled(word.len() + 2, 0i32) }
+    let j = word.len()
+    while j > 1 {
+        j -= 1
+        let after_separator = is_separator(word[j - 1])
+        t.plain[j] = t.plain[j + 1] + (if after_separator { NEXT_MOST } else { MATCH + IN_NAME + CONSECUTIVE })
+        t.humped[j] = t.humped[j + 1] + (if after_separator { NEXT_MOST } else { MATCH + CAMEL + IN_NAME + CONSECUTIVE })
+    }
+    t
+}
+
+/// The most the word can score when its first letter is in a folder, wherever the rest is.
+pub fn Tails.most_below(t: Tails) -> i32 { MATCH + BOUNDARY * 2 + t.humped[1] + NAME_START - BOUNDARY }
+
+/// The most a word can score across one folder and any name in it. `inner` is for a name that does
+/// not begin with any letter in `starts`, which are the ones the folder leaves to be matched next.
+@derive(Copy)
+pub struct Below { start: i32, inner: i32, start_humped: i32, inner_humped: i32, starts: u32 }
+
+pub const NOT_BELOW: Below = Below { start: NEVER, inner: NEVER, start_humped: NEVER, inner_humped: NEVER, starts: 0 }
+
+/// The limits for a word of which the folders hold the first `least` to `reach` letters.
+pub fn Below.of(mut t: Trail, tails: Tails, word: [u8], column: u64, least: u64, reach: u64) -> Below {
+    let b = NOT_BELOW
+    for x in least..reach + 1 {
+        let p = t.part(word, column, t.ids.len(), x)
+        let next = p.taken.to_u64()
+        let gap = p.gap.to_u64()
+        let first = p.score + MATCH + IN_NAME
+        let start = first + NAME_START + (if gap == 0 { CONSECUTIVE } else { after_gap(gap) })
+        let inner = first + BOUNDARY + after_gap(gap + 1)
+        b.start = std.num.max(b.start, start + tails.plain[next + 1])
+        b.inner = std.num.max(b.inner, inner + tails.plain[next + 1])
+        b.start_humped = std.num.max(b.start_humped, start + tails.humped[next + 1])
+        b.inner_humped = std.num.max(b.inner_humped, inner + tails.humped[next + 1])
+        b.starts = b.starts | mask_bit(word[next])
+        if mask_bit(word[next]) == 0 { b.starts = 0xffff_ffffu32 }
+    }
+    b.start = std.num.max(b.start, b.inner)
+    b.start_humped = std.num.max(b.start_humped, b.inner_humped)
+    b
+}
+
+@inline
+pub fn Below.most(b: Below, hump: bool, head: u32) -> i32 {
+    let start = b.starts == 0xffff_ffffu32 || mask_bit((head & 0xff).to_u8()) & b.starts != 0
+    if hump { if start { b.start_humped } else { b.inner_humped } }
+    else if start { b.start } else { b.inner }
+}
+
+@inline
+priv fn after_gap(gap: u64) -> i32 { 1 - GAP_START - std.num.min(gap, LONGEST_GAP).to_i32() }
+
+priv fn name_bonus(name: [u8], needle: [u8]) -> i32 {
+    if !starts_with_fold(name, needle) { return 0 }
+    if name.len() == needle.len() || name[needle.len()] == '.' { EXACT_NAME } else { NAME_PREFIX }
+}
+
+/// Whether `hay` begins with the lowercase `needle`, ignoring ASCII case.
+@inline
+pub fn starts_with_fold(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() { return false }
+    for i in 0..needle.len() { if lower(hay[i]) != needle[i] { return false } }
+    true
+}
+
+/// The same limit for a match anywhere in a path.
+pub fn most_in_path(needle_len: u64) -> i32 {
+    if needle_len == 0 { return 0 }
+    FIRST_MOST + (needle_len - 1).to_i32() * NEXT_MOST + EXACT_NAME
+}
+
+/// The most a word can score inside one name, found once per query. A later letter earns its run
+/// bonus only right after the letter before it, so it is also on a boundary only when that letter
+/// is a separator, and it earns the capital bonus only in a name with a capital after a small
+/// letter.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub plain: i32, pub humped: i32 }
+
+pub fn Limits.of(needle: [u8]) -> Limits {
+    let out = Limits { plain: 0, humped: 0 }
+    for j in 1..needle.len() {
+        let after_separator = is_separator(needle[j - 1])
+        out.plain += if after_separator { NEXT_MOST } else { MATCH + IN_NAME + CONSECUTIVE }
+        out.humped += if after_separator { NEXT_MOST } else { MATCH + CAMEL + IN_NAME + CONSECUTIVE }
+    }
+    out
+}
+
+/// `score(name, needle, 0)` is never more than this for a name that does not begin with `needle`.
+@inline
+pub fn Limits.most(l: Limits, hump: bool, same_first: bool) -> i32 {
+    (if hump { l.humped } else { l.plain }) + (if same_first { FIRST_MOST } else { FIRST_INNER_MOST })
+}
+
+/// The same for a name that does begin with it.
+@inline
+pub fn Limits.most_prefix(l: Limits, hump: bool, whole: bool) -> i32 {
+    (if hump { l.humped } else { l.plain }) + FIRST_MOST + (if whole { EXACT_NAME } else { NAME_PREFIX })
+}
+
+/// Whether a small letter is followed by a capital, as in `MyFile`.
+pub fn has_hump(name: [u8]) -> bool {
+    for i in 1..name.len() {
+        if name[i] >= 'A' && name[i] <= 'Z' && name[i - 1] >= 'a' && name[i - 1] <= 'z' { return true }
+    }
+    false
+}
+
+/// The first four bytes of `name` in lowercase as one number, the first byte lowest.
+pub fn head_of(name: [u8]) -> u32 {
+    let out: u32 = 0
+    for i in 0..std.num.min(name.len(), 4) { out = out | (lower(name[i]).to_u32() << (i * 8).to_u32()) }
+    out
+}

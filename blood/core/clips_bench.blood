@@ -1,0 +1,129 @@
+/// Measures clipboard history on made-up copies. `compare/clips_bench.zig` does the same with
+/// floodlight's store, so the numbers and the lists can be put side by side.
+namespace bloodlight
+
+const COPIES: u64 = 5000
+const ROUNDS: u64 = 50
+const FIRST_PAGE: u64 = 16
+const CLOCK: u64 = 1_800_000_000_000_000_000
+const STEP: u64 = 1_000_000_000
+
+priv const WORDS: [str; 24] = [
+    "meeting", "budget", "invoice", "river", "copper", "window", "ticket", "garden", "museum", "signal", "harbor", "pencil",
+    "lantern", "marble", "saddle", "violin", "walnut", "yellow", "anchor", "basket", "candle", "dragon", "engine", "falcon",
+]
+
+priv struct Rolls { state: u64 }
+
+@overflow(wrap)
+priv fn Rolls.next(mut r: Rolls, sides: u64) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    (r.state >> 33) % sides
+}
+
+/// The `i`th made-up copy.
+priv fn copy_at(i: u64) -> NewClip {
+    let r = Rolls { state: i * 2_654_435_761 + 99 }
+    if i % 25 == 24 {
+        let thumb: Vec<u8> = std.Vec.filled(76 * 57 * 4, 200u8)
+        return NewClip { kind: .Image, text: "Screenshot $i", picture: "picture-$i", width: 1024, height: 768, bytes: 40_000, thumb, thumb_w: 76, thumb_h: 57, app: "com.example.shots", app_name: "Shots" }
+    }
+    let a = WORDS[r.next(24)]
+    let b = WORDS[r.next(24)]
+    let text = match r.next(10) {
+        0 => "https://$a.example.com/$b/$i"
+        1 => "#${100_000 + i}"
+        2 => "/Users/shared/$a/$b-$i.txt"
+        3 => "const $a = $b($i);"
+        _ => prose(mut r, i)
+    }
+    NewClip { kind: .Text, text: move text, app: "com.example.browser", app_name: "Browser" }
+}
+
+priv fn prose(mut r: Rolls, i: u64) -> str {
+    let out = "Note $i"
+    let most = if i % 50 == 0 { 30_000 } else { 20 + r.next(400) }
+    while out.len() < most {
+        out.push(" ")
+        out.push(WORDS[r.next(24)])
+    }
+    out
+}
+
+pub fn fill_clips(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let h = History.open(folder, ClipLimits {}, CLOCK)?
+    defer (move h).close()
+    for i in 0..COPIES { let _ = h.add([copy_at(i)], CLOCK + i * STEP)? }
+    for i in [100u64, 2000, 4000] { h.toggle_pin(i, CLOCK + COPIES * STEP + i)? }
+    "copies=${h.clips.len()} stored=${h.stored}\n"
+}
+
+/// What the window shows for `query`: how many there are, and the first rows' titles.
+priv fn shown(h: History, query: str) -> (u64, u64) {
+    let list = h.list(query, .None)
+    let title_bytes: u64 = 0
+    for i in 0..std.num.min(list.len(), FIRST_PAGE) { title_bytes += h.title(h.clips[list[i].to_u64()]).len() }
+    (list.len(), title_bytes)
+}
+
+pub fn dump_clips(folder: str, queries: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let h = History.open(folder, ClipLimits {}, CLOCK + COPIES * STEP)?
+    defer (move h).close()
+    let out = ""
+    for q in queries {
+        for i in h.list(q, .None) {
+            let c = h.clips[i.to_u64()]
+            out.push("$q\t${std.hash.crc32(h.text_bytes(c))}\t${h.app_name(c)}\n")
+        }
+    }
+    out
+}
+
+pub fn bench_clips(folder: str, queries: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadHistory } {
+    let start = std.sys.Clock.now()
+    let h = History.open(folder, ClipLimits {}, CLOCK + COPIES * STEP)?
+    defer (move h).close()
+    let out = "open_ms=${ms(std.sys.Clock.now() - start)}\n"
+    for q in queries {
+        let took: Vec<u64> = []
+        let hits: u64 = 0
+        for _ in 0..ROUNDS {
+            let a = std.sys.Clock.now()
+            hits = shown(h, q).0
+            took.push(std.sys.Clock.now() - a)
+        }
+        took.sort()
+        out.push("query=$q hits=$hits p50_ms=${ms(took[ROUNDS / 2])} max_ms=${ms(took[ROUNDS - 1])}\n")
+    }
+    let took: Vec<u64> = []
+    for i in 0..200 {
+        let c: Vec<NewClip> = [NewClip { kind: .Text, text: "Another note $i", app: "com.example.browser", app_name: "Browser" }]
+        let a = std.sys.Clock.now()
+        let _ = h.add(c, CLOCK + (COPIES + 10 + i) * STEP)?
+        took.push(std.sys.Clock.now() - a)
+    }
+    took.sort()
+    out.push("add p50_ms=${ms(took[100])} max_ms=${ms(took[199])}\n")
+    out
+}
+
+/// A few made-up copies for a picture of the window.
+pub fn demo_clips(folder: str, now: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let h = History.open(folder, ClipLimits {}, now)?
+    defer (move h).close()
+    let minute: u64 = 60_000_000_000
+    let sky: Vec<u8> = []
+    for y in 0..48 { for x in 0..76 { for c in [(230 - y * 3).to_u8(), (90 + x).to_u8(), (120 + y * 2).to_u8(), 255u8] { sky.push(c) } } }
+    let copies = [
+        (2000u64, NewClip { kind: .Text, text: "Office Wi-Fi is on the second floor, next to the kitchen.", app_name: "Notes" })
+        (190, NewClip { kind: .File, text: "/Users/shared/Budget 2027.xlsx", app_name: "Finder" })
+        (95, NewClip { kind: .Text, text: "const index = try FileIndex.open(gpa, path);", app_name: "Zed" })
+        (44, NewClip { kind: .Image, text: "Screenshot", app_name: "Screenshot", picture: "demo", width: 1520, height: 960, bytes: 482_000, thumb: sky, thumb_w: 76, thumb_h: 48 })
+        (31, NewClip { kind: .Text, text: "#ff453a", app_name: "Figma" })
+        (12, NewClip { kind: .Text, text: "https://www.example.com/articles/fast-lists?ref=home", app_name: "Safari" })
+        (3, NewClip { kind: .Text, text: "Thursday plan\n\n1. Walk through the new clipboard with everyone at 10.\n2. Pick the three slowest screens and write down their numbers.\n3. Lunch at the noodle place, table for six.\n\nBring the drawings from last week. They are in the blue folder by the window.", app_name: "Notes" })
+    ]
+    for (ago, c) in copies { let _ = h.add([c.clone()], now - ago * minute)? }
+    h.toggle_pin(0, now)?
+    "copies=${h.clips.len()}\n"
+}

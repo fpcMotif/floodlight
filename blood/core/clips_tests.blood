@@ -1,0 +1,303 @@
+/// Puts clipboard history through crashes and damage, and compares it with the plain definition of
+/// what it should hold. Every text here is made up.
+namespace bloodlight
+
+const HOUR: u64 = 3_600_000_000_000
+const START: u64 = 1_800_000_000_000_000_000
+
+priv fn text_clip(t: str) -> NewClip { NewClip { kind: .Text, text: t.clone(), app: "com.example.notes", app_name: "Notes" } }
+
+priv fn image_clip(name: str, picture: str, bytes: u64) -> NewClip {
+    NewClip { kind: .Image, text: name.clone(), picture: picture.clone(), width: 1024, height: 768, bytes, thumb: std.Vec.filled(4 * 3 * 4, 9u8), thumb_w: 4, thumb_h: 3 }
+}
+
+priv fn texts(h: History, query: str) -> str {
+    let out: Vec<str> = []
+    for i in h.list(query, .None) { out.push(h.text(h.clips[i.to_u64()])) }
+    std.text.join(out, "|")
+}
+
+priv fn open(now: u64) -> History needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } { History.open("/h", ClipLimits {}, now)? }
+
+test "text is sorted into the same kinds as floodlight's" {
+    let is_look = [
+        ("hello there", Look.Plain, ""),
+        ("https://www.example.com/a?b#c", Look.Link, "example.com"),
+        (" http://me@site.org:80/x \n", Look.Link, "site.org"),
+        ("https://two words", Look.Plain, ""),
+        ("https://", Look.Plain, ""),
+        ("#3478F6", Look.Color, "#3478f6"),
+        ("#abc", Look.Color, "#aabbcc"),
+        ("#11223344", Look.Color, "#11223344"),
+        ("#12345", Look.Plain, ""),
+        ("#ggg", Look.Plain, ""),
+        ("{\"a\": [1, 2]}", Look.Code, "JSON"),
+        ("{not json}", Look.Plain, ""),
+        ("const x = 1", Look.Code, "Code"),
+        ("<p>hi</p>", Look.Code, "HTML"),
+        ("/Users/shared/a b.txt", Look.Path, "/Users/shared/a b.txt"),
+        ("file:///tmp/x", Look.Path, "/tmp/x"),
+        ("/one\n/two", Look.Plain, ""),
+        ("", Look.Plain, ""),
+    ]
+    for (text, look, fact) in is_look { assert look_at(text) == (look, fact.clone()) }
+    assert rgba_of("#3478f6") == [52u8, 120, 246, 255]
+    assert is_secret_keeper("com.1Password.mac", "")
+    assert !is_secret_keeper("com.example.notes", "Notes")
+}
+
+test "finding ignores case and agrees with looking at every place" {
+    let d = Dice { state: 88172645463325252 }
+    for _ in 0..4000 {
+        let hay: Vec<u8> = []
+        for _ in 0..d.roll(70) { hay.push([65u8, 97, 98, 66, 32, 49][d.roll(6)]) }
+        let low: Vec<u8> = []
+        for _ in 0..d.roll(5) { low.push([97u8, 98, 32, 49][d.roll(4)]) }
+        let plain = false
+        for at in 0..hay.len() + 1 {
+            if at + low.len() > hay.len() { break }
+            let same = true
+            for i in 0..low.len() { if lower(hay[at + i]) != low[i] { same = false } }
+            if same { plain = true }
+        }
+        assert has_fold(hay, low) == plain
+    }
+}
+
+/// Makes a history of every kind of copy, and answers how many bytes it says it holds.
+priv fn fill() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let h = open(START)?
+    defer (move h).close()
+    assert h.add([text_clip("one")], START)?
+    assert h.add([text_clip("two")], START + 1)?
+    assert !h.add([text_clip("two")], START + 2)?
+    assert h.add([NewClip { kind: .File, text: "/a/first.txt" }, NewClip { kind: .File, text: "/a/second.txt" }], START + 3)?
+    assert h.add([image_clip("Screenshot", "abc", 500)], START + 4)?
+    assert !h.add([image_clip("Screenshot", "abc", 500)], START + 5)?
+    assert !h.add([text_clip(std.text.from_utf8_lossy(std.Vec.filled(MAX_TEXT + 1, 120u8)))], START + 6)?
+    assert texts(h, "") == "Screenshot|/a/first.txt|/a/second.txt|two|one"
+    h.toggle_pin(1, START + 7)?
+    h.toggle_pin(0, START + 8)?
+    h.stored
+}
+
+test "copies come back after closing, pinned first and then newest first" {
+    provide { std.sys.MemFs } {
+        let stored = fill()?
+        let h = open(START + 9)?
+        defer (move h).close()
+        assert h.stored == stored && h.damaged == 0
+        assert stored == 3 + 3 + 12 + 13 + 10 + 48 + 500
+        assert texts(h, "") == "two|one|Screenshot|/a/first.txt|/a/second.txt"
+        h.toggle_pin(1, START + 9)?
+        assert texts(h, "") == "one|Screenshot|/a/first.txt|/a/second.txt|two"
+        assert texts(h, " TXT ") == "/a/first.txt|/a/second.txt"
+        assert texts(h, "1024×768") == "Screenshot"
+        assert h.list("", .Some(.Image)).len() == 1
+        let c = h.clips[1]
+        assert h.app(c) == "com.example.notes" && h.app_name(c) == "Notes"
+        assert h.thumb_size(h.clips[h.clips.len() - 1]) == (4, 3)
+    }
+}
+
+test "a second Bloodlight does not touch the history" {
+    provide { std.sys.Host } {
+        let folder = std.path.join(std.sys.temp_dir(), "bloodlight-lock-${std.sys.Clock.now()}")
+        defer std.sys.Fs.remove_tree(folder) catch { _ => {} }
+        let h = History.open(folder, ClipLimits {}, START)?
+        defer (move h).close()
+        let refused = try { (History.open(folder, ClipLimits {}, START)?).close(); false } catch { BadHistory.InUse => true, _ => false }
+        assert refused
+    }
+}
+
+/// A history file with a few copies of each kind and a pin, and what it lists.
+priv fn sample() -> (Vec<u8>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let all = fill_sample()?
+    (std.sys.Fs.read("/h/history.clips")?, all)
+}
+
+priv fn fill_sample() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
+    let h = open(START)?
+    defer (move h).close()
+    for i in 0..6 { let _ = h.add([text_clip("copy number $i")], START + i)? }
+    let _ = h.add([image_clip("Picture", "p", 10)], START + 10)?
+    h.toggle_pin(2, START + 11)?
+    let _ = h.add([text_clip("the last one")], START + 12)?
+    let all: Vec<str> = []
+    for c in h.clips { all.push(h.text(c)) }
+    all
+}
+
+test "cutting the file anywhere loses only what was being written" {
+    provide { std.sys.MemFs } {
+        let (bytes, all) = sample()?
+        for cut in 0..bytes.len() + 1 {
+            std.sys.Fs.write("/h/history.clips", bytes[0..cut].to_vec())?
+            let n: u64 = 0
+            {
+                let h = open(START + 20)?
+                defer (move h).close()
+                // What is there is a run from the start, in order, and nothing made up.
+                assert h.clips.len() <= all.len()
+                for i in 0..h.clips.len() { assert h.text(h.clips[i]) == all[i] }
+                assert h.damaged == 0
+                // It still takes new copies, and they last.
+                assert h.add([text_clip("after the crash")], START + 21)?
+                n = h.clips.len()
+            }
+            let h = open(START + 22)?
+            defer (move h).close()
+            assert h.clips.len() == n
+        }
+    }
+}
+
+test "a damaged spot costs the copies it touches and no others" {
+    provide { std.sys.MemFs } {
+        let (bytes, all) = sample()?
+        for at in 0..bytes.len() {
+            let bad = bytes.clone()
+            bad[at] = bad[at] ^ 0x41
+            std.sys.Fs.write("/h/history.clips", bad)?
+            let h = open(START + 20)?
+            defer (move h).close()
+            // One record at most: a copy, or the pin.
+            assert h.clips.len() + 1 >= all.len()
+            for c in h.clips { assert all.contains(h.text(c)) }
+        }
+    }
+}
+
+test "a file with nothing readable in it is put aside, not lost" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/history.clips", std.Vec.filled(1000, 7u8))?
+        let h = open(START)?
+        defer (move h).close()
+        assert h.clips.is_empty()
+        assert h.add([text_clip("fresh")], START)?
+        assert std.sys.Fs.read("/h/history.clips.damaged-1800000000")?.len() == 1000
+    }
+}
+
+test "forgetting a copy wipes its text from the file at once" {
+    provide { std.sys.MemFs } {
+        {
+            let h = open(START)?
+            defer (move h).close()
+            let _ = h.add([text_clip("not a real password")], START)?
+            let _ = h.add([text_clip("kept")], START + 1)?
+            h.remove_at(0)?
+            assert !has_fold(std.sys.Fs.read("/h/history.clips")?, std.bytes.of_str("real"))
+        }
+        let h = open(START + 2)?
+        defer (move h).close()
+        assert texts(h, "") == "kept" && h.damaged == 0
+    }
+}
+
+test "limits drop pictures first, then the oldest, and never a pinned copy or the newest" {
+    provide { std.sys.MemFs } {
+        let h = History.open("/h", ClipLimits { clips: 3, bytes: 2000 }, START)?
+        defer (move h).close()
+        for i in 0..5 { let _ = h.add([text_clip("t$i")], START + i)? }
+        assert texts(h, "") == "t4|t3|t2"
+        h.toggle_pin(0, START + 5)?
+        std.sys.Fs.write("/h/pictures/a.png", [1u8])?
+        let _ = h.add([image_clip("A", "a", 1000)], START + 6)?
+        assert texts(h, "") == "t2|A|t4|t3"
+        let _ = h.add([image_clip("B", "b", 1500)], START + 7)?
+        assert texts(h, "") == "t2|B|t4|t3" || texts(h, "") == "t2|B|t4"
+        assert !std.sys.Fs.exists("/h/pictures/a.png")?
+        let _ = h.add([image_clip("C", "c", 9000)], START + 8)?
+        assert texts(h, "") == "t2|C"
+    }
+}
+
+test "copies older than 30 days go, and stray pictures with them" {
+    provide { std.sys.MemFs } {
+        {
+            let h = open(START)?
+            defer (move h).close()
+            let _ = h.add([text_clip("old")], START)?
+            let _ = h.add([text_clip("old and pinned")], START + 1)?
+            let _ = h.add([image_clip("Now", "now", 5)], START + 24 * 29 * HOUR)?
+            h.toggle_pin(1, START + 2)?
+        }
+        std.sys.Fs.write("/h/pictures/now.png", [1u8])?
+        std.sys.Fs.write("/h/pictures/stray.png", [1u8])?
+        let h = open(START + 24 * 31 * HOUR)?
+        defer (move h).close()
+        assert texts(h, "") == "old and pinned|Now"
+        assert std.sys.Fs.exists("/h/pictures/now.png")? && !std.sys.Fs.exists("/h/pictures/stray.png")?
+    }
+}
+
+test "anything done in any order matches a plain list, also after tidying and opening again" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let d = Dice { state: seed * 7919 + 88172645463325252 }
+        // Oldest first.
+        let plain: Vec<Plain> = []
+        let now = START
+        let tidied: u64 = 0
+        for _ in 0..12 {
+            let h = History.open("/h", ClipLimits { clips: 40, bytes: 400_000, waste: 50_000 }, now)?
+            defer (move h).close()
+            assert h.damaged == 0 && h.clips.len() == plain.len()
+            for i in 0..plain.len() { assert h.text(h.clips[i]) == plain[i].text && h.clips[i].pinned == plain[i].pinned }
+            for step in 0..60 {
+                now += 1000
+                let n = plain.len()
+                let what = d.roll(10)
+                if what == 0 && n > 0 {
+                    let i = d.roll(n)
+                    h.remove_at(i)?
+                    let _ = plain.try_remove(i)
+                } else if what == 1 && n > 0 {
+                    let i = d.roll(n)
+                    h.toggle_pin(i, now)?
+                    plain[i].pinned = if plain[i].pinned == 0 { now } else { 0 }
+                } else if what > 1 {
+                    let text = std.text.repeat("${step % 3} ab ", 1 + d.roll(if what > 6 { 3000 } else { 2 }))
+                    let added = h.add([text_clip(text)], now)?
+                    assert added == !repeats(plain, text)
+                    if added {
+                        plain.push(Plain { text, pinned: 0 })
+                        drop_extra(mut plain)
+                    }
+                }
+                assert h.clips.len() == plain.len()
+            }
+            if h.tidy()? { tidied += 1 }
+        }
+        assert tidied > 0
+    }
+}
+
+priv struct Plain { text: str, pinned: u64 }
+
+priv fn repeats(plain: Vec<Plain>, text: str) -> bool {
+    let newest: Option<str> = .None
+    for p in plain { if p.pinned == 0 { newest = .Some(p.text.clone()) } }
+    if newest is .None && !plain.is_empty() { newest = .Some(plain[plain.len() - 1].text.clone()) }
+    newest == .Some(text.clone())
+}
+
+priv fn drop_extra(mut plain: Vec<Plain>) {
+    while true {
+        let loose: u64 = 0
+        let bytes: u64 = 0
+        let first: Option<u64> = .None
+        for i in 0..plain.len() {
+            bytes += plain[i].text.len()
+            if plain[i].pinned == 0 {
+                loose += 1
+                if first is .None && i + 1 < plain.len() { first = .Some(i) }
+            }
+        }
+        if loose <= 40 && bytes <= 400_000 { return }
+        let .Some(i) = first else { return }
+        let _ = plain.try_remove(i)
+    }
+}

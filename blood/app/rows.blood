@@ -1,0 +1,125 @@
+/// The rows under the search field: apps and files ranked together, then a way out to the web.
+namespace bloodlight.app
+
+@derive(Copy, Eq, Show) pub enum Kind { App, File, Folder, Web }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub kind: Kind
+    pub title: str
+    /// Where it is: a path below the home folder, an app's folder, or a site.
+    pub note: str
+    /// What to open: an absolute path or a web address.
+    pub target: str
+    pub score: i32
+    /// A file's size, and when the file or folder last changed, once `changed` is not 0.
+    pub size: u64 = 0
+    pub changed: i64 = 0
+    /// The disk was asked for them.
+    pub read: bool = false
+}
+
+@derive(Eq, Show)
+pub struct App { pub name: str, pub folder: str, pub path: str }
+
+pub const MAX_ROWS: u64 = 80
+/// More than fit, because parts of an app bundle are dropped from them.
+pub const FILE_HITS: u64 = 160
+const APP_BONUS: i32 = 60
+const APP_PREFIX_BONUS: i32 = 80
+const GOOGLE: str = "https://www.google.com/search?q="
+
+/// Every app in the folders macOS keeps them in.
+pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
+    let out: Vec<App> = []
+    for folder in folders {
+        let entries = try { std.sys.Fs.list(folder)? } catch { _ => { continue } }
+        for e in entries {
+            if !e.name.ends_with(".app") || e.name.starts_with(".") { continue }
+            let name = e.name[0..e.name.len() - 4].clone()
+            out.push(App { name: move name, folder: folder.clone(), path: std.path.join(folder, e.name) })
+        }
+    }
+    out
+}
+
+priv fn score_app(a: App, q: bloodlight.Query, text: str) -> Option<i32> {
+    let name = std.bytes.of_str(a.name)
+    let total: i32 = 0
+    for t in q.terms {
+        let .Some(s) = bloodlight.score(name, t.text, 0) else { return .None }
+        total += s
+    }
+    let word: Vec<u8> = []
+    for c in std.bytes.of_str(text) { word.push(bloodlight.lower(c)) }
+    .Some(total + APP_BONUS + (if bloodlight.starts_with_fold(name, word) { APP_PREFIX_BONUS } else { 0 }))
+}
+
+/// The rows for `text`, best first. `files` is absent until the first scan is done.
+pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
+    let words = text.trim()
+    if words.is_empty() { return [] }
+    let q = bloodlight.Query.parse(words)
+    let out: Vec<Row> = []
+    let room = MAX_ROWS - 1
+    if link_in(words) is .Some(url) {
+        out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 })
+        room -= 1
+    }
+    let rows: Vec<Row> = []
+    for a in apps {
+        if score_app(a, q, words) is .Some(s) {
+            rows.push(Row { kind: .App, title: a.name.clone(), note: a.folder.clone(), target: a.path.clone(), score: s })
+        }
+    }
+    if files is .Some(v) {
+        let root = v.root_text()
+        let n: u64 = 0
+        for hit in bloodlight.search(v, words, FILE_HITS) {
+            if n == MAX_ROWS { break }
+            let id = hit.id.to_u64()
+            let .Some(path) = v.path(id) else { continue }
+            // Apps are listed above, and nobody looks for what is inside one.
+            if path.ends_with(".app") || path.contains(".app/") { continue }
+            let title = std.text.from_utf8_lossy(v.name(id))
+            rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: std.path.join(root, path), note: move path, score: hit.score })
+            n += 1
+        }
+    }
+    rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
+        if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+        else if a.title.len() != b.title.len() { if a.title.len() < b.title.len() { .Less } else { .Greater } }
+        else { .Equal }
+    })
+    rows.truncate(room)
+    for r in move rows { out.push(move r) }
+    out.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
+    out
+}
+
+/// The address in `text`, when it is one: a web address, or a name that ends like a site's.
+pub fn link_in(text: str) -> Option<str> {
+    if text.contains(" ") { return .None }
+    if text.starts_with("https://") || text.starts_with("http://") { return .Some(text.clone()) }
+    let end_of_host = text.find("/") ?? text.len()
+    let host = text[0..end_of_host]
+    for end in [".com", ".org", ".net", ".io", ".dev", ".app", ".ai", ".co", ".me", ".edu", ".gov"] {
+        // `Notes.app` is an app, not a site.
+        if host.len() > end.len() && host.ends_with(end) && (end != ".app" || text.contains("/")) { return .Some("https://$text") }
+    }
+    .None
+}
+
+pub fn search_address(text: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let out = std.bytes.of_str(GOOGLE)
+    for c in std.bytes.of_str(text) {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain { out.push(c) } else {
+            out.push('%')
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
