@@ -150,10 +150,34 @@ pub const Builder = struct {
         return @intCast(b.parent.items.len);
     }
 
-    pub fn add(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
+    /// Pre-allocates all 8 backing arrays so steady-state rebuilds avoid
+    /// reallocation churn when entry and name counts stay within capacity.
+    pub fn reserve(b: *Builder, entries: usize, names_bytes: usize) !void {
         assert(b.path_mask.items.len == b.parent.items.len);
+        try b.path_mask.ensureTotalCapacity(b.gpa, entries);
+        try b.name_mask.ensureTotalCapacity(b.gpa, entries);
+        try b.parent.ensureTotalCapacity(b.gpa, entries);
+        try b.name_off.ensureTotalCapacity(b.gpa, entries);
+        try b.name_len.ensureTotalCapacity(b.gpa, entries);
+        try b.flags.ensureTotalCapacity(b.gpa, entries);
+        try b.depth.ensureTotalCapacity(b.gpa, entries);
+        try b.names.ensureTotalCapacity(b.gpa, names_bytes);
+        assert(b.parent.capacity >= entries);
+        assert(b.names.capacity >= names_bytes);
+    }
+
+    pub fn add(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
         if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
         if (std.mem.indexOfScalar(u8, entry_name, '/') != null) return error.InvalidName;
+        return b.addScanned(parent, entry_name, flags);
+    }
+
+    /// Internal fast path for kernel-returned directory entry names that cannot
+    /// contain '/'. External callers and tests should use `add`.
+    pub fn addScanned(b: *Builder, parent: u32, entry_name: []const u8, flags: Flags) !u32 {
+        assert(b.path_mask.items.len == b.parent.items.len);
+        assert(std.mem.indexOfScalar(u8, entry_name, '/') == null);
+        if (entry_name.len > std.math.maxInt(u16)) return error.NameTooLong;
         if (entry_name.len > std.math.maxInt(u32) - b.names.items.len) return error.IndexTooLarge;
         const id = b.count();
         if (id == no_parent) return error.IndexTooLarge;
@@ -171,6 +195,78 @@ pub const Builder = struct {
         try b.names.appendSlice(b.gpa, entry_name);
         assert(b.count() == id + 1);
         return id;
+    }
+
+    /// Bulk-merges entries `[start..end)` from `src` under `dest_parent`,
+    /// remapping `parent`, `name_off`, `path_mask`, and `depth` in place while
+    /// preserving parent-first ordering and subtree scan-order locality.
+    pub fn appendSubtree(
+        b: *Builder,
+        dest_parent: u32,
+        src: *const Builder,
+        start: u32,
+        end: u32,
+    ) !void {
+        assert(b.path_mask.items.len == b.parent.items.len);
+        assert(src.path_mask.items.len == src.parent.items.len);
+        assert(start <= end);
+        assert(end <= src.count());
+        if (start == end) return;
+
+        const dest_base = b.count();
+        if (dest_parent != no_parent and dest_parent >= dest_base) return error.CorruptIndex;
+
+        const span_len: usize = end - start;
+        if (span_len > @as(usize, no_parent) - dest_base) return error.IndexTooLarge;
+
+        const src_names_start: usize = src.name_off.items[start];
+        const last = end - 1;
+        const src_names_end: usize = @as(usize, src.name_off.items[last]) + src.name_len.items[last];
+        assert(src_names_start <= src_names_end);
+        assert(src_names_end <= src.names.items.len);
+        const names_span = src.names.items[src_names_start..src_names_end];
+
+        const dest_names_base = b.names.items.len;
+        if (names_span.len > std.math.maxInt(u32) - dest_names_base) return error.IndexTooLarge;
+
+        try b.reserve(dest_base + span_len, dest_names_base + names_span.len);
+
+        const parent_mask: u32 = if (dest_parent == no_parent) 0 else b.path_mask.items[dest_parent];
+        const parent_depth: u8 = if (dest_parent == no_parent) 0 else b.depth.items[dest_parent];
+
+        const dst_path_mask = b.path_mask.addManyAsSliceAssumeCapacity(span_len);
+        for (dst_path_mask, src.path_mask.items[start..end]) |*dst, m| {
+            dst.* = m | parent_mask;
+        }
+
+        b.name_mask.appendSliceAssumeCapacity(src.name_mask.items[start..end]);
+
+        const dst_parent = b.parent.addManyAsSliceAssumeCapacity(span_len);
+        for (dst_parent, src.parent.items[start..end], 0..) |*dst, p, i| {
+            if (p == no_parent) {
+                dst.* = dest_parent;
+            } else {
+                assert(p >= start and p - start < i);
+                dst.* = dest_base + (p - start);
+            }
+        }
+
+        const dst_name_off = b.name_off.addManyAsSliceAssumeCapacity(span_len);
+        for (dst_name_off, src.name_off.items[start..end]) |*dst, o| {
+            assert(o >= src_names_start);
+            dst.* = @intCast(dest_names_base + (o - src_names_start));
+        }
+
+        b.name_len.appendSliceAssumeCapacity(src.name_len.items[start..end]);
+        b.flags.appendSliceAssumeCapacity(src.flags.items[start..end]);
+
+        const dst_depth = b.depth.addManyAsSliceAssumeCapacity(span_len);
+        for (dst_depth, src.depth.items[start..end]) |*dst, d| {
+            dst.* = parent_depth +| d;
+        }
+
+        b.names.appendSliceAssumeCapacity(names_span);
+        assert(b.count() == dest_base + span_len);
     }
 
     pub fn isDir(b: *const Builder, id: u32) bool {
@@ -643,4 +739,79 @@ test "inScanOrder keeps every path and writes each folder's children together" {
         runs += 1;
     }
     try t.expect(runs < after.count());
+}
+
+test "Builder.reserve pre-allocates all 8 arrays without reallocating within headroom" {
+    var b = Builder.init(t.allocator);
+    defer b.deinit();
+
+    try b.reserve(64, 1024);
+    try t.expectEqual(@as(u32, 0), b.count());
+    try t.expect(b.path_mask.capacity >= 64);
+    try t.expect(b.name_mask.capacity >= 64);
+    try t.expect(b.parent.capacity >= 64);
+    try t.expect(b.name_off.capacity >= 64);
+    try t.expect(b.name_len.capacity >= 64);
+    try t.expect(b.flags.capacity >= 64);
+    try t.expect(b.depth.capacity >= 64);
+    try t.expect(b.names.capacity >= 1024);
+
+    const parent_ptr = b.parent.items.ptr;
+    const names_ptr = b.names.items.ptr;
+    const dir = try b.addScanned(no_parent, "src", .{ .dir = true });
+    var name_buf: [32]u8 = undefined;
+    for (0..63) |i| {
+        const nm = try std.fmt.bufPrint(&name_buf, "file-{d}.zig", .{i});
+        _ = try b.addScanned(dir, nm, .{});
+    }
+    try t.expectEqual(@as(u32, 64), b.count());
+    try t.expectEqual(parent_ptr, b.parent.items.ptr);
+    try t.expectEqual(names_ptr, b.names.items.ptr);
+}
+
+test "Builder.add rejects slashes while addScanned and appendSubtree round-trip through .flix" {
+    var b = Builder.init(t.allocator);
+    defer b.deinit();
+    try b.setRoot("/tmp/root");
+    try t.expectError(error.InvalidName, b.add(no_parent, "bad/name", .{}));
+
+    const docs = try b.addScanned(no_parent, "Documents", .{ .dir = true });
+    const pics = try b.addScanned(no_parent, "Pictures", .{ .dir = true });
+
+    var worker = Builder.init(t.allocator);
+    defer worker.deinit();
+
+    // First span for Documents
+    const s0 = worker.count();
+    const tax = try worker.addScanned(no_parent, "tax", .{ .dir = true });
+    _ = try worker.addScanned(tax, "2025.pdf", .{});
+    const e0 = worker.count();
+
+    // Second span for Pictures in the same worker Builder
+    const s1 = worker.count();
+    _ = try worker.addScanned(no_parent, "beach.png", .{});
+    const e1 = worker.count();
+
+    try b.appendSubtree(docs, &worker, s0, e0);
+    try b.appendSubtree(pics, &worker, s1, e1);
+
+    try t.expectEqual(@as(u32, 5), b.count());
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try b.writeFile(tmp.dir.handle, "merged.flix");
+
+    var m = try Mapped.open(tmp.dir.handle, "merged.flix");
+    defer m.close();
+    try t.expectEqual(@as(u32, 5), m.view.count());
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("Documents", m.view.relativePath(0, &buf).?);
+    try t.expectEqualStrings("Pictures", m.view.relativePath(1, &buf).?);
+    try t.expectEqualStrings("Documents/tax", m.view.relativePath(2, &buf).?);
+    try t.expectEqualStrings("Documents/tax/2025.pdf", m.view.relativePath(3, &buf).?);
+    try t.expectEqualStrings("Pictures/beach.png", m.view.relativePath(4, &buf).?);
+    try t.expectEqual(@as(u8, 3), m.view.depth[3]);
+    try t.expectEqual(@as(u8, 2), m.view.depth[4]);
+    try t.expect(m.view.path_mask[3] & mask.of("doc") == mask.of("doc"));
+    try t.expect(m.view.path_mask[4] & mask.of("pic") == mask.of("pic"));
 }
