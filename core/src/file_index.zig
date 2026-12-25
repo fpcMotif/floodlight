@@ -26,17 +26,32 @@ pub const Notify = struct {
     ready: *const fn (ctx: ?*anyopaque, outcome: Outcome) void,
 };
 
+/// Optional pre-allocation hint for `writeIndex`.
+pub const CapacityHint = struct {
+    entries: usize = 0,
+    names_bytes: usize = 0,
+};
+
+fn withHeadroom(n: usize) usize {
+    if (n == 0) return 0;
+    return n +| @max(n / 8, 64);
+}
+
 /// Scans `root` and writes the index to `path`; returns the entry count.
 pub fn writeIndex(
     gpa: std.mem.Allocator,
     scanner: Scanner,
     root: []const u8,
     path: []const u8,
+    hint: CapacityHint,
 ) !u32 {
     assert(path.len > 0);
 
     var b = index.Builder.init(gpa);
     defer b.deinit();
+    if (hint.entries > 0 or hint.names_bytes > 0) {
+        try b.reserve(hint.entries, hint.names_bytes);
+    }
 
     try scanner.run(scanner.ctx, &b, root);
     try b.writeFile(sys.cwd, path);
@@ -54,6 +69,8 @@ pub const FileIndex = struct {
     ready: std.atomic.Value(?*index.Mapped) = .init(null),
     running: std.atomic.Value(bool) = .init(false),
     requested: std.atomic.Value(u32) = .init(0),
+    last_count: std.atomic.Value(u32) = .init(0),
+    last_names_len: std.atomic.Value(usize) = .init(0),
 
     /// Maps the last good index at `path` if one is there, and starts empty
     /// otherwise. Removes temp files a crashed build left beside it.
@@ -71,12 +88,17 @@ pub const FileIndex = struct {
         const owned_root = try gpa.dupe(u8, root);
         removeStaleTemps(gpa, path);
         assert(owned_path.len == path.len);
+        const current = index.Mapped.open(sys.cwd, path) catch null;
+        const initial_count: u32 = if (current) |m| m.view.count() else 0;
+        const initial_names_len: usize = if (current) |m| m.view.names.len else 0;
         return .{
             .gpa = gpa,
             .path = owned_path,
             .root = owned_root,
             .scanner = scanner,
-            .current = index.Mapped.open(sys.cwd, path) catch null,
+            .current = current,
+            .last_count = .init(initial_count),
+            .last_names_len = .init(initial_names_len),
         };
     }
 
@@ -135,6 +157,8 @@ pub const FileIndex = struct {
             return .{ .failed = e };
         };
         const count = mapped.view.count();
+        fi.last_count.store(count, .release);
+        fi.last_names_len.store(mapped.view.names.len, .release);
         if (fi.ready.swap(mapped, .acq_rel)) |stale| {
             stale.close();
             fi.gpa.destroy(stale);
@@ -143,7 +167,12 @@ pub const FileIndex = struct {
     }
 
     fn buildAndOpen(fi: *FileIndex) !index.Mapped {
-        _ = try writeIndex(fi.gpa, fi.scanner, fi.root, fi.path);
+        assert(fi.path.len > 0);
+        const hint: CapacityHint = .{
+            .entries = withHeadroom(fi.last_count.load(.acquire)),
+            .names_bytes = withHeadroom(fi.last_names_len.load(.acquire)),
+        };
+        _ = try writeIndex(fi.gpa, fi.scanner, fi.root, fi.path, hint);
         return index.Mapped.open(sys.cwd, fi.path);
     }
 };
@@ -394,4 +423,105 @@ test "open removes the temp files a crashed build left" {
     try t.expect(!f.exists("names.flix.tmp"));
     try t.expect(!f.exists("names.flix.4242.7.tmp"));
     try t.expect(f.exists("other.tmp"));
+}
+
+test "FileIndex seeds and updates atomic capacity hints without reallocating within headroom" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+
+    const CapProbe = struct {
+        entry_count: u32 = 128,
+        initial_parent_cap: usize = 0,
+        initial_names_cap: usize = 0,
+        reallocated: bool = false,
+
+        fn run(ctx: ?*anyopaque, b: *index.Builder, root: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.initial_parent_cap = b.parent.capacity;
+            self.initial_names_cap = b.names.capacity;
+            const before_parent_ptr = b.parent.items.ptr;
+            const before_names_ptr = b.names.items.ptr;
+            try b.setRoot(root);
+            var name_buf: [32]u8 = undefined;
+            for (0..self.entry_count) |i| {
+                const nm = try std.fmt.bufPrint(&name_buf, "entry-{d:0>4}.txt", .{i});
+                _ = try b.add(index.no_parent, nm, .{});
+            }
+            self.reallocated = (b.parent.items.ptr != before_parent_ptr) or
+                (b.names.items.ptr != before_names_ptr);
+        }
+
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+    };
+
+    var cap_probe: CapProbe = .{ .entry_count = 128 };
+    const scanner: Scanner = .{ .ctx = &cap_probe, .run = CapProbe.run };
+    const notify: Notify = .{ .ready = CapProbe.ready };
+
+    // First build starts with 0 capacity hints, then updates them.
+    {
+        var fi = try FileIndex.open(t.allocator, f.path, f.root, scanner);
+        defer fi.close();
+        try t.expectEqual(@as(u32, 0), fi.last_count.load(.acquire));
+        try t.expectEqual(@as(usize, 0), fi.last_names_len.load(.acquire));
+
+        fi.rebuild(notify);
+        try t.expectEqual(@as(usize, 0), cap_probe.initial_parent_cap);
+        try t.expectEqual(@as(u32, 128), fi.last_count.load(.acquire));
+        try t.expect(fi.last_names_len.load(.acquire) > 0);
+        try t.expect(fi.adopt());
+
+        // Second build on the same FileIndex gets reserved headroom and triggers zero reallocations.
+        fi.rebuild(notify);
+        try t.expect(cap_probe.initial_parent_cap >= 128);
+        try t.expect(cap_probe.initial_names_cap >= fi.last_names_len.load(.acquire));
+        try t.expect(!cap_probe.reallocated);
+    }
+
+    // Reopening from disk seeds hints immediately from the mapped index.
+    {
+        var fi = try FileIndex.open(t.allocator, f.path, f.root, scanner);
+        defer fi.close();
+        try t.expectEqual(@as(u32, 128), fi.last_count.load(.acquire));
+        try t.expect(fi.last_names_len.load(.acquire) > 0);
+
+        fi.rebuild(notify);
+        try t.expect(cap_probe.initial_parent_cap >= 128);
+        try t.expect(!cap_probe.reallocated);
+    }
+}
+
+test "concurrent rebuild and adopt preserve atomic hints without races" {
+    var f: Fixture = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    try f.tmp.dir.createDirPath(t.io, "a/b");
+    try f.tmp.dir.createDirPath(t.io, "c/d");
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "a/b/one.txt", .data = "" });
+    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "c/d/two.txt", .data = "" });
+
+    var fi = try FileIndex.open(t.allocator, f.path, f.root, .{});
+    defer fi.close();
+
+    const done = struct {
+        var flag: std.atomic.Value(bool) = .init(false);
+        fn ready(_: ?*anyopaque, _: Outcome) void {}
+        fn worker(idx: *FileIndex) void {
+            const notify: Notify = .{ .ready = ready };
+            for (0..6) |_| idx.rebuild(notify);
+            flag.store(true, .release);
+        }
+    };
+    done.flag.store(false, .release);
+    const th = try std.Thread.spawn(.{}, done.worker, .{&fi});
+    while (!done.flag.load(.acquire)) {
+        _ = fi.adopt();
+    }
+    th.join();
+    _ = fi.adopt();
+
+    try t.expect(fi.view() != null);
+    try t.expectEqual(fi.view().?.count(), fi.last_count.load(.acquire));
+    try t.expectEqual(fi.view().?.names.len, fi.last_names_len.load(.acquire));
 }

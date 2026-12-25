@@ -16,14 +16,18 @@ const index = @import("index.zig");
 const assert = std.debug.assert;
 
 pub const max_scan_depth: u16 = 64;
+pub const max_workers: u8 = 4;
 const max_batches_per_dir: u32 = 1_048_576;
 const max_walk_steps: u32 = std.math.maxInt(u32);
+const worker_stack_size = 256 * 1024;
 
 pub const Options = struct {
     /// Dotfiles and dot-directories: what Finder and Spotlight hide.
     skip_hidden: bool = true,
     /// Bound on recursion, and so on open descriptors.
     max_depth: u16 = 48,
+    /// Worker threads for parallel subtree walks; 0 picks automatically up to `max_workers`.
+    workers: u8 = 0,
 };
 
 /// Directory names never worth descending into for a launcher: generated,
@@ -60,6 +64,41 @@ const Frame = struct {
     end_id: u32,
 };
 
+fn resolveWorkers(opts: Options, child_dirs: usize) usize {
+    if (opts.workers == 1 or child_dirs <= 1) return 1;
+    const requested: usize = if (opts.workers == 0)
+        (std.Thread.getCpuCount() catch 1)
+    else
+        opts.workers;
+    const capped = @min(requested, @as(usize, max_workers));
+    const count = @max(1, @min(capped, child_dirs));
+    assert(count >= 1 and count <= max_workers);
+    return count;
+}
+
+const TaskResult = struct {
+    worker_idx: u8 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
+const Worker = struct {
+    builder: index.Builder,
+    buf: []align(8) u8,
+    err: ?anyerror = null,
+};
+
+const Shared = struct {
+    dest: *const index.Builder,
+    root_fd: posix.fd_t,
+    tasks: []const u32,
+    results: []TaskResult,
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    depth_limit: u16,
+    opts: Options,
+};
+
 fn walk(
     b: *index.Builder,
     root_fd: posix.fd_t,
@@ -73,8 +112,34 @@ fn walk(
     const last = b.count();
     if (depth_limit <= 1 or first == last) return;
 
+    var dir_count: usize = 0;
+    var id = first;
+    while (id < last) : (id += 1) {
+        if (b.isDir(id)) dir_count += 1;
+    }
+    if (dir_count == 0) return;
+
+    const worker_count = resolveWorkers(opts, dir_count);
+    if (worker_count <= 1) {
+        try walkFromFrames(b, root_fd, first, last, buf, depth_limit, opts);
+        return;
+    }
+    try walkParallel(b, root_fd, first, last, dir_count, worker_count, buf, depth_limit, opts);
+}
+
+fn walkFromFrames(
+    b: *index.Builder,
+    start_fd: posix.fd_t,
+    first: u32,
+    last: u32,
+    buf: []align(8) u8,
+    depth_limit: u16,
+    opts: Options,
+) !void {
+    assert(buf.len == buffer_len);
+    assert(depth_limit >= 1 and depth_limit <= max_scan_depth);
     var stack: [max_scan_depth]Frame = undefined;
-    stack[0] = .{ .fd = root_fd, .next_id = first, .end_id = last };
+    stack[0] = .{ .fd = start_fd, .next_id = first, .end_id = last };
     var top: u16 = 1;
     defer while (top > 1) {
         top -= 1;
@@ -108,6 +173,161 @@ fn walk(
         }
     }
     assert(top == 0);
+}
+
+fn walkParallel(
+    b: *index.Builder,
+    root_fd: posix.fd_t,
+    first: u32,
+    last: u32,
+    dir_count: usize,
+    worker_count: usize,
+    main_buf: []align(8) u8,
+    depth_limit: u16,
+    opts: Options,
+) !void {
+    assert(worker_count >= 2 and worker_count <= max_workers);
+    assert(dir_count >= worker_count);
+    assert(depth_limit > 1);
+
+    const tasks = try b.gpa.alloc(u32, dir_count);
+    defer b.gpa.free(tasks);
+    var ti: usize = 0;
+    var id = first;
+    while (id < last) : (id += 1) {
+        if (b.isDir(id)) {
+            tasks[ti] = id;
+            ti += 1;
+        }
+    }
+    assert(ti == dir_count);
+
+    const results = try b.gpa.alloc(TaskResult, dir_count);
+    defer b.gpa.free(results);
+    @memset(results, .{});
+
+    var workers: [max_workers]Worker = undefined;
+    var initialized: usize = 0;
+    defer for (0..initialized) |wi| {
+        workers[wi].builder.deinit();
+        if (wi > 0) b.gpa.free(workers[wi].buf);
+    };
+
+    const per_worker_entries = if (b.parent.capacity >= worker_count * 64)
+        b.parent.capacity / worker_count
+    else
+        0;
+    const per_worker_names = if (per_worker_entries > 0)
+        b.names.capacity / worker_count
+    else
+        0;
+
+    for (0..worker_count) |wi| {
+        const wbuf = if (wi == 0)
+            main_buf
+        else
+            try b.gpa.alignedAlloc(u8, .@"8", buffer_len);
+        workers[wi] = .{
+            .builder = index.Builder.init(b.gpa),
+            .buf = wbuf,
+        };
+        initialized = wi + 1;
+        if (per_worker_entries > 0) {
+            try workers[wi].builder.reserve(per_worker_entries, per_worker_names);
+        }
+    }
+
+    var shared: Shared = .{
+        .dest = b,
+        .root_fd = root_fd,
+        .tasks = tasks,
+        .results = results,
+        .depth_limit = depth_limit,
+        .opts = opts,
+    };
+
+    var handles: [max_workers]?std.Thread = @splat(null);
+    for (1..worker_count) |wi| {
+        handles[wi] = std.Thread.spawn(
+            .{ .stack_size = worker_stack_size },
+            workerMain,
+            .{ &shared, &workers[wi], @as(u8, @intCast(wi)) },
+        ) catch null;
+    }
+    workerMain(&shared, &workers[0], 0);
+    for (1..worker_count) |wi| {
+        if (handles[wi]) |h| h.join();
+    }
+
+    for (workers[0..worker_count]) |w| {
+        if (w.err) |e| return e;
+    }
+
+    var added_entries: usize = 0;
+    var added_names: usize = 0;
+    for (workers[0..worker_count]) |w| {
+        added_entries += w.builder.count();
+        added_names += w.builder.names.items.len;
+    }
+    if (added_entries > 0) {
+        try b.reserve(b.count() + added_entries, b.names.items.len + added_names);
+    }
+
+    for (tasks, results) |root_id, res| {
+        if (res.start == res.end) continue;
+        try b.appendSubtree(root_id, &workers[res.worker_idx].builder, res.start, res.end);
+    }
+}
+
+fn workerMain(shared: *Shared, w: *Worker, worker_idx: u8) void {
+    assert(w.buf.len == buffer_len);
+    assert(shared.depth_limit > 1);
+    const subtree_limit = shared.depth_limit - 1;
+    while (!shared.failed.load(.acquire)) {
+        const task_idx = shared.next.fetchAdd(1, .monotonic);
+        if (task_idx >= shared.tasks.len) break;
+        const root_id = shared.tasks[task_idx];
+        const start = w.builder.count();
+        walkChildDir(
+            &w.builder,
+            shared.root_fd,
+            shared.dest.name(root_id),
+            w.buf,
+            subtree_limit,
+            shared.opts,
+        ) catch |err| {
+            w.err = err;
+            shared.failed.store(true, .release);
+            return;
+        };
+        const end = w.builder.count();
+        shared.results[task_idx] = .{
+            .worker_idx = worker_idx,
+            .start = start,
+            .end = end,
+        };
+    }
+}
+
+fn walkChildDir(
+    b: *index.Builder,
+    root_fd: posix.fd_t,
+    dir_name: []const u8,
+    buf: []align(8) u8,
+    depth_limit: u16,
+    opts: Options,
+) !void {
+    assert(buf.len == buffer_len);
+    assert(depth_limit >= 1 and depth_limit < max_scan_depth);
+    const child_fd = sys.openat(root_fd, dir_name, .dir) catch return;
+    defer sys.close(child_fd);
+
+    const first = b.count();
+    try listing.drain(b, child_fd, index.no_parent, buf, opts);
+    const last = b.count();
+    if (first == last) return;
+
+    try walkFromFrames(b, child_fd, first, last, buf, depth_limit, opts);
 }
 
 fn keep(name: []const u8, is_dir: bool, opts: Options) bool {
@@ -158,7 +378,7 @@ const Linux = struct {
                 var flags: index.Flags = .{ .dir = dtype == DT_DIR };
                 if (dtype == DT_UNKNOWN) flags = statFlags(fd, name);
                 if (!keep(name, flags.dir, opts)) continue;
-                _ = try b.add(parent, name, flags);
+                _ = try b.addScanned(parent, name, flags);
             }
         }
     }
@@ -273,7 +493,7 @@ const Darwin = struct {
                 }
                 const flags: index.Flags = .{ .dir = objtype == VDIR };
                 if (!keep(name, flags.dir, opts)) continue;
-                _ = try b.add(parent, name, flags);
+                _ = try b.addScanned(parent, name, flags);
             }
         }
     }
@@ -317,4 +537,109 @@ test "walks, prunes, and skips hidden" {
     try t.expect(!found.contains("node_modules"));
     try t.expect(!found.contains(".git"));
     try t.expectEqual(@as(u32, 4), b.count());
+}
+
+test "parallel walk matches single-threaded walk across hidden, pruned, symlink, depth, and unreadable dirs" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(t.io, "alpha/nested/deep");
+    try tmp.dir.createDirPath(t.io, "beta/sub");
+    try tmp.dir.createDirPath(t.io, "gamma/one/two/three");
+    try tmp.dir.createDirPath(t.io, "delta");
+    try tmp.dir.createDirPath(t.io, "node_modules/pkg");
+    try tmp.dir.createDirPath(t.io, ".hidden/inside");
+    try tmp.dir.createDirPath(t.io, "unreadable/secret");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "alpha/a.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "alpha/nested/b.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "alpha/nested/deep/c.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "beta/.dotfile", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "beta/sub/d.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "gamma/one/two/three/leaf.txt", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "unreadable/secret/no.txt", .data = "" });
+    // Symlink loop back to parent dir: must be indexed as a plain entry and never walked.
+    try tmp.dir.symLink(t.io, "../alpha", "beta/loop", .{ .is_directory = true });
+
+    // Make `unreadable` mode 0o000 (restored in defer so cleanup always succeeds).
+    var unreadable_dir = try tmp.dir.openDir(t.io, "unreadable", .{ .iterate = true });
+    try unreadable_dir.setPermissions(t.io, .fromMode(0o000));
+    defer {
+        unreadable_dir.setPermissions(t.io, .fromMode(0o755)) catch {};
+        unreadable_dir.close(t.io);
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(t.io, &root_buf)];
+
+    const depths = [_]u16{ 1, 2, 3, 48 };
+    for (depths) |depth| {
+        var serial = index.Builder.init(t.allocator);
+        defer serial.deinit();
+        try scan(&serial, root, .{ .max_depth = depth, .workers = 1 });
+
+        var parallel = index.Builder.init(t.allocator);
+        defer parallel.deinit();
+        try scan(&parallel, root, .{ .max_depth = depth, .workers = 4 });
+
+        const sv = serial.view();
+        const pv = parallel.view();
+        try t.expectEqual(sv.count(), pv.count());
+
+        const Entry = struct {
+            path: []const u8,
+            dir: bool,
+            depth: u8,
+            path_mask: u32,
+            name_mask: u32,
+
+            fn lt(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        };
+
+        var s_entries = try t.allocator.alloc(Entry, sv.count());
+        defer {
+            for (s_entries) |e| t.allocator.free(e.path);
+            t.allocator.free(s_entries);
+        }
+        var p_entries = try t.allocator.alloc(Entry, pv.count());
+        defer {
+            for (p_entries) |e| t.allocator.free(e.path);
+            t.allocator.free(p_entries);
+        }
+
+        var pbuf: [512]u8 = undefined;
+        for (0..sv.count()) |i| {
+            const id: u32 = @intCast(i);
+            // Verify parent < id invariant on parallel output too.
+            const par = pv.parent[id];
+            try t.expect(par == index.no_parent or par < id);
+
+            s_entries[i] = .{
+                .path = try t.allocator.dupe(u8, sv.relativePath(id, &pbuf).?),
+                .dir = sv.flags[id].dir,
+                .depth = sv.depth[id],
+                .path_mask = sv.path_mask[id],
+                .name_mask = sv.name_mask[id],
+            };
+            p_entries[i] = .{
+                .path = try t.allocator.dupe(u8, pv.relativePath(id, &pbuf).?),
+                .dir = pv.flags[id].dir,
+                .depth = pv.depth[id],
+                .path_mask = pv.path_mask[id],
+                .name_mask = pv.name_mask[id],
+            };
+        }
+
+        std.sort.pdq(Entry, s_entries, {}, Entry.lt);
+        std.sort.pdq(Entry, p_entries, {}, Entry.lt);
+        for (s_entries, p_entries) |se, pe| {
+            try t.expectEqualStrings(se.path, pe.path);
+            try t.expectEqual(se.dir, pe.dir);
+            try t.expectEqual(se.depth, pe.depth);
+            try t.expectEqual(se.path_mask, pe.path_mask);
+            try t.expectEqual(se.name_mask, pe.name_mask);
+        }
+    }
 }

@@ -36,6 +36,7 @@ export fn ns_index_build(root: ?[*:0]const u8, out_path: ?[*:0]const u8) c_int {
         .{},
         std.mem.span(r),
         std.mem.span(o),
+        .{},
     ) catch |e| return errnoOf(e);
     return @intCast(@min(n, std.math.maxInt(c_int)));
 }
