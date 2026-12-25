@@ -351,8 +351,9 @@ inline fn settled(
     floor_state: *const FloorState,
 ) bool {
     assert(id < v.parent.len);
-    if (q.n != 1 or q.summarized != 0 or v.parent[id] == index.no_parent) return false;
-    const d = dirs.get(v, q.term(0), v.parent[id]) orelse return false;
+    const parent = v.parent[id];
+    if (q.n != 1 or q.summarized != 0 or parent == index.no_parent or parent >= v.parent.len) return false;
+    const d = dirs.get(v, q.term(0), parent) orelse return false;
     assert(d.reach <= q.lens[0]);
     const rest = q.rest_mask[d.reach];
     if (v.name_mask[id] & rest != rest) return true;
@@ -378,9 +379,10 @@ fn scoreOne(
     }
 
     const name = v.name(id);
+    const parent = v.parent[id];
     const dir: ?*const slash.State = if (q.summarized < max_terms and
-        v.parent[id] != index.no_parent and name.len <= slash.max_name)
-        dirs.get(v, q.term(q.summarized), v.parent[id])
+        parent != index.no_parent and parent < v.parent.len and name.len <= slash.max_name)
+        dirs.get(v, q.term(q.summarized), parent)
     else
         null;
     if (dir) |d| {
@@ -769,4 +771,28 @@ test "SIMD tightening and PathCache pruning match brute-force results identicall
         try t.expectEqual(nw, ng);
         for (got[0..ng], want[0..nw]) |a, c| try t.expectEqual(c, a);
     }
+}
+
+test "search handles out-of-range parent ids without panicking" {
+    const path_masks = [_]u32{0xffffffff};
+    const name_masks = [_]u32{0xffffffff};
+    const parents = [_]u32{1};
+    const offs = [_]u32{0};
+    const lens = [_]u16{1};
+    const fl = [_]index.Flags{.{}};
+    const depths = [_]u8{1};
+    const v: index.View = .{
+        .path_mask = &path_masks,
+        .name_mask = &name_masks,
+        .parent = &parents,
+        .name_off = &offs,
+        .name_len = &lens,
+        .flags = &fl,
+        .depth = &depths,
+        .names = "b",
+        .root = "",
+    };
+    var hits: [8]Hit = undefined;
+    try t.expectEqual(@as(usize, 0), search(&v, "a/b", &hits));
+    try t.expectEqual(@as(usize, 0), search(&v, "a/b b", &hits));
 }

@@ -247,7 +247,7 @@ pub const Memo = struct {
     }
 
     pub inline fn get(m: *Memo, v: *const index.View, term: []const u8, dir: u32) ?*const State {
-        assert(dir < v.parent.len);
+        if (dir >= v.parent.len) return null;
         assert(term.len <= max_len);
         if (m.lookups >= warmup and m.built > m.lookups) return null;
         m.lookups +|= 1;
@@ -338,4 +338,29 @@ test "directory summaries score a file exactly as its full path scores" {
         "a/b", "lib/x", "b/i", "a/", "/a", "/", "c/l/a", "ab/c.x", "b-/a", "x", "abc", "a//b",
     };
     for (terms) |term| try expectSame(&b, term);
+}
+
+test "Memo.get returns null for out-of-range parent ids" {
+    const path_masks = [_]u32{0xffffffff};
+    const name_masks = [_]u32{0xffffffff};
+    const parents = [_]u32{1};
+    const offs = [_]u32{0};
+    const lens = [_]u16{1};
+    const fl = [_]index.Flags{.{}};
+    const depths = [_]u8{1};
+    const v: index.View = .{
+        .path_mask = &path_masks,
+        .name_mask = &name_masks,
+        .parent = &parents,
+        .name_off = &offs,
+        .name_len = &lens,
+        .flags = &fl,
+        .depth = &depths,
+        .names = "b",
+        .root = "",
+    };
+    var memo: Memo = undefined;
+    memo.reset();
+    try t.expect(memo.get(&v, "a/b", v.parent[0]) == null);
+    try t.expect(memo.get(&v, "a/b", index.no_parent) == null);
 }
