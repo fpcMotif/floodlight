@@ -1,0 +1,15 @@
+id: sources-no-nslog
+valid:
+  - |
+    FloodlightLog.sourceSearch.error("Floodlight \(source, privacy: .public) failed: \(String(describing: error))")
+  - |
+    FloodlightLog.appDelegate.error("Floodlight could not register its global keyboard shortcut.")
+  # `NSLog` inside a string literal is text, not a call — the reason this rule
+  # is an AST match and not a grep.
+  - |
+    let note = "avoid NSLog(\"message\") in Sources"
+invalid:
+  - |
+    NSLog("Floodlight could not register its global keyboard shortcut.")
+  - |
+    NSLog("Floodlight %@ failed: %@", source, String(describing: error))

@@ -1,4 +1,6 @@
+import FloodlightEngine
 import Foundation
+import os
 import ServiceManagement
 
 @MainActor
@@ -37,7 +39,9 @@ final class LaunchAtLoginController {
         service: any LaunchAtLoginService = SMAppService.mainApp,
         defaults: UserDefaults = .standard,
         logError: @escaping (String) -> Void = { message in
-            NSLog("Floodlight could not enable launch at login: %@", message)
+            FloodlightLog.launchAtLogin.error(
+                "Floodlight could not enable launch at login: \(message)"
+            )
         }
     ) {
         self.service = service

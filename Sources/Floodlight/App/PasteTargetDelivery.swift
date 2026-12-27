@@ -1,7 +1,9 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import FloodlightEngine
 import Foundation
+import os
 
 /// The application the user will paste into once Floodlight dismisses, and
 /// the ⌘V that gets a Clipboard History entry there (#66).
@@ -89,7 +91,9 @@ final class PasteTargetDelivery {
         guard let application = NSRunningApplication(processIdentifier: target.processIdentifier),
               !application.isTerminated
         else {
-            NSLog("Floodlight could not paste: %@ is no longer running.", target.name)
+            FloodlightLog.pasteDelivery.warning(
+                "Floodlight could not paste: \(target.name) is no longer running."
+            )
             return
         }
 
@@ -98,16 +102,22 @@ final class PasteTargetDelivery {
             application.activate()
         }
         guard await waitUntilFrontmost(target) else {
-            NSLog("Floodlight could not paste: %@ did not come to the front.", target.name)
+            FloodlightLog.pasteDelivery.warning(
+                "Floodlight could not paste: \(target.name) did not come to the front."
+            )
             return
         }
         guard !IsSecureEventInputEnabled() else {
-            NSLog("Floodlight did not paste into %@: secure input is on.", target.name)
+            FloodlightLog.pasteDelivery.warning(
+                "Floodlight did not paste into \(target.name): secure input is on."
+            )
             return
         }
         try? await Task.sleep(for: .milliseconds(Self.keyWindowSettleMilliseconds))
         if !Self.postCommandV() {
-            NSLog("Floodlight could not synthesize ⌘V for %@.", target.name)
+            FloodlightLog.pasteDelivery.error(
+                "Floodlight could not synthesize ⌘V for \(target.name)."
+            )
         }
     }
 

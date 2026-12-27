@@ -1,6 +1,7 @@
 import AppKit
 import FloodlightEngine
 import Foundation
+import os
 
 extension NSPasteboard.PasteboardType {
     static let floodlightOwnWrite = NSPasteboard.PasteboardType("com.floodlight.own-write")
@@ -262,10 +263,8 @@ final class SelectedResultActionPerformer {
                 }
                 await trackSelection(item.id, url, query)
             } catch {
-                NSLog(
-                    "Floodlight could not open selected %@ result: %@",
-                    item.kind.rawValue,
-                    error.localizedDescription
+                FloodlightLog.resultActions.error(
+                    "Floodlight could not open selected \(item.kind.rawValue, privacy: .public) result: \(error.localizedDescription)"
                 )
             }
         }
@@ -287,6 +286,8 @@ final class SelectedResultActionPerformer {
     }
 
     private func logClipboardFailure(for item: SearchItem) {
-        NSLog("Floodlight could not copy selected %@ result.", item.kind.rawValue)
+        FloodlightLog.resultActions.error(
+            "Floodlight could not copy selected \(item.kind.rawValue, privacy: .public) result."
+        )
     }
 }
