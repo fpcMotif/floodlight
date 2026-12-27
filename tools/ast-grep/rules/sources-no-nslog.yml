@@ -1,0 +1,16 @@
+id: sources-no-nslog
+language: Swift
+severity: error
+message: >-
+  `NSLog` bypasses unified logging subsystems, log levels, and privacy
+  redaction — use a category on `FloodlightLog` instead.
+note: >-
+  Floodlight logs through `os.Logger` under `FloodlightLog.subsystem`
+  ("com.floodlight.app") so Console.app and `log stream` can filter by
+  subsystem and category while keeping user-sensitive values redacted by
+  default. Pick an existing logger on `FloodlightLog` or add a category in
+  `FloodlightLog.swift` (engine) or `FloodlightLog+App.swift` (shell).
+files:
+  - "Sources/**/*.swift"
+rule:
+  pattern: NSLog($$$ARGS)

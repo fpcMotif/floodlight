@@ -71,10 +71,7 @@ package final class ClipboardHistoryStore: @unchecked Sendable {
 
     private let stateLock: OSAllocatedUnfairLock<State>
 
-    private static let log = Logger(
-        subsystem: "com.floodlight.app",
-        category: "clipboard-history"
-    )
+    private static let log = FloodlightLog.clipboardHistory
 
     package static func inMemory() -> ClipboardHistoryStore {
         (try? ClipboardHistoryStore(databasePath: ":memory:")) ??

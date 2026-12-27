@@ -1,0 +1,16 @@
+id: sources-no-nslog
+snapshots:
+  ? |
+    NSLog("Floodlight %@ failed: %@", source, String(describing: error))
+  : labels:
+    - source: 'NSLog("Floodlight %@ failed: %@", source, String(describing: error))'
+      style: primary
+      start: 0
+      end: 68
+  ? |
+    NSLog("Floodlight could not register its global keyboard shortcut.")
+  : labels:
+    - source: NSLog("Floodlight could not register its global keyboard shortcut.")
+      style: primary
+      start: 0
+      end: 68

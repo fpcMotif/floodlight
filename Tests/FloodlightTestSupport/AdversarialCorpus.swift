@@ -70,7 +70,7 @@ package enum AdversarialCorpus {
         "javascript:alert(1)",
         "file:///etc/passwd",
         "data:text/html,<script>",
-        // Format strings — several call sites pass user text to NSLog.
+        // Format strings — verify logging and string handling treat percent specifiers literally.
         "%1$@ %2$@",
         "%%",
         // Path shapes.

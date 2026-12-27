@@ -1,5 +1,7 @@
 import Carbon
+import FloodlightEngine
 import Foundation
+import os
 
 struct GlobalHotKeyIdentifier: Equatable, Sendable {
     static let floodlightSignature: OSType = 0x464C_4954 // FLIT
@@ -328,7 +330,9 @@ final class GlobalHotKeyRegistration {
     }
 
     fileprivate static func log(_ error: GlobalHotKeyError) {
-        NSLog("Floodlight global hot-key failure: %@", String(describing: error))
+        FloodlightLog.globalHotKey.error(
+            "Floodlight global hot-key failure: \(String(describing: error), privacy: .public)"
+        )
     }
 }
 

@@ -1,6 +1,7 @@
 import FloodlightEngine
 import Foundation
 import Observation
+import os
 
 @MainActor
 @Observable
@@ -489,7 +490,9 @@ final class SearchCoordinator {
             do {
                 try await sourceSearch.rebuild()
             } catch {
-                NSLog("Floodlight index rebuild failed: %@", error.localizedDescription)
+                FloodlightLog.searchCoordinator.error(
+                    "Floodlight index rebuild failed: \(error.localizedDescription)"
+                )
             }
         }
     }
@@ -507,7 +510,9 @@ final class SearchCoordinator {
                 UserDefaults.standard.set(rootURL.path, forKey: "index-root")
                 await reresolvePathForCommittedScope()
             } catch {
-                NSLog("Floodlight search-scope update failed: %@", error.localizedDescription)
+                FloodlightLog.searchCoordinator.error(
+                    "Floodlight search-scope update failed: \(error.localizedDescription)"
+                )
             }
         }
     }

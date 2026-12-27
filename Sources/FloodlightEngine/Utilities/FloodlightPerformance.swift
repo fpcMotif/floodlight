@@ -3,7 +3,7 @@ import os
 
 package enum FloodlightPerformance {
     static let log = OSLog(
-        subsystem: "com.floodlight.app",
+        subsystem: FloodlightLog.subsystem,
         category: .pointsOfInterest
     )
 

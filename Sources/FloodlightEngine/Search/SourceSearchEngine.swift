@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package struct SearchSnapshot: Sendable, Equatable {
     package let candidates: [SearchItem]
@@ -447,7 +448,9 @@ package actor SourceSearchEngine: SourceSearching {
     }
 
     private nonisolated func log(_ error: any Error, source: String) {
-        NSLog("Floodlight %@ failed: %@", source, String(describing: error))
+        FloodlightLog.sourceSearch.error(
+            "Floodlight \(source, privacy: .public) failed: \(String(describing: error))"
+        )
     }
 
     private func merge(_ sources: [([SearchItem], Provenance)])

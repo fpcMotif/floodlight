@@ -1,5 +1,6 @@
 import AppKit
 import FloodlightEngine
+import os
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -126,11 +127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installGlobalHotKey() {
         let preferred = GlobalHotKeyAction.summonSearch.preferredShortcut()
         if globalHotKeyRegistration.start(.summonSearch, preferred: preferred) == nil {
-            NSLog("Floodlight could not register its global keyboard shortcut.")
+            FloodlightLog.appDelegate.error(
+                "Floodlight could not register its global keyboard shortcut."
+            )
         }
         let preferredClipboard = GlobalHotKeyAction.showClipboard.preferredShortcut()
         if globalHotKeyRegistration.start(.showClipboard, preferred: preferredClipboard) == nil {
-            NSLog("Floodlight could not register its clipboard keyboard shortcut.")
+            FloodlightLog.appDelegate.error(
+                "Floodlight could not register its clipboard keyboard shortcut."
+            )
         }
         refreshActiveShortcutDisplayNames()
     }
