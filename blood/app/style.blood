@@ -13,7 +13,6 @@ pub fn accent() -> ui.Color { ui.Color.srgb(10, 132, 255, 1.0) }
 pub fn ink() -> ui.Color { white(0.96) }
 pub fn muted() -> ui.Color { white(0.72) }
 pub fn faint() -> ui.Color { white(0.58) }
-pub fn warn() -> ui.Color { ui.Color.srgb(255, 179, 64, 1.0) }
 
 /// White at this strength over the glass. Blood keeps colours in linear light, and macOS lays the
 /// finished window over the glass in sRGB, which makes thin white far too bright. A darker grey evens that out.

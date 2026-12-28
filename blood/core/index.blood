@@ -168,7 +168,6 @@ pub fn Builder.new(root: str) -> Builder {
 }
 
 pub fn Builder.len(b: Builder) -> u64 { b.parent.len() }
-pub fn Builder.is_dir(b: Builder, id: u64) -> bool { b.flags[id] == 1 }
 
 /// Adds one entry and returns its id. A folder has to be added before what it holds.
 pub fn Builder.add(mut b: Builder, parent: u32, name: [u8], dir: bool) -> u32 fails { BadIndex } {

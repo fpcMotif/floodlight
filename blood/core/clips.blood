@@ -378,11 +378,6 @@ pub fn History.thumb_size(h: History, c: Clip) -> (u64, u64) {
 /// Where a picture named `name` is kept.
 pub fn History.picture_path(h: History, name: str) -> str { std.path.join(std.path.join(h.folder, PICTURES), "$name.png") }
 
-pub fn History.find(h: History, id: u64) -> Option<Clip> {
-    for c in h.clips { if c.id == id { return .Some(c) } }
-    .None
-}
-
 /// Places in `clips` that match `query`, pinned ones first by when they were pinned, then newest first.
 pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> {
     let low = lower_bytes(query.trim())
