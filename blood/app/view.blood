@@ -161,12 +161,13 @@ priv fn clips(s: State, mut v: ui.View<Msg>) {
         let at = list_at(s.top, s.clip_count)
         v.list("clips", ui.Box { w: .Fixed { pt: CLIPS_LIST }, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { clip_row(s, mut v, i) } }
         scrolls(mut v)
-        v.col("preview", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: v.style(pane(s.theme)), pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        let frame = v.style(ui.Style { border: .Some(hero.ink(s.theme.border)), border_w: s.theme.border_width, corners: .Squircle, radius: s.theme.radius * 2.0, clip_children: true })
+        hero.surface(mut v, "preview", s.theme, .Secondary, ui.Box { w: .Fill, h: .Fill, gap: GAP, style: frame, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
             v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if !s.preview.image.is_none() { v.image("picture", ui.Size { w: s.preview.image_w, h: s.preview.image_h }, s.preview.image) }
-                else { v.text_box("text", s.preview.text, .Fill, .Hug, v.style(words(12.5, ui.FACE_REGULAR, s.theme.foreground))) }
+                else { hero.text(mut v, "text", s.preview.text, s.theme, hero.Text { size: s.theme.font_xs, line_height: 17.0, width: .Fill }) }
             }
-            v.text_box("facts", s.preview.facts, .Fill, .Hug, v.style(words(11.5, ui.FACE_REGULAR, s.theme.muted)))
+            hero.text(mut v, "facts", s.preview.facts, s.theme, hero.Text { size: s.theme.font_xs, muted: true, width: .Fill })
         }
     }
 }
@@ -174,17 +175,14 @@ priv fn clips(s: State, mut v: ui.View<Msg>) {
 priv fn clip_row(s: State, mut v: ui.View<Msg>, i: u64) {
     let .Some(k) = s.clip(i) else { return }
     let r = s.clips[k]
-    let on = i == s.selected
-    let title = v.style(words(13.5, ui.FACE_MEDIUM, s.theme.foreground))
-    let small = v.style(words(11.5, ui.FACE_REGULAR, s.theme.muted))
-    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: ROW }, align: .Center, gap: 12.0, style: v.style(row_style(s.theme, on)), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: ROW }, align: .Center, gap: 12.0, style: v.style(row_style(s.theme, i == s.selected)), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         v.on_click(Msg.Choose { at: i })
         clip_icon(s.theme, r, mut v)
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-            v.text("title", ui.tokens.fit(r.title, 30, .Right), title)
-            v.text("note", ui.tokens.fit(r.note, 38, .Right), small)
+            hero.text(mut v, "title", ui.tokens.fit(r.title, 30, .Right), s.theme, hero.Text { face: ui.FACE_MEDIUM })
+            hero.text(mut v, "note", ui.tokens.fit(r.note, 38, .Right), s.theme, hero.Text { size: s.theme.font_xs, muted: true })
         }
-        if r.pinned { v.system_symbol("pin", "pin.fill", 16.0, 11.0, 0, .Color { color: hero.ink(s.theme.muted) }) }
+        if r.pinned { hero.hero_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
     }
 }
 
@@ -196,14 +194,13 @@ priv fn clip_icon(t: hero.theme.Theme, r: ClipRow, mut v: ui.View<Msg>) {
     }
     if r.look == .Color {
         let c = bloodlight.rgba_of(r.fact)
-        let swatch = v.style(ui.Style { bg: .Some(ui.Color.srgb(c[0], c[1], c[2], c[3].to_f32() / 255.0)), border: .Some(hero.ink(t.border)), border_w: 1.0, corners: .Squircle, radius: 8.0 })
-        v.col("icon", ui.Box { style: swatch, ..square }) { mut v => v.space() }
+        let packed = c[0].to_u32() << 24 | c[1].to_u32() << 16 | c[2].to_u32() << 8 | c[3].to_u32()
+        hero.color_swatch(mut v, "icon", hero.core.PickerColor.from_linear(hero.core.rgba32(packed)), ICON, t)
         return
     }
     if r.kind == .File || (r.look == .Path && r.fact.starts_with("/")) {
         v.icon("icon", r.fact, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} })
         return
     }
-    let symbol = match r.look { .Link => "link", .Code => "chevron.left.forwardslash.chevron.right", _ => if r.kind == .Image { "photo" } else { "doc.text" } }
-    v.system_symbol("icon", symbol, ICON, 17.0, 0, .Color { color: hero.ink(t.muted) })
+    symbol(mut v, match r.look { .Link => .Link, .Code => .CodeXml, _ => if r.kind == .Image { .Image } else { .FileText } }, t)
 }

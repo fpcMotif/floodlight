@@ -166,6 +166,18 @@ test "the wheel scrolls the rows and a click opens one" {
     assert s.action == .Open { target: "/h/docs/row 9" }
 }
 
+test "a click on a row's words opens that row, on both sides of the window" {
+    for clips_side in [false, true] {
+        let s = State {}
+        let w = if clips_side { shown_clips(mut s, 8) } else { shown(mut s, 8) }
+        let y = SIDE + FIELD + CHIP + GAP * 2.0 + ROW * 2.5
+        w.input_with(mut s, .Down { x: SIDE + 70.0, y }, draw, on)
+        w.input_with(mut s, .Up { x: SIDE + 70.0, y }, draw, on)
+        assert s.selected == 0 && !s.visible
+        assert s.action == if clips_side { Action.Use { id: 102, paste: true } } else { Action.Open { target: "/h/docs/row 2" } }
+    }
+}
+
 test "clicking a button does its work and leaves the caret in the field" {
     let s = State {}
     let w = shown(mut s, 8)

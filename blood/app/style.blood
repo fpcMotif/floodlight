@@ -66,8 +66,3 @@ pub fn field_glass(t: hero.theme.Theme) -> ui.Style {
 pub fn row_style(t: hero.theme.Theme, chosen: bool) -> ui.Style {
     ui.Style { hover_bg: if chosen { .None } else { .Some(hero.ink(t.surface_secondary)) }, corners: .Squircle, radius: t.field_radius }
 }
-
-/// A pane inside the window, such as a preview beside a list. It is quieter than a control.
-pub fn pane(t: hero.theme.Theme) -> ui.Style {
-    ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, corners: .Squircle, radius: 14.0, clip_children: true, pad: ui.Insets.xy(14.0, 12.0) }
-}
