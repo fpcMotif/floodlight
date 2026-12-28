@@ -37,8 +37,8 @@ pub fn white(alpha: f32) -> hero.core.RgbaColor {
 pub const SIDE: f32 = 16.0
 pub const GAP: f32 = 10.0
 pub const NEAR: f32 = 8.0
-pub const FIELD: f32 = 44.0
-pub const CHIP: f32 = 28.0
+pub const FIELD: f32 = 40.0
+pub const CHIP: f32 = 32.0
 pub const ROW: f32 = 50.0
 pub const ICON: f32 = 32.0
 
@@ -55,22 +55,16 @@ pub fn words(size: f32, face: u8, color: hero.core.RgbaColor) -> ui.Style {
     ui.Style { color: .Some(hero.ink(color)), font: ui.Font { size_pt: size, face, explicit_face: true } }
 }
 
-/// A glass capsule: the search field, a filter or a button. `main` fills it with the accent colour.
-pub fn capsule(t: hero.theme.Theme, main: bool, base: ui.Style) -> ui.Style {
-    let rest = if main { hero.core.with_alpha(t.accent, 0.88) } else { hero.for_blend(t.default, t.surface) }
-    let over = if main { t.accent } else { hero.for_blend(t.hover(.Default), t.surface) }
+pub fn field_glass(t: hero.theme.Theme) -> ui.Style {
     ui.Style {
-        bg: .Some(hero.ink(rest)), hover_bg: .Some(hero.ink(over)), border: .Some(hero.ink(t.border)), border_w: 1.0
-        corners: .Capsule, glass: .Pill
+        bg: .Some(hero.ink(hero.for_blend(t.fill, t.surface))), hover_bg: .Some(hero.ink(hero.for_blend(t.fill_hover, t.surface)))
+        border: .Some(hero.ink(t.border)), border_w: t.border_width, radius: t.field_radius, glass: .Pill
         glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.02, sheen: 0.14, corner: 0.1, wash: 0.006 })
-        ..base
     }
 }
 
-/// One line of a list. The chosen one is light, not coloured, as in Spotlight.
-pub fn line(t: hero.theme.Theme, chosen: bool) -> ui.Style {
-    let fill = hero.ink(hero.for_blend(t.fill_hover, t.surface))
-    ui.Style { bg: if chosen { .Some(fill) } else { .None }, hover_bg: .Some(if chosen { fill } else { hero.ink(t.surface_secondary) }), corners: .Squircle, radius: 14.0 }
+pub fn row_style(t: hero.theme.Theme, chosen: bool) -> ui.Style {
+    ui.Style { hover_bg: if chosen { .None } else { .Some(hero.ink(t.surface_secondary)) }, corners: .Squircle, radius: t.field_radius }
 }
 
 /// A pane inside the window, such as a preview beside a list. It is quieter than a control.

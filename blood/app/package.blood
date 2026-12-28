@@ -15,7 +15,7 @@ Package {
         Dep { name: "hero", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.2.0", path: "packages/components" } },
     ]
     ffi: Ffi {
-        symbols: ["bloodlight_*"]
+        symbols: ["bloodlight_*", "blood_mac_register_material"]
         common: Link { include_dirs: ["."] }
         macos: Link {
             c_sources: ["mac/clipboard_mac.m"]

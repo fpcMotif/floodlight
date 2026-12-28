@@ -41,6 +41,7 @@ pub enum Msg {
     /// The hotkey of one side of the window.
     Summon { board: Board }
     Turn { board: Board }
+    Clear
     /// Puts the caret in the field.
     Type
     Focus { on: bool }
@@ -83,6 +84,8 @@ pub struct State {
     /// For pictures: nothing that is pressed changes the window.
     pub posed: bool = false
     pub theme: hero.theme.Theme = look()
+    pub glow: bool = false
+    pub lists: u64 = 0
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -101,7 +104,7 @@ pub fn State.take_clips(mut s: State, count: u64, keep: bool) {
     s.clip_count = count
     s.clips = []
     s.stale = false
-    if !keep { s.selected = 0; s.top = 0.0 }
+    if !keep { s.selected = 0; s.top = 0.0; s.lists += 1 }
     if count == 0 { s.selected = 0; s.top = 0.0; return }
     s.select(std.num.min(s.selected, count - 1))
     s.top = std.num.clamp(s.top, 0.0, max_top(count))
@@ -129,6 +132,7 @@ priv fn State.apply_filter(mut s: State) {
     for i in 0..s.rows.len() { if s.filter.shows(s.rows[i].kind) { s.shown.push(i) } }
     s.selected = 0
     s.top = 0.0
+    s.lists += 1
 }
 
 priv fn max_top(total: u64) -> f32 { std.num.max(total.to_f32() * ROW - LIST, 0.0) }
@@ -255,6 +259,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // A click anywhere else puts the window away, as Spotlight does.
             if !on && s.focused && s.visible { s.hide() }
             s.focused = on
+        }
+        .Clear => {
+            s.query = ""
+            s.stale = true
+            cmds.focus(field_id())
         }
         .Type => cmds.focus(field_id())
         .Poll => {}

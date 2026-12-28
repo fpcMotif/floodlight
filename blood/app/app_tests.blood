@@ -183,6 +183,33 @@ test "clicking a button does its work and leaves the caret in the field" {
     assert w.focused() == field_id()
 }
 
+test "Clear Search empties the field and puts the caret back in it" {
+    let s = State { filter: .Apps }
+    let w = shown(mut s, 0)
+    let .Some(b) = w.rect_of(ui.key("window").child("page").child("empty").child("hero").child("actions").child("clear")) else {
+        assert false
+        return
+    }
+    let x = b.x + b.w / 2.0
+    let y = b.y + b.h / 2.0
+    w.input_with(mut s, .Down { x, y }, draw, on)
+    w.input_with(mut s, .Up { x, y }, draw, on)
+    assert s.query.is_empty() && s.stale && s.visible && s.filter == .Apps
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.focused() == field_id()
+}
+
+test "nothing is said about the rows while they are on their way" {
+    let s = State {}
+    let w = shown(mut s, 0)
+    let words = ui.key("window").child("page").child("empty")
+    assert w.rect_of(words) is .Some(_)
+    press(mut w, mut s, .Char { ch: '5' }, ui.Mods { cmd: true })
+    assert s.board == .Clips && s.stale
+    assert w.rect_of(words) is .None
+}
+
 test "a file's size and date are read once, and only for rows on screen" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/file", [49, 50, 51, 52, 53])?
