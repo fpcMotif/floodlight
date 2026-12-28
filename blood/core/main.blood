@@ -12,8 +12,7 @@ priv fn default_queries() -> Vec<str> {
 /// with the missing columns added.
 pub fn open_index(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    let plain = try { let _ = View.of(map.view_of())?; false } catch { BadIndex.NoExtras => true, _ => false }
-    if !plain { return map }
+    if !((try View.of(map.view_of())) is .Err(.NoExtras)) { return map }
     let bytes = map.view_of().to_vec()
     close_index(move map)
     add_extras(mut bytes) catch { _ => {} }
@@ -37,12 +36,14 @@ pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Ta
 
 fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 3) }
 
+priv fn hit_line(v: View, h: Hit) -> str { "${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n" }
+
 priv fn print_hits(v: View, query: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     let hits = search(v, query, 20)
     let took = std.sys.Clock.now() - start
     let out = ""
-    for h in hits { out.push("${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n") }
+    for h in hits { out.push(hit_line(v, h)) }
     out.push("-- ${hits.len()} hits in ${ms(took)} ms over ${v.count} entries\n")
     out
 }
@@ -51,9 +52,14 @@ priv fn print_hits(v: View, query: str) -> str needs { std.sys.Clock, std.tasks.
 priv fn dump(v: View, queries: Vec<str>, k: u64) -> str needs { std.tasks.Tasks } {
     let out = ""
     for q in queries {
-        for h in search(v, q, k) { out.push("$q\t${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n") }
+        for h in search(v, q, k) { out.push("$q\t${hit_line(v, h)}") }
     }
     out
+}
+
+priv fn spread(kind: str, mut took: Vec<u64>) -> str {
+    took.sort()
+    "${kind}_p50_ms=${ms(took[RUNS / 2])} ${kind}_max_ms=${ms(took[RUNS - 1])}"
 }
 
 priv fn bench(v: View, queries: Vec<str>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
@@ -72,9 +78,7 @@ priv fn bench(v: View, queries: Vec<str>) -> str needs { std.sys.Clock, std.task
             // The first round only brings the file into memory.
             if i > 0 { one.push(b - a); many.push(c - b) }
         }
-        one.sort()
-        many.sort()
-        out.push("query=$q hits=$rows 1t_p50_ms=${ms(one[RUNS / 2])} 1t_max_ms=${ms(one[RUNS - 1])} par_p50_ms=${ms(many[RUNS / 2])} par_max_ms=${ms(many[RUNS - 1])}\n")
+        out.push("query=$q hits=$rows ${spread("1t", mut one)} ${spread("par", mut many)}\n")
     }
     out
 }
@@ -82,31 +86,36 @@ priv fn bench(v: View, queries: Vec<str>) -> str needs { std.sys.Clock, std.task
 priv fn run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadHistory, std.sys.IoError } {
     let rest = args.slice(2, args.len())
     match args[0] {
-        "clips-fill" => { return fill_clips(args[1])? }
-        "clips-bench" => { return bench_clips(args[1], rest)? }
-        "clips-demo" => { return demo_clips(args[1], std.time.wall_ns().to_u64())? }
-        "clips-dump" => { return dump_clips(args[1], rest)? }
-        _ => {}
-    }
-    if args[0] == "index" {
-        let start = std.sys.Clock.now()
-        let n = write_index(args[1], rest[0])?
-        return "entries=$n ms=${ms(std.sys.Clock.now() - start)}\n"
-    }
-    let map = open_index(args[1])?
-    defer close_index(move map)
-    let v = View.of(map.view_of())?
-    match args[0] {
-        "search" => print_hits(v, std.text.join(rest, " "))
-        "dump" => dump(v, rest, BENCH_ROWS)
-        _ => bench(v, if rest.is_empty() { default_queries() } else { rest })
+        "clips-fill" => fill_clips(args[1])?
+        "clips-bench" => bench_clips(args[1], rest)?
+        "clips-demo" => demo_clips(args[1], std.time.wall_ns().to_u64())?
+        "clips-dump" => dump_clips(args[1], rest)?
+        "index" => {
+            let start = std.sys.Clock.now()
+            let n = write_index(args[1], rest[0])?
+            "entries=$n ms=${ms(std.sys.Clock.now() - start)}\n"
+        }
+        command => {
+            let map = open_index(args[1])?
+            defer close_index(move map)
+            let v = View.of(map.view_of())?
+            match command {
+                "search" => print_hits(v, std.text.join(rest, " "))
+                "dump" => dump(v, rest, BENCH_ROWS)
+                _ => bench(v, if rest.is_empty() { default_queries() } else { rest })
+            }
+        }
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
-        let known = args.len() >= 2 && (args[0] == "bench" || args[0].starts_with("clips-") || (args.len() >= 3 && (args[0] == "search" || args[0] == "dump")) || (args.len() == 3 && args[0] == "index"))
+        let known = args.len() >= 2 && match args[0] {
+            "search" | "dump" => args.len() >= 3
+            "index" => args.len() == 3
+            command => command == "bench" || command.starts_with("clips-")
+        }
         if !known {
             std.sys.Stdio.eprintln("usage: bloodlight index ROOT FILE | search FILE WORDS... | bench FILE [QUERY...] | dump FILE QUERY...\n       bloodlight clips-fill FOLDER | clips-demo FOLDER | clips-bench FOLDER [QUERY...] | clips-dump FOLDER QUERY...")
             return 2
