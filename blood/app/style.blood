@@ -6,19 +6,31 @@
 /// are glass. Rows are plain, and the chosen row is a soft light one.
 namespace bloodlight.app
 
+pub fn look() -> hero.theme.Theme {
+    let b = hero.theme.ThemeBuilder.new(.Dark, .Default)
+    b.accent(accent())
+    b.document.accent_foreground = .Some(hero.core.rgba32(0xffffffff))
+    b.document.foreground = .Some(hero.core.rgba32(0xf5f5f5ff))
+    b.document.muted = .Some(white(0.72))
+    b.document.field_placeholder = .Some(white(0.58))
+    b.document.surface = .Some(hero.core.rgba32(0x101016ff))
+    b.document.surface_secondary = .Some(white(0.06))
+    b.document.border = .Some(white(0.16))
+    b.document.default = .Some(hero.core.rgba32(0xffffff17))
+    b.document.default_hover = .Some(hero.core.rgba32(0xffffff2b))
+    b.document.fill = .Some(hero.core.rgba32(0xffffff17))
+    b.document.fill_hover = .Some(hero.core.rgba32(0xffffff2b))
+    b.build()
+}
+
 /// The one colour that isn't grey: the chosen filter and the main button. Apple's blue in dark mode.
 /// Apple's red is `srgb(255, 69, 58, 1.0)`.
-pub fn accent() -> ui.Color { ui.Color.srgb(10, 132, 255, 1.0) }
-
-pub fn ink() -> ui.Color { white(0.96) }
-pub fn muted() -> ui.Color { white(0.72) }
-pub fn faint() -> ui.Color { white(0.58) }
+pub fn accent() -> hero.core.RgbaColor { hero.core.rgba32(0x0a84ffff) }
 
 /// White at this strength over the glass. Blood keeps colours in linear light, and macOS lays the
 /// finished window over the glass in sRGB, which makes thin white far too bright. A darker grey evens that out.
-pub fn white(alpha: f32) -> ui.Color {
-    let g = (alpha.sqrt() * 255.0).to_u8()
-    ui.Color.srgb(g, g, g, alpha)
+pub fn white(alpha: f32) -> hero.core.RgbaColor {
+    hero.for_blend(hero.core.with_alpha(hero.core.rgba32(0xffffffff), alpha), hero.core.RgbaColor {})
 }
 
 /// Space at the window's sides, between its parts, and between buttons.
@@ -37,18 +49,18 @@ pub fn window_glass(radius: f32) -> ui.GlassKnobs {
 }
 
 /// A little shade over the backdrop, so that text stays readable on a bright desktop.
-pub fn shade() -> ui.Style { ui.Style { bg: .Some(ui.Color.srgb(16, 16, 22, 0.34)) } }
+pub fn shade(t: hero.theme.Theme) -> ui.Style { ui.Style { bg: .Some(hero.ink(hero.core.with_alpha(t.surface, 0.34))) } }
 
-pub fn words(size: f32, face: u8, color: ui.Color) -> ui.Style {
-    ui.Style { color: .Some(color), font: ui.Font { size_pt: size, face, explicit_face: true } }
+pub fn words(size: f32, face: u8, color: hero.core.RgbaColor) -> ui.Style {
+    ui.Style { color: .Some(hero.ink(color)), font: ui.Font { size_pt: size, face, explicit_face: true } }
 }
 
 /// A glass capsule: the search field, a filter or a button. `main` fills it with the accent colour.
-pub fn capsule(main: bool, base: ui.Style) -> ui.Style {
+pub fn capsule(t: hero.theme.Theme, main: bool, base: ui.Style) -> ui.Style {
+    let rest = if main { hero.core.with_alpha(t.accent, 0.88) } else { hero.for_blend(t.default, t.surface) }
+    let over = if main { t.accent } else { hero.for_blend(t.hover(.Default), t.surface) }
     ui.Style {
-        bg: .Some(if main { accent().with_alpha(0.88) } else { white(0.09) })
-        hover_bg: .Some(if main { accent() } else { white(0.17) })
-        border: .Some(white(if main { 0.30 } else { 0.16 })), border_w: 1.0
+        bg: .Some(hero.ink(rest)), hover_bg: .Some(hero.ink(over)), border: .Some(hero.ink(t.border)), border_w: 1.0
         corners: .Capsule, glass: .Pill
         glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.02, sheen: 0.14, corner: 0.1, wash: 0.006 })
         ..base
@@ -56,11 +68,12 @@ pub fn capsule(main: bool, base: ui.Style) -> ui.Style {
 }
 
 /// One line of a list. The chosen one is light, not coloured, as in Spotlight.
-pub fn line(chosen: bool) -> ui.Style {
-    ui.Style { bg: if chosen { .Some(white(0.16)) } else { .None }, hover_bg: .Some(white(if chosen { 0.18 } else { 0.06 })), corners: .Squircle, radius: 14.0 }
+pub fn line(t: hero.theme.Theme, chosen: bool) -> ui.Style {
+    let fill = hero.ink(hero.for_blend(t.fill_hover, t.surface))
+    ui.Style { bg: if chosen { .Some(fill) } else { .None }, hover_bg: .Some(if chosen { fill } else { hero.ink(t.surface_secondary) }), corners: .Squircle, radius: 14.0 }
 }
 
 /// A pane inside the window, such as a preview beside a list. It is quieter than a control.
-pub fn pane() -> ui.Style {
-    ui.Style { bg: .Some(white(0.06)), border: .Some(white(0.10)), border_w: 1.0, corners: .Squircle, radius: 14.0, clip_children: true, pad: ui.Insets.xy(14.0, 12.0) }
+pub fn pane(t: hero.theme.Theme) -> ui.Style {
+    ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, corners: .Squircle, radius: 14.0, clip_children: true, pad: ui.Insets.xy(14.0, 12.0) }
 }

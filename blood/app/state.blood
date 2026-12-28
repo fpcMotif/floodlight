@@ -82,6 +82,7 @@ pub struct State {
     pub problem: str = ""
     /// For pictures: nothing that is pressed changes the window.
     pub posed: bool = false
+    pub theme: hero.theme.Theme = look()
 }
 
 pub fn Filter.title(f: Filter) -> str {
