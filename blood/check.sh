@@ -2,6 +2,7 @@
 # Tests and builds Bloodlight on this Mac, then times it against the Zig core on the same files.
 # Everything it makes goes to blood/build. It opens no windows.
 set -euo pipefail
+unset CDPATH
 cd "$(dirname "$0")"
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "This needs an Apple silicon Mac."; exit 1; }
 xcrun --find clang >/dev/null || { echo "Install Xcode's command line tools first: xcode-select --install"; exit 1; }

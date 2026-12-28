@@ -42,7 +42,7 @@ awk -F'|' '
             q = order[i]; z = best["zig|" q]; b = best["blood|" q]
             if (z == "" || b == "") { print "  no time for " q; bad = 1; continue }
             if (z == 0 || b == 0) { print "  too quick to time: " q; continue }
-            printf "  %-18s %8.3f %11.3f %7.1fx\n", q == "" ? "everything" : q, z, b, z / b
+            printf "  %-18s %8.3f %11.3f %7.1fx\n", (q == "" ? "everything" : q), z, b, z / b
         }
         if (n == 0) { print "  no times"; bad = 1 }
         exit bad
