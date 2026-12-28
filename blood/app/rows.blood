@@ -33,7 +33,7 @@ const GOOGLE: str = "https://www.google.com/search?q="
 pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
     let out: Vec<App> = []
     for folder in folders {
-        let entries = try { std.sys.Fs.list(folder)? } catch { _ => { continue } }
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => { continue } }
         for e in entries {
             if !e.name.ends_with(".app") || e.name.starts_with(".") { continue }
             let name = e.name[0..e.name.len() - 4].clone()

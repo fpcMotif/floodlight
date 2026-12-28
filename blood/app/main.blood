@@ -29,10 +29,10 @@ priv fn draw_main(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut 
 
 priv fn scan_on_request(p: Places, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>) needs { std.sys.Fs, std.tasks.Tasks } {
     while true {
-        let _ = try { asks.recv()? } catch { _ => { return } }
+        let _ = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
         let result: Scan = try { .Done { entries: bloodlight.write_index(p.root, p.index)? } } catch {
             std.sys.IoError { path, .. } => .Failed { why: "Could not read or write $path" }
-            _ => .Failed { why: "There are too many files to index" }
+            bloodlight.BadIndex.Corrupt | bloodlight.BadIndex.TooLarge | bloodlight.BadIndex.BadName | bloodlight.BadIndex.NoExtras => .Failed { why: "There are too many files to index" }
         }
         let _ = found.try_send(move result)
     }
@@ -41,7 +41,7 @@ priv fn scan_on_request(p: Places, asks: std.sync.Channel<bool>, found: std.sync
 priv fn open_with(args: [str]) needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/open")
     for a in args { std.sys.arg(mut cmd, a) }
-    let _ = try { std.sys.Process.run(cmd)? } catch { _ => { return } }
+    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => { return } }
 }
 
 /// Shows the window until someone quits. `posed` is for pictures: the index is only read.
@@ -49,7 +49,7 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
     needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let s = State { board, query: query.clone(), stale: board == .Clips || !query.is_empty(), posed }
     let apps = find_apps(p.app_folders)
-    let map = try { bloodlight.open_index(p.index)? } catch { _ => std.ReadMap.empty() }
+    let map = try { bloodlight.open_index(p.index)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
     defer bloodlight.close_index(move map)
     s.files = entries_in(map)
     let scanned_at: Option<u64> = .None
@@ -92,7 +92,7 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
             match move one {
                 .Failed { why } => { s.problem = move why }
                 .Done { entries } => {
-                    let fresh = try { bloodlight.open_index(p.index)? } catch { _ => { continue } }
+                    let fresh = try { bloodlight.open_index(p.index)? } catch { std.sys.IoError { .. } => { continue } }
                     bloodlight.close_index(std.mem.replace(mut map, move fresh))
                     s.files = entries
                     // Nothing moves once someone is choosing a row.
@@ -131,7 +131,7 @@ priv fn read_facts(mut s: State, now: i64) -> bool needs { std.sys.Fs } {
         let k = s.shown[i]
         if s.rows[k].read || s.rows[k].kind == .App || s.rows[k].kind == .Web { continue }
         s.rows[k].read = true
-        let st = try { std.sys.Fs.stat(s.rows[k].target)? } catch { _ => { continue } }
+        let st = try { std.sys.Fs.stat(s.rows[k].target)? } catch { std.sys.IoError { .. } => { continue } }
         s.rows[k].size = st.len
         s.rows[k].changed = st.modified.ns
         s.now = now
@@ -141,7 +141,7 @@ priv fn read_facts(mut s: State, now: i64) -> bool needs { std.sys.Fs } {
 }
 
 priv fn view_of(map: std.ReadMap) -> Option<bloodlight.View> {
-    try { .Some(bloodlight.View.of(map.view_of())?) } catch { _ => .None }
+    (try bloodlight.View.of(map.view_of())).ok()
 }
 
 priv fn entries_in(map: std.ReadMap) -> u64 { match view_of(map) { .Some(v) => v.count, .None => 0 } }

@@ -313,7 +313,7 @@ test "text, files and pictures go from the clipboard into the history" {
         assert h.clips.len() == 3 && h.list("one.txt", .Some(.File)).len() == 1
         provide { FakeMac(0, "a secret", true) } { assert !capture(mut h, 1003)? }
         // A picture that could not be written leaves no copy without its file.
-        provide { FakeMac(IMAGE, "Screenshot", false) } { assert (try { let _ = capture(mut h, 1004)?; false } catch { _ => true }) }
+        provide { FakeMac(IMAGE, "Screenshot", false) } { assert (try { let _ = capture(mut h, 1004)?; false } catch { std.sys.IoError { .. } => true }) }
         assert h.clips.len() == 3
         provide { FakeMac(IMAGE, "Screenshot", true) } { assert capture(mut h, 1005)? }
         let c = h.clips[3]

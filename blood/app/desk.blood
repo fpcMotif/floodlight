@@ -31,7 +31,8 @@ pub fn Desk.open(folder: str, now: u64) -> Desk needs { Mac, std.sys.Fs } {
 }
 
 priv fn Desk.open_book(mut d: Desk, now: u64) needs { std.sys.Fs } {
-    try { d.book.push(bloodlight.History.open(d.folder, bloodlight.ClipLimits {}, now)?) } catch { _ => {} }
+    let opened: Option<bloodlight.History> = try bloodlight.History.open(d.folder, bloodlight.ClipLimits {}, now)
+    if move opened is .Some(h) { d.book.push(move h) }
 }
 
 pub fn Desk.is_open(d: Desk) -> bool { !d.book.is_empty() }
@@ -78,7 +79,7 @@ priv fn Desk.take_in(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.F
     let count = clipboard_count()
     if count == d.seen { return }
     d.seen = count
-    let added = try { capture(mut d.book[0], now)? } catch { _ => {
+    let added = try { capture(mut d.book[0], now)? } catch { std.sys.IoError { .. } => {
         s.problem = "Could not save the last copy"
         false
     } }
@@ -106,7 +107,7 @@ priv fn Desk.act(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.Fs } 
             .Pin { .. } => { d.book[0].toggle_pin(i, now)?; true }
             _ => { d.book[0].remove_at(i)?; true }
         }
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if !done { s.problem = "Could not do that with this copy" }
     if s.visible { s.stale = true; s.keep_row = true }
     d.used = true
@@ -126,7 +127,7 @@ priv fn Desk.put_away(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>, now: 
         d.book[0].drop_old(now)?
         let _ = d.book[0].tidy()?
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if sound { return }
     // After a failure the open file may be the old one.
     if d.book.try_remove(0) is .Some(h) { (move h).close() }
