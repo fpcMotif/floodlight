@@ -45,6 +45,41 @@ test "the hotkey puts the caret in the field, ready to type" {
     assert s.query == "a b" && s.stale
 }
 
+priv fn typed(mut s: State, n: u64) -> ui.Scene<Msg> {
+    let w = shown(mut s, n)
+    press(mut w, mut s, .Hotkey { id: HOTKEY }, ui.Mods {})
+    press(mut w, mut s, .Hotkey { id: HOTKEY }, ui.Mods {})
+    for c in std.bytes.of_str("row") { press(mut w, mut s, .Char { ch: c.to_u32() }, ui.Mods {}) }
+    s.take(rows_of(n))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+test "the shortcuts work while the caret is in the field" {
+    let s = State {}
+    let w = typed(mut s, 20)
+    assert w.focused() == field_id() && s.query == "row"
+    press(mut w, mut s, .Down, ui.Mods {})
+    press(mut w, mut s, .Down, ui.Mods {})
+    press(mut w, mut s, .Up, ui.Mods {})
+    assert s.selected == 1
+    press(mut w, mut s, .PageDown, ui.Mods {})
+    assert s.selected == 9
+    press(mut w, mut s, .Char { ch: 50 }, ui.Mods { cmd: true })
+    assert s.filter == .Apps && s.query == "row"
+    press(mut w, mut s, .Char { ch: 97 }, ui.Mods { cmd: true })
+    press(mut w, mut s, .Char { ch: 99 }, ui.Mods { cmd: true })
+    assert s.action == .Copy { text: "/h/docs/row 0" } && !s.visible
+    for key in [ui.KeyIn.Enter, ui.KeyIn.Escape] {
+        let t = State {}
+        let x = typed(mut t, 5)
+        press(mut x, mut t, key, ui.Mods {})
+        assert !t.visible && t.query.is_empty()
+        assert t.action == if key == .Enter { Action.Open { target: "/h/docs/row 0" } } else { Action.None }
+    }
+}
+
 test "the arrow keys move through every row and stop at both ends" {
     let s = State {}
     let w = shown(mut s, 20)
@@ -307,14 +342,14 @@ test "each hotkey opens its own side of the window, and the same one again hides
     assert !s.visible && s.clip_filter == 0
 }
 
-test "the rows that are ready always cover the ones on screen" (top: u16, count: u16) {
+test "the rows that are ready always cover the ones on screen" (seed: u64, top: u16, count: u16) {
     let s = State { board: .Clips }
     let n = count.to_u64() % 1200 + 1
     s.take_clips(n, false)
     s.top = std.num.min(top.to_f32(), std.num.max(n.to_f32() * ROW - LIST, 0.0))
     let at = list_at(s.top, n)
     let (from, end) = s.clips_wanted()
-    assert from <= at.first && at.end <= end && end <= n && end - from <= 25
+    assert from <= at.first && at.end <= end && end <= n && end - from <= (LIST / ROW).to_u64() + 2 + 2 * SPARE
 }
 
 test "a picture is drawn whole and never larger than it is" {

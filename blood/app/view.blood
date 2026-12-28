@@ -48,6 +48,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.system_symbol("glass", if clips_side { "doc.on.clipboard" } else { "magnifyingglass" }, 22.0, 17.0, 1, .Color { color: muted() })
             let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), ..words(19.0, ui.FACE_REGULAR, if s.query.is_empty() { faint() } else { ink() }) })
             v.field("query", if clips_side { "Search what you copied" } else { "Search apps and files" }, s.query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move text => Msg.Query { text: move text } }
+            v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+            v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+            v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true }, Msg.Copy)
         }
         v.row("filters", ui.Box { w: .Fill, h: .Fixed { pt: CHIP }, align: .Center, gap: NEAR }) { mut v =>
             for i in 0..4 {

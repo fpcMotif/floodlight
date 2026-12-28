@@ -1,6 +1,6 @@
 # Sourced by check.sh. Sets $blood to Blood 0.0.22: yours if it matches, else a private copy in .tools.
-version=0.0.22
-sum=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+version=0.0.25
+sum=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
 blood=$(command -v blood || true)
 if [ -z "$blood" ] || ! "$blood" --version 2>/dev/null | grep -qF "$version"; then
     blood="$PWD/.tools/blood-$version/blood"
