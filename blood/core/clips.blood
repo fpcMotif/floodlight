@@ -82,11 +82,28 @@ pub linear struct History {
 
 // ---- records
 
+priv const CRC32C_NIBBLE: [u32; 16] = [
+    0x0000_0000, 0x105e_c76f, 0x20bd_8ede, 0x30e3_49b1,
+    0x417b_1dbc, 0x5125_dad3, 0x61c6_9362, 0x7198_540d,
+    0x82f6_3b78, 0x92a8_fc17, 0xa24b_b5a6, 0xb215_72c9,
+    0xc38d_26c4, 0xd3d3_e1ab, 0xe330_a81a, 0xf36e_6f75,
+]
+
+priv fn crc32c(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        crc = (crc >> 4) ^ CRC32C_NIBBLE[(crc & 15).to_u64()]
+        crc = (crc >> 4) ^ CRC32C_NIBBLE[(crc & 15).to_u64()]
+    }
+    crc ^ 0xffff_ffffu32
+}
+
 /// Pads the record that starts at `from`, and writes its length and checksum.
 priv fn seal(mut r: std.bytes.Bytes, from: u64) {
     while r.len() % 8 != 0 { r.push_byte(0) }
     r.put_u32_le(from + 8, (r.len() - from).to_u32())
-    r.put_u32_le(from + 4, std.hash.crc32c(r.view_range(from + 8, r.len())))
+    r.put_u32_le(from + 4, crc32c(r.view_range(from + 8, r.len())))
 }
 
 /// The first `most` bytes of `s`, cut between characters.
@@ -123,7 +140,7 @@ priv fn mark(op: u8, len: u64, id: u64, pinned: u64) -> std.bytes.Bytes {
 priv fn is_sound(b: [u8], at: u64) -> bool {
     let len = b.load_u32_le(at + 8).to_u64()
     b.load_u32_le(at) == CLIP_MAGIC && len >= HEAD && len <= std.num.min(MAX_RECORD, b.len() - at) && len % 8 == 0
-        && std.hash.crc32c(b[at + 8..at + len]) == b.load_u32_le(at + 4) && part_at(b, at, 5) <= at + len
+        && crc32c(b[at + 8..at + len]) == b.load_u32_le(at + 4) && part_at(b, at, 5) <= at + len
 }
 
 /// Where the parts of a record are.
@@ -296,10 +313,48 @@ pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> 
         } else { (c.mask & need) == need && has_fold(h.part(c, 0), low) }
         if found { if c.pinned == 0 { rest.push(i.to_u32()) } else { out.push(i.to_u32()) } }
     }
-    out.sort_by_key({ i => h.clips[i.to_u64()].pinned })
+    for j in 1..out.len() {
+        let idx = out[j]
+        let key = h.clips[idx.to_u64()].pinned
+        let k = j
+        while k > 0 && h.clips[out[k - 1].to_u64()].pinned > key {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = idx
+    }
     out.append_move(move rest)
     if !low.is_empty() { out.truncate(most) }
     out
+}
+
+priv fn clip_key(c: Clip, by_when: bool) -> u64 { if by_when { c.when } else { c.id } }
+
+priv fn sort_clips(mut v: Vec<Clip>, by_when: bool) {
+    let n = v.len()
+    if n < 2 { return }
+    let buf = v.clone()
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(lo + width * 2, n)
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if clip_key(v[i], by_when) <= clip_key(v[j], by_when) { buf[k] = v[i]; i += 1 }
+                else { buf[k] = v[j]; j += 1 }
+                k += 1
+            }
+            while i < mid { buf[k] = v[i]; i += 1; k += 1 }
+            while j < hi { buf[k] = v[j]; j += 1; k += 1 }
+            lo += width * 2
+        }
+        std.mem.swap(mut v, mut buf)
+        width *= 2
+    }
 }
 
 // ---- changing
@@ -383,7 +438,7 @@ pub fn History.tidy(mut h: History) -> bool needs { std.sys.Fs } fails { std.sys
     if h.end - used < std.num.max(h.limits.waste, used / 2) { return false }
     // In the order of ids, which a pin relies on.
     let moved = h.clips.clone()
-    moved.sort_by_key({ c => c.id })
+    sort_clips(mut moved, false)
     let at: u64 = 0
     let out = std.sys.AtomicFile.create(h.path, 0o600)?
     try {
@@ -404,7 +459,7 @@ pub fn History.tidy(mut h: History) -> bool needs { std.sys.Fs } fails { std.sys
     h.reopen()?
     h.end = h.map.len()
     moved.reverse()
-    moved.sort_by_key({ c => c.when })
+    sort_clips(mut moved, true)
     h.clips = move moved
     true
 }

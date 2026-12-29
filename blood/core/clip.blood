@@ -15,7 +15,6 @@ priv const SECRET_KEEPERS: [str; 13] = [
     "lastpass", "enpass", "proton.pass", "proton pass", "concealed", "sensitive",
 ]
 priv const CODE_MARKS: [str; 7] = ["func ", "struct ", "import ", "class ", "const ", "function ", "export "]
-priv const BLANKS: str = " \t\r\n"
 
 /// Whether `low` is somewhere in `hay`, with A to Z and a to z the same. `low` is lowercase.
 /// It looks for the first and last byte of `low` side by side, 16 places at a time.
@@ -50,16 +49,128 @@ pub fn is_secret_keeper(bundle: str, name: str) -> bool {
     std.slice.any(SECRET_KEEPERS, { m => has_fold(bundle, m) || has_fold(name, m) })
 }
 
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn trim_blanks(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && is_blank(s.byte(lo)) { lo += 1 }
+    while hi > lo && is_blank(s.byte(hi - 1)) { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+priv fn json_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_blank(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn json_str(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() || s.byte(at) != '"' { return .None }
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '"' { return .Some(i) }
+        if c < 0x20u8 { return .None }
+        if c == '\\' {
+            if i >= s.len() { return .None }
+            let e = s.byte(i)
+            i += 1
+            if e == 'u' {
+                if i + 4 > s.len() { return .None }
+                for k in 0..4 { if std.enc.hex_nibble(s.byte(i + k)).is_none() { return .None } }
+                i += 4
+            } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_lit(s: str, at: u64, lit: str) -> Option<u64> {
+    if at + lit.len() > s.len() { return .None }
+    for k in 0..lit.len() { if s.byte(at + k) != lit.byte(k) { return .None } }
+    .Some(at + lit.len())
+}
+
+priv fn json_num(s: str, at: u64) -> Option<u64> {
+    let i = at
+    if i < s.len() && s.byte(i) == '-' { i += 1 }
+    if i >= s.len() { return .None }
+    if s.byte(i) == '0' { i += 1 }
+    else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        i += 1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    } else { return .None }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    .Some(i)
+}
+
+priv fn json_val(s: str, at: u64, depth: u64) -> Option<u64> {
+    let i = json_ws(s, at)
+    if i >= s.len() || depth > 128 { return .None }
+    let c = s.byte(i)
+    if c == '"' { return json_str(s, i) }
+    if c == 't' { return json_lit(s, i, "true") }
+    if c == 'f' { return json_lit(s, i, "false") }
+    if c == 'n' { return json_lit(s, i, "null") }
+    if c == '{' {
+        i = json_ws(s, i + 1)
+        if i < s.len() && s.byte(i) == '}' { return .Some(i + 1) }
+        while true {
+            let .Some(k) = json_str(s, i) else { return .None }
+            i = json_ws(s, k)
+            if i >= s.len() || s.byte(i) != ':' { return .None }
+            let .Some(v) = json_val(s, i + 1, depth + 1) else { return .None }
+            i = json_ws(s, v)
+            if i >= s.len() { return .None }
+            if s.byte(i) == '}' { return .Some(i + 1) }
+            if s.byte(i) != ',' { return .None }
+            i = json_ws(s, i + 1)
+        }
+    }
+    if c == '[' {
+        i = json_ws(s, i + 1)
+        if i < s.len() && s.byte(i) == ']' { return .Some(i + 1) }
+        while true {
+            let .Some(v) = json_val(s, i, depth + 1) else { return .None }
+            i = json_ws(s, v)
+            if i >= s.len() { return .None }
+            if s.byte(i) == ']' { return .Some(i + 1) }
+            if s.byte(i) != ',' { return .None }
+            i += 1
+        }
+    }
+    json_num(s, i)
+}
+
+priv fn is_valid_json(s: str) -> bool {
+    let .Some(end) = json_val(s, 0, 0) else { return false }
+    json_ws(s, end) == s.len()
+}
+
 /// What `text` holds, and the one fact that goes with it: a link's site, a colour, a language or a path.
 pub fn look_at(text: str) -> (Look, str) {
     if !text.contains("\n") && !text.contains("\r") {
         if text.starts_with("file://") { return (.Path, text[7..text.len()].clone()) }
         if text.starts_with("~/") || text.starts_with("/") { return (.Path, text.clone()) }
     }
-    let t = text.trim_matches(BLANKS)
+    let t = trim_blanks(text)
     if site_of(t) is .Some(site) { return (.Link, move site) }
     if color_of(t) is .Some(color) { return (.Color, move color) }
-    if (t.starts_with("{") || t.starts_with("[")) && (try std.json.Doc.parse(t)) is .Ok(_) { return (.Code, "JSON") }
+    if (t.starts_with("{") || t.starts_with("[")) && is_valid_json(t) { return (.Code, "JSON") }
     if std.slice.any(CODE_MARKS, { m => t.contains(m) }) { return (.Code, "Code") }
     if t.starts_with("<!DOCTYPE") || t.starts_with("<html") || (t.starts_with("<") && t.ends_with(">") && t.contains("</")) { return (.Code, "HTML") }
     (.Plain, "")
@@ -69,11 +180,14 @@ pub fn look_at(text: str) -> (Look, str) {
 pub fn site_of(text: str) -> Option<str> {
     let start: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return .None }
     let b = std.bytes.of_str(text)
-    let end = std.bytes.find_byte3(b, start, b.len(), '/', '?', '#')
+    let end = start
+    while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
     if std.bytes.rfind_byte(b[start..end], '@') is .Some(i) { start += i + 1 }
     end = std.bytes.find_byte(b, start, end, ':')
     if end - start >= 4 && same_fold(b, start, "www.") { start += 4 }
-    if start == end || std.bytes.ByteSet.of(BLANKS).contains_any(b) { .None } else { .Some(text[start..end].clone()) }
+    if start == end { return .None }
+    for c in b { if is_blank(c) { return .None } }
+    .Some(text[start..end].clone())
 }
 
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA`, as lowercase `#rrggbb` or `#rrggbbaa`.

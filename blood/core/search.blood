@@ -51,10 +51,13 @@ pub struct Query {
 
 pub fn Query.parse(text: str) -> Query {
     let q = Query { terms: [], mask: 0, any_slash: false, most: 0 }
-    for word in text.split(" ") {
-        if word.is_empty() { continue }
-        if q.terms.len() == MAX_TERMS { break }
-        let bytes = std.bytes.of_str(word)
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at >= text.len() || q.terms.len() == MAX_TERMS { break }
+        let start = at
+        while at < text.len() && text.byte(at) != ' ' { at += 1 }
+        let bytes = std.bytes.of_str(text[start..at])
         bytes.truncate(std.num.min(bytes.len(), MAX_TERM))
         for i in 0..bytes.len() { bytes[i] = lower(bytes[i]) }
         let rest: Vec<u32> = []

@@ -34,7 +34,24 @@ pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Ta
     b.len()
 }
 
-fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 3) }
+fn ms(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+pub fn sort_u64(mut v: Vec<u64>) {
+    for i in 1..v.len() {
+        let key = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = key
+    }
+}
 
 priv fn hit_line(v: View, h: Hit) -> str { "${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n" }
 
@@ -58,7 +75,7 @@ priv fn dump(v: View, queries: Vec<str>, k: u64) -> str needs { std.tasks.Tasks 
 }
 
 priv fn spread(kind: str, mut took: Vec<u64>) -> str {
-    took.sort()
+    sort_u64(mut took)
     "${kind}_p50_ms=${ms(took[RUNS / 2])} ${kind}_max_ms=${ms(took[RUNS - 1])}"
 }
 
