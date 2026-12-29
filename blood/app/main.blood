@@ -22,16 +22,6 @@ enum Wire {
 /// Where files are looked for, and where the index of them is.
 priv struct Places { root: str, index: str, clips: str, app_folders: Vec<str> }
 
-pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Bloodlight", ui.app.WindowSpec {
-        kind: .FloatingPanel { size: ui.app.Size { w: WIDTH, h: HEIGHT }, visible: s.visible, close: if s.posed { .Close } else { .Hide } },
-        capacity: 1024,
-    })
-    sh.on_change({ i => Msg.Focus { on: i.focused } })
-}
-
-priv fn draw_main(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
-
 priv fn scan_on_request(p: Places, asks: std.sync.Channel<Wire>, found: std.sync.Channel<Wire>) needs { std.sys.Fs, std.tasks.Tasks } {
     while true {
         let _ = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
@@ -63,6 +53,28 @@ priv fn find_ahead_wire(apps: Vec<App>, index: str, asks: std.sync.Channel<Wire>
     }
 }
 
+priv fn dispatch_msg(mut session: ui.Session<Msg>, mut s: State, move msg: Msg) {
+    let sink = session.take_cmds()
+    update(mut s, move msg, mut sink)
+    session.queue_cmds(move sink)
+    let _ = session.next_send(0)
+}
+
+priv fn present_panel(mut w: ui.Window, mut session: ui.Session<Msg>, kind: ui.engine.FrameKind, visible: bool, mut pending_reveal: bool, mut host_vis: bool) needs { ui.WindowHost } {
+    let active = session.scene.wants_frame_now()
+    if !(kind is ui.engine.FrameKind.Idle) || w.has_pending_submit() || w.needs_active_disarm(active) {
+        let bytes = session.scene.slab.v.decl.bytes.view_of()
+        let sync = (!(kind is ui.engine.FrameKind.Idle) && session.scene.surfaces_changed())
+            || (w.core.pending_onscreen.pending && w.core.pending_onscreen.sync_surfaces)
+        let _ = w.flush_with_anim(bytes, kind, active, active, if sync { ui.PRESENT_SYNC_TX } else { 0 })
+    }
+    if pending_reveal && visible && !w.has_pending_submit() {
+        w.set_visible(true)
+        pending_reveal = false
+        host_vis = true
+    }
+}
+
 /// Shows the window until someone quits. `posed` is for pictures: the index is only read.
 priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool, asks: std.sync.Channel<Wire>, found: std.sync.Channel<Wire>, typed: std.sync.Channel<Wire>, answers: std.sync.Channel<Wire>) -> u8
     needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -71,29 +83,107 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
     defer bloodlight.close_index(move map)
     s.files = entries_in(map)
     let scanned_at: Option<u64> = .None
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
+    let on_macos = std.os.target_os() == 1
+    let w = ui.Window.open(WIDTH, HEIGHT, "Bloodlight", .Dark, ui.SurfaceMode.FloatingPanel { start_hidden: on_macos })
+    if !w.is_open() { return 2 }
+    defer w.close()
+    let session = ui.Session.open<Msg>(1024, WIDTH, HEIGHT)
+    let open_now = ui.WindowHost.now_ns()
+    if open_now > 0 { session.sync_clock(open_now) }
     let desk = Desk.open(p.clips, std.time.wall_ns().to_u64())
     defer (move desk).close()
     if !desk.is_open() { s.problem = "Another Bloodlight is running, so this one keeps no clipboard history" }
-    if !posed { r.set_quit_policy(.Explicit) }
-    let opened = false
+    s.glow = load_glow(w)
+    if !posed {
+        let _ = w.set_dock_icon_visible(false)
+        let _ = w.set_glass(window_glass(CORNER))
+        if !w.register_hotkey(HOTKEY, SPACE_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-Space" }
+        if !w.register_hotkey(CLIPS_HOTKEY, C_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-C" }
+        dispatch_msg(mut session, mut s, Msg.Type)
+    }
+    session.invalidate()
+    let host_vis = !on_macos
+    let pending_reveal = on_macos
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let wait_ms = CLIPBOARD_MILLIS
     let drawn: u64 = 0
-    while r.next(mut s, shell, draw_main, update) {
-        if r.has_open_error(ui.app.MAIN) { return 2 }
-        if !opened && r.is_open(ui.app.MAIN) {
-            opened = true
-            let _ = r.with_window(ui.app.MAIN) { mut w =>
-                s.glow = load_glow(w)
-                if posed { return }
-                let _ = w.set_dock_icon_visible(false)
-                let _ = w.set_glass(window_glass(CORNER))
-                if !w.register_hotkey(HOTKEY, SPACE_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-Space" }
-                if !w.register_hotkey(CLIPS_HOTKEY, C_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-C" }
-            }
-            if !posed { let _ = r.send(mut s, ui.app.MAIN, Msg.Type, update) }
-            r.invalidate(ui.app.MAIN)
+    while !session.quit() {
+        if !s.visible && (host_vis || pending_reveal) {
+            w.set_visible(false)
+            host_vis = false
+            pending_reveal = false
+        } else if s.visible && !host_vis && !pending_reveal {
+            session.invalidate()
+            if on_macos { pending_reveal = true } else { w.set_visible(true); host_vis = true }
         }
+        if session.has_work() || w.has_pending_submit() {
+            ui.engine.sync_field_clipboard_out(mut session.scene, w.host_handle())
+            let ht = session.scene.slab.laid.begin_host(w)
+            ui.prepare_host_measure_window(mut session.scene, ht)
+            let ctx = ui.step_begin(mut session.scene, mut w)
+            if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+                ui.swap_draw_target(mut session.scene)
+                let passes: u8 = 0
+                while true {
+                    draw(s, mut session.scene.draft)
+                    if !ui.finish_or_retry_measure_window(mut session.scene.draft, passes) { break }
+                    passes += 1
+                }
+                ui.swap_draw_target(mut session.scene)
+                ui.step_end_draw(mut session.scene, ctx.kind)
+            }
+            let kind = ui.engine.step_finish_host(mut session.scene, mut w, ht, ctx)
+            session.scene.slab.laid.end_host()
+            session.dirty = false
+            present_panel(mut w, mut session, kind, s.visible, mut pending_reveal, mut host_vis)
+            if session.quit() { break }
+        } else if w.needs_active_disarm(session.scene.wants_frame_now()) {
+            present_panel(mut w, mut session, ui.engine.FrameKind.Idle, s.visible, mut pending_reveal, mut host_vis)
+        }
+        let now_ns = ui.WindowHost.now_ns()
+        if now_ns > 0 { session.sync_clock(now_ns) }
+        let poll_wait = if session.scene.wants_frame_now() || w.has_pending_submit() { std.num.min(wait_ms, 16) } else { wait_ms }
+        let n = {
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 64)
+            w.poll_window(poll_wait, mut into, mut session.scene, ui.OutlineText {}, false)
+        }
+        let quit = false
+        for i in 0..n {
+            let ev = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT {
+                if posed || (ev.mods & ui.QUIT_APP) != 0 { quit = true; break }
+                w.set_visible(false)
+                host_vis = false
+                pending_reveal = false
+                dispatch_msg(mut session, mut s, Msg.Hide)
+                continue
+            }
+            if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0 && now_ns > 0 { ev = ui.engine.HostEvent { t_ns: now_ns, ..ev } }
+            if !session.accepts_tick(ev) { continue }
+            if ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR {
+                dispatch_msg(mut session, mut s, Msg.Focus { on: ev.kind == ui.engine.EV_FOCUS })
+            }
+            let (rd, pump) = ui.engine.RouteDriver.begin_step(mut w, ev, mut session.scene)
+            while true {
+                match move pump {
+                    .Done => break
+                    .Draw => {
+                        draw(s, mut session.scene.draft)
+                        let (rd2, p2) = ui.engine.RouteDriver.after_step_draw(move rd, mut w, mut session.scene)
+                        rd = move rd2
+                        pump = move p2
+                    }
+                    .On { msg } => {
+                        let sink = session.take_cmds()
+                        update(mut s, move msg, mut sink)
+                        ui.dispatch_commit(mut session.scene, move sink)
+                        pump = .Draw
+                    }
+                }
+            }
+            if !rd.alive() || session.quit() { quit = true; break }
+        }
+        if quit || session.quit() { break }
         let changed = false
         if s.summoned && !s.scanning && !posed {
             let now = std.sys.Clock.now()
@@ -121,7 +211,7 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
                 }
             }
         }
-        if desk.turn(mut s, mut r, std.time.wall_ns().to_u64()) { changed = true }
+        if desk.turn(mut s, mut w, std.time.wall_ns().to_u64()) { changed = true }
         while answers.try_recv() is .Ok(msg) {
             if move msg is .AnsMsg { ans } { s.take_ahead(move ans) }
         }
@@ -144,8 +234,8 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             // `Desk.turn` has done the rest.
             _ => {}
         }
-        if changed { r.invalidate(ui.app.MAIN) }
-        r.set_idle_wait_ms(if s.is_waiting() { if s.asked { AHEAD_MILLIS } else { 0 } } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS })
+        if changed { session.invalidate() }
+        wait_ms = if s.is_waiting() { if s.asked { AHEAD_MILLIS } else { 0 } } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS }
     }
     0
 }

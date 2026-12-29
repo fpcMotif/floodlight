@@ -44,7 +44,7 @@ pub fn Desk.close(move d: Desk) needs { std.sys.Fs } {
 }
 
 /// Does what one turn of the window asks for. Answers whether the window has to be drawn again.
-pub fn Desk.turn(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) -> bool
+pub fn Desk.turn(mut d: Desk, mut s: State, mut w: ui.Window, now: u64) -> bool
     needs { Mac, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     if d.book.is_empty() {
         let asked = s.board == .Clips && s.stale
@@ -53,7 +53,7 @@ pub fn Desk.turn(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Ms
     }
     if !s.posed { d.take_in(mut s, now) }
     d.act(mut s, now)
-    if !s.visible && (d.used || !d.thumbs.is_empty()) { d.put_away(mut r, now) }
+    if !s.visible && (d.used || !d.thumbs.is_empty()) { d.put_away(mut w, now) }
     if !s.visible || s.board != .Clips { return false }
     let changed = s.stale
     let drawn = s.lists == d.lists
@@ -68,11 +68,9 @@ pub fn Desk.turn(mut d: Desk, mut s: State, mut r: ui.app.Runner<ui.app.Main, Ms
     }
     d.lists = s.lists
     if s.count() > 0 { d.used = true }
-    let _ = r.with_window(ui.app.MAIN) { mut w =>
-        if !changed && drawn && (!s.asked || now > d.made + AGE_NS) { d.look_ahead(mut s, mut w, now) }
-        if d.ready_rows(mut s, mut w, now, drawn) { changed = true }
-        if d.ready_preview(mut s, mut w, now) { changed = true }
-    }
+    if !changed && drawn && (!s.asked || now > d.made + AGE_NS) { d.look_ahead(mut s, mut w, now) }
+    if d.ready_rows(mut s, mut w, now, drawn) { changed = true }
+    if d.ready_preview(mut s, mut w, now) { changed = true }
     changed
 }
 
@@ -149,12 +147,10 @@ priv fn Desk.act(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.Fs } 
 }
 
 /// Lets go of the pictures, then tidies the file while nobody is waiting.
-priv fn Desk.put_away(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>, now: u64) needs { ui.WindowHost, std.sys.Fs } {
+priv fn Desk.put_away(mut d: Desk, mut w: ui.Window, now: u64) needs { ui.WindowHost, std.sys.Fs } {
     let used = std.mem.replace(mut d.used, false)
-    let _ = r.with_window(ui.app.MAIN) { mut w =>
-        for image in d.thumbs.values_view() { w.release_image(image) }
-        w.release_image(d.picture)
-    }
+    for image in d.thumbs.values_view() { w.release_image(image) }
+    w.release_image(d.picture)
     d.thumbs.clear()
     d.picture = ui.ImageId.none()
     if !used { return }
