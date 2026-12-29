@@ -24,7 +24,12 @@ pub fn close_index(move map: std.ReadMap) { try { std.ReadMap.close(move map)? }
 
 pub fn join_path(a: str, b: str) -> str {
     if a.is_empty() || b.starts_with("/") { return b.clone() }
-    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+    let sep: u64 = if a.ends_with("/") { 0 } else { 1 }
+    let out = std.text.with_capacity(a.len() + sep + b.len())
+    out.push(a)
+    if sep == 1 { out.push("/") }
+    out.push(b)
+    out
 }
 
 pub fn lower_ascii(s: str) -> str {

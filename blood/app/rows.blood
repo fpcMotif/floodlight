@@ -53,16 +53,6 @@ priv fn is_inside_app(b: [u8]) -> bool {
     false
 }
 
-priv fn join_root_path(root: str, path: str) -> str {
-    if root.is_empty() || path.starts_with("/") { return path.clone() }
-    let sep: u64 = if root.ends_with("/") { 0 } else { 1 }
-    let out = std.text.with_capacity(root.len() + sep + path.len())
-    out.push(root)
-    if sep == 1 { out.push("/") }
-    out.push(path)
-    out
-}
-
 priv fn row_after(a: Row, b: Row) -> bool {
     if a.score != b.score { return a.score < b.score }
     a.title.len() > b.title.len()
@@ -78,18 +68,33 @@ priv fn sort_rows(mut rows: Vec<Row>) {
     }
 }
 
-priv fn collect_rows(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], words: str, mut path_buf: std.bytes.Bytes) -> Vec<Row> {
+priv fn match_apps(apps: Vec<App>, words: str) -> Vec<Row> {
     let rows: Vec<Row> = []
-    if !apps.is_empty() {
-        let low = bloodlight.lower_ascii(words)
-        let terms = bloodlight.Query.parse(words).terms
-        for a in apps {
-            let score = if bloodlight.starts_with_fold(a.name, low) { APP_BONUS + APP_PREFIX_BONUS } else { APP_BONUS }
-            let matches = true
-            for t in terms { match bloodlight.score(a.name, t.text, 0) { .Some(s) => { score += s }, .None => { matches = false } } }
-            if matches { rows.push(Row { kind: .App, title: a.name.clone(), note: a.folder.clone(), target: a.path.clone(), score }) }
-        }
+    if apps.is_empty() { return rows }
+    let low = bloodlight.lower_ascii(words)
+    let terms = bloodlight.Query.parse(words).terms
+    for a in apps {
+        let score = if bloodlight.starts_with_fold(a.name, low) { APP_BONUS + APP_PREFIX_BONUS } else { APP_BONUS }
+        let matches = true
+        for t in terms { match bloodlight.score(a.name, t.text, 0) { .Some(s) => { score += s }, .None => { matches = false } } }
+        if matches { rows.push(Row { kind: .App, title: a.name.clone(), note: a.folder.clone(), target: a.path.clone(), score }) }
     }
+    rows
+}
+
+priv fn make_file_row(v: bloodlight.View, root: str, id_u32: u32, score: i32, mut path_buf: std.bytes.Bytes) -> Option<Row> {
+    let id = id_u32.to_u64()
+    if !v.path_into(id, mut path_buf) { return .None }
+    let path = std.text.from_utf8_lossy(path_buf.view_of())
+    let target = bloodlight.join_path(root, path)
+    let title = std.text.from_utf8_lossy(v.name(id))
+    .Some(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: move target, note: move path, score })
+}
+
+priv fn pack_hit(id: u32, score: i32) -> u64 { id.to_u64() | (score.to_u32().to_u64() << 32) }
+
+priv fn collect_rows(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], words: str, mut path_buf: std.bytes.Bytes) -> Vec<Row> {
+    let rows = match_apps(apps, words)
     if files is .Some(v) {
         let most = rows.len() + MAX_ROWS
         rows.reserve(std.num.min(hits.len(), MAX_ROWS) + 2)
@@ -101,7 +106,7 @@ priv fn collect_rows(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloo
             // Apps are listed above, and nobody looks for what is inside one.
             if is_inside_app(path_buf.view_of()) { continue }
             let path = std.text.from_utf8_lossy(path_buf.view_of())
-            let target = join_root_path(root, path)
+            let target = bloodlight.join_path(root, path)
             let title = std.text.from_utf8_lossy(v.name(id))
             rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: move target, note: move path, score: hit.score })
         }
@@ -136,7 +141,7 @@ pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, work
     collect_rows(apps, files, hits, words, mut path_buf)
 }
 
-fn find_reuse(apps: Vec<App>, files: Option<bloodlight.View>, text: str, filter: Filter, mut searcher: bloodlight.Searcher, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<(u32, i32)>) {
+fn find_reuse(apps: Vec<App>, files: Option<bloodlight.View>, text: str, filter: Filter, mut searcher: bloodlight.Searcher, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
     let words = text.trim()
     if words.is_empty() { return ([], []) }
     if files is .Some(v) {
@@ -168,28 +173,9 @@ priv fn app_before_hit(a: Row, v: bloodlight.View, h: bloodlight.Hit) -> bool {
     a.title.len() <= v.name(h.id.to_u64()).len()
 }
 
-priv fn make_file_row(v: bloodlight.View, root: str, id_u32: u32, score: i32, mut path_buf: std.bytes.Bytes) -> Option<Row> {
-    let id = id_u32.to_u64()
-    if !v.path_into(id, mut path_buf) { return .None }
-    let path = std.text.from_utf8_lossy(path_buf.view_of())
-    let target = join_root_path(root, path)
-    let title = std.text.from_utf8_lossy(v.name(id))
-    .Some(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: move target, note: move path, score })
-}
-
-priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight.Hit], words: str, filter: Filter, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<(u32, i32)>) {
-    let app_rows: Vec<Row> = []
-    if !apps.is_empty() {
-        let low = bloodlight.lower_ascii(words)
-        let terms = bloodlight.Query.parse(words).terms
-        for a in apps {
-            let score = if bloodlight.starts_with_fold(a.name, low) { APP_BONUS + APP_PREFIX_BONUS } else { APP_BONUS }
-            let matches = true
-            for t in terms { match bloodlight.score(a.name, t.text, 0) { .Some(s) => { score += s }, .None => { matches = false } } }
-            if matches { app_rows.push(Row { kind: .App, title: a.name.clone(), note: a.folder.clone(), target: a.path.clone(), score }) }
-        }
-        sort_rows(mut app_rows)
-    }
+priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight.Hit], words: str, filter: Filter, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
+    let app_rows = match_apps(apps, words)
+    sort_rows(mut app_rows)
     cands.clear()
     for hit in hits {
         if cands.len() == MAX_ROWS { break }
@@ -202,7 +188,7 @@ priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight
     let link = link_in(words)
     let keep = MAX_ROWS - 1 - (if link is .Some(_) { 1 } else { 0 })
     let out: Vec<Row> = std.Vec.with_capacity(std.num.min(app_rows.len() + cands.len(), AHEAD_ROWS) + 2)
-    let more: Vec<(u32, i32)> = []
+    let more: Vec<u64> = []
     let shown_eager: u64 = 0
     if move link is .Some(url) {
         out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 })
@@ -230,7 +216,7 @@ priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight
                 }
             } else {
                 if more.is_empty() { more.reserve(std.num.min(cands.len() - ci + 1, keep - taken)) }
-                more.push((hit.id, hit.score))
+                more.push(pack_hit(hit.id, hit.score))
             }
         }
         taken += 1
@@ -254,8 +240,8 @@ pub fn expand_answer(files: Option<bloodlight.View>, text: str, mut a: Answer) -
     a.rows.reserve(hits.len() + 2)
     let root = v.root_text()
     let path_buf = std.bytes.Bytes.with_capacity(256)
-    for hit in hits {
-        if make_file_row(v, root, hit.0, hit.1, mut path_buf) is .Some(r) { a.rows.push(move r) }
+    for h in hits {
+        if make_file_row(v, root, (h & 0xffff_ffffu64).to_u32(), (h >> 32).to_u32().to_i32(), mut path_buf) is .Some(r) { a.rows.push(move r) }
     }
     sort_rows(mut a.rows)
     if !link_row.is_empty() {
@@ -282,7 +268,7 @@ pub struct Answer {
     pub key: u64 = 0
     pub rows: Vec<Row> = []
     pub shown: Vec<u64> = []
-    pub more_hits: Vec<(u32, i32)> = []
+    pub more_hits: Vec<u64> = []
     /// The copies that answer the query: how many, and the ones near the screen, from `clips_from`.
     pub clips: Vec<ClipRow> = []
     pub clips_from: u64 = 0
@@ -318,9 +304,12 @@ pub fn likely_keys(query: str, rows: [Row]) -> str {
     std.text.from_utf8_lossy(keys)
 }
 
-fn index_stamp(index: str) -> Option<(u64, i64, u64, u64)> needs { std.sys.Fs } {
-    let st = try { std.sys.Fs.stat(index)? } catch { std.sys.IoError { .. } => { return .None } }
-    .Some((st.len, st.modified.ns, st.inode, st.dev))
+@derive(Copy, Eq)
+struct FileStamp { ok: bool = false, len: u64 = 0, ns: i64 = 0, ino: u64 = 0, dev: u64 = 0 }
+
+fn index_stamp(index: str) -> FileStamp needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(index)? } catch { std.sys.IoError { .. } => { return FileStamp {} } }
+    FileStamp { ok: true, len: st.len, ns: st.modified.ns, ino: st.inode, dev: st.dev }
 }
 
 priv fn drain_ask(asks: std.sync.Channel<Ask>, move first: Ask) -> Ask {
@@ -330,14 +319,14 @@ priv fn drain_ask(asks: std.sync.Channel<Ask>, move first: Ask) -> Ask {
     move ask
 }
 
-priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: Option<(u64, i64, u64, u64)>) -> Option<Ask> {
+priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: FileStamp) -> Option<Ask> {
     while true {
         if map.len() > 0 {
             let res = asks.recv_timeout(IDLE_MAP_NS)
             if res is .Err(.Closed) { return .None }
             if res is .Err(.Timeout) {
                 bloodlight.close_index(std.mem.replace(mut map, std.ReadMap.empty()))
-                stamp = .None
+                stamp = FileStamp {}
                 continue
             }
             let opt = (move res).ok()
@@ -353,11 +342,11 @@ priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: O
 pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.tasks.Tasks } {
     let map = std.ReadMap.empty()
     defer bloodlight.close_index(move map)
-    let stamp: Option<(u64, i64, u64, u64)> = .None
+    let stamp = FileStamp {}
     while true {
         let .Some(ask) = next_ask(asks, mut map, mut stamp) else { return }
         let cur_stamp = index_stamp(index)
-        if cur_stamp != stamp || (cur_stamp is .Some(_) && map.len() == 0) {
+        if cur_stamp != stamp || (cur_stamp.ok && map.len() == 0) {
             bloodlight.close_index(std.mem.replace(mut map, open_files(index)))
             stamp = cur_stamp
         }

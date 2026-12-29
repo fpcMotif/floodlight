@@ -280,6 +280,28 @@ priv fn run_step_single(v: View, q: Query, begins: [u8], column: [u8], keep: u32
     each(column, keep, want, 0, end, { i => if folders { w.folder(v, q, i) } else { w.offer(v, q, i, begins) } })
 }
 
+priv fn run_single_work(v: View, q: Query, k: u64, mut w: Work) {
+    w.best.clear()
+    if q.terms.is_empty() || k == 0 { return }
+    for _ in 0..k { w.best.push(NOTHING) }
+    w.worst = NOTHING
+    w.limit = std.i32.MAX
+    w.path.clear()
+    w.levels.truncate(1)
+    if w.levels.is_empty() { w.levels.push(Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }) }
+    else { w.levels[0] = Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] } }
+    w.todo.clear()
+    w.via = [NEVER; 8]
+    w.bounds = [0; 8]
+    let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
+    if !q.any_slash {
+        for t in q.terms { run_step_single(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, mut w) }
+        run_step_single(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, mut w)
+    }
+    run_step_single(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, mut w)
+    w.best.retain({ h => h != NOTHING })
+}
+
 priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want: u32, folders: bool, limit: i32, workers: u64, mut all: Vec<Hit>) needs { std.tasks.Tasks } {
     let worst = all[all.len() - 1]
     if worst.score > limit { return }
@@ -288,7 +310,7 @@ priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want:
     let n_workers = std.num.min(workers, end / size + 1)
     if n_workers <= 1 {
         let w = Work { best: std.mem.take(mut all), worst, limit, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
-        each(column, keep, want, 0, end, { i => if folders { w.folder(v, q, i) } else { w.offer(v, q, i, begins) } })
+        run_step_single(v, q, begins, column, keep, want, folders, limit, mut w)
         all = move w.best
         return
     }
@@ -312,18 +334,12 @@ priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want:
 pub fn search_with(v: View, text: str, k: u64, workers: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let q = Query.parse(text)
     if q.terms.is_empty() || k == 0 { return [] }
-    let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
     if workers <= 1 {
-        let w = Work { best: std.Vec.filled(k, NOTHING), worst: NOTHING, limit: std.i32.MAX, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
-        if !q.any_slash {
-            for t in q.terms { run_step_single(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, mut w) }
-            run_step_single(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, mut w)
-        }
-        run_step_single(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, mut w)
-        let all = move w.best
-        all.retain({ h => h != NOTHING })
-        return all
+        let w = Work { best: std.Vec.with_capacity(k), worst: NOTHING, limit: std.i32.MAX, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
+        run_single_work(v, q, k, mut w)
+        return move w.best
     }
+    let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
     let all = std.Vec.filled(k, NOTHING)
     if !q.any_slash {
         for t in q.terms { run_step(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, workers, mut all) }
@@ -350,25 +366,7 @@ pub fn Searcher.new(k: u64) -> Searcher {
 
 pub fn Searcher.run(mut s: Searcher, v: View, text: str, k: u64) {
     let q = parse_into(text, std.mem.take(mut s.terms))
-    s.w.best.clear()
-    if !q.terms.is_empty() && k > 0 {
-        for _ in 0..k { s.w.best.push(NOTHING) }
-        s.w.worst = NOTHING
-        s.w.limit = std.i32.MAX
-        s.w.path.clear()
-        s.w.levels.truncate(1)
-        s.w.levels[0] = Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }
-        s.w.todo.clear()
-        s.w.via = [NEVER; 8]
-        s.w.bounds = [0; 8]
-        let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
-        if !q.any_slash {
-            for t in q.terms { run_step_single(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, mut s.w) }
-            run_step_single(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, mut s.w)
-        }
-        run_step_single(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, mut s.w)
-        s.w.best.retain({ h => h != NOTHING })
-    }
+    run_single_work(v, q, k, mut s.w)
     s.terms = move q.terms
 }
 

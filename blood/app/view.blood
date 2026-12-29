@@ -164,24 +164,25 @@ priv fn draw_row(s: State, mut v: ui.View<Msg>, i: u64, is_clip: bool) {
     }
 }
 
-priv fn ext_range(name: str) -> Option<(u64, bool)> {
-    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return .None }
+priv fn ext_code(name: str) -> u64 {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return 0 }
     let from = dot + 1
-    if dot == 0 || from >= name.len() || name.len() - from > 16 { return .None }
-    let has_upper = false
+    if dot == 0 || from >= name.len() || name.len() - from > 16 { return 0 }
+    let upper: u64 = 0
     for i in from..name.len() {
         let c = name.byte(i)
-        if c >= 'A' && c <= 'Z' { has_upper = true; continue }
+        if c >= 'A' && c <= 'Z' { upper = 0x8000_0000; continue }
         let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+'
-        if !ok { return .None }
+        if !ok { return 0 }
     }
-    .Some((from, has_upper))
+    from | upper
 }
 
-priv fn emit_ext_icon(mut v: ui.View<Msg>, name: str, from: u64, has_upper: bool) {
+priv fn emit_ext_icon(mut v: ui.View<Msg>, name: str, code: u64) {
+    let from = code & 0x7fff_ffff
     let spec = ui.IconSpec { kind: .File, tint: .Native {} }
     let sz = ui.Size { w: ICON, h: ICON }
-    if !has_upper {
+    if (code & 0x8000_0000) == 0 {
         v.icon("icon", name[from..name.len()], sz, spec)
     } else {
         let low = std.text.with_capacity(name.len() - from)
@@ -199,9 +200,9 @@ priv fn emit_row_icon(mut v: ui.View<Msg>, r: Row) {
     match r.kind {
         .App => v.icon("icon", r.target, sz, spec)
         .Folder => v.icon("icon", "folder", sz, spec)
-        _ => match ext_range(r.title) {
-            .Some((from, has_upper)) => emit_ext_icon(mut v, r.title, from, has_upper)
-            .None => v.icon("icon", "dat", sz, spec)
+        _ => {
+            let code = ext_code(r.title)
+            if code != 0 { emit_ext_icon(mut v, r.title, code) } else { v.icon("icon", "dat", sz, spec) }
         }
     }
 }
@@ -212,10 +213,8 @@ priv fn emit_path_icon(mut v: ui.View<Msg>, path: str) {
     if path.ends_with(".app") { v.icon("icon", path, sz, spec); return }
     if path.ends_with("/") { v.icon("icon", "folder", sz, spec); return }
     let base = match std.bytes.rfind_byte(path, '/') { .Some(i) => path[i + 1..path.len()], .None => path }
-    match ext_range(base) {
-        .Some((from, has_upper)) => emit_ext_icon(mut v, base, from, has_upper)
-        .None => v.icon("icon", path, sz, spec)
-    }
+    let code = ext_code(base)
+    if code != 0 { emit_ext_icon(mut v, base, code) } else { v.icon("icon", path, sz, spec) }
 }
 
 priv fn symbol(mut v: ui.View<Msg>, name: IconName, t: Theme) {

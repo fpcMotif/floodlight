@@ -93,7 +93,6 @@ priv fn Filter.shows(f: Filter, k: Kind) -> bool {
 }
 
 pub fn Filter.places(f: Filter, rows: [Row]) -> Vec<u64> {
-    if f == .All { return std.Vec.from_fn(rows.len()) { i => i } }
     let out: Vec<u64> = std.Vec.with_capacity(rows.len())
     for i in 0..rows.len() { if f.shows(rows[i].kind) { out.push(i) } }
     out

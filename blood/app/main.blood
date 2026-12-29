@@ -46,12 +46,12 @@ pub const SCENE_CAPACITY: u64 = 96
 priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailboxes>, sem: std.sync.Semaphore, pending: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks } {
     let map = std.ReadMap.empty()
     defer bloodlight.close_index(move map)
-    let stamp: Option<(u64, i64, u64, u64)> = .None
+    let stamp = FileStamp {}
     while true {
         if map.len() > 0 {
             if !sem.acquire_timeout(1, std.time.Duration { ns: 2_000_000_000 }) {
                 bloodlight.close_index(std.mem.replace(mut map, std.ReadMap.empty()))
-                stamp = .None
+                stamp = FileStamp {}
                 continue
             }
         } else {
@@ -71,7 +71,7 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
         let .Some(ask) = move got else { if closed { return } else { continue } }
         ask.used = []
         let cur_stamp = index_stamp(index)
-        if cur_stamp != stamp || (cur_stamp is .Some(_) && map.len() == 0) {
+        if cur_stamp != stamp || (cur_stamp.ok && map.len() == 0) {
             bloodlight.close_index(std.mem.replace(mut map, open_files(index)))
             stamp = cur_stamp
         }
