@@ -46,7 +46,7 @@ pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
 pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
     let words = text.trim()
     if words.is_empty() { return [] }
-    let low = bloodlight.lower_bytes(words)
+    let low = words.ascii_lower_str()
     let terms = bloodlight.Query.parse(words).terms
     let rows: Vec<Row> = []
     for a in apps {
@@ -86,14 +86,14 @@ pub struct Ask { pub list: u64, pub query: str, pub keys: str, pub filter: Filte
 pub struct Answer { pub list: u64 = 0, pub key: u64 = 0, pub rows: Vec<Row> = [], pub shown: Vec<u64> = [] }
 
 pub fn likely_keys(query: str, rows: [Row]) -> str {
-    let words = bloodlight.lower_bytes(query)
+    let words = query.ascii_lower_str()
     let from = match std.bytes.rfind_byte(words, ' ') { .Some(i) => i + 1, .None => 0 }
     let last = words[from..words.len()]
     let counts = [0i64; 256]
     for r in rows {
-        let title = bloodlight.lower_bytes(r.title)
+        let title = r.title.ascii_lower_str()
         let next = std.bytes.find(title, 0, title.len(), last) + last.len()
-        if next < title.len() { counts[title[next].to_u64()] -= 1 }
+        if next < title.len() { counts[title.byte(next).to_u64()] -= 1 }
     }
     let keys = std.bytes.of_str(KEYS)
     keys.sort_by_key({ k => counts[k.to_u64()] })
