@@ -16,14 +16,13 @@ const RUN_CHUNK: u64 = 256
 /// Below this, starting tasks costs more than the search.
 const PARALLEL_FROM: u64 = 100_000
 const MAX_WORKERS: u64 = 8
-const NO_FLOOR: i32 = -2_147_483_648
+const NOTHING: Hit = Hit { id: 0, score: NEVER / 2, tie: std.u64.MAX }
 
 @derive(Copy, Eq, Show)
 pub struct Hit { pub id: u32, pub score: i32, tie: u64 }
 
-/// True when `a` ranks below `b`.
 @inline
-priv fn worse(a: Hit, b: Hit) -> bool { if a.score != b.score { a.score < b.score } else { a.tie > b.tie } }
+priv fn beats(a: Hit, b: Hit) -> bool { a.score > b.score || (a.score == b.score && a.tie < b.tie) }
 
 pub struct Term {
     pub text: Vec<u8>
@@ -31,16 +30,13 @@ pub struct Term {
     mask: u32
     /// The mask of what is left of the word after its first `i` bytes.
     rest: Vec<u32>
-    limits: Limits
     /// What it costs to match this word outside the name.
     miss: i32
-    tails: Tails
-    /// Where the word's columns begin in a `Trail`.
-    column: u64
     /// How many of its first bytes only a folder can match: those up to its last `/`, or one.
     least: u64
     head: u32
     head_mask: u32
+    most: i32
 }
 
 /// Words separated by spaces, all of which must match. A word with a `/` is matched against the
@@ -49,14 +45,11 @@ pub struct Query {
     pub terms: Vec<Term>
     pub mask: u32
     any_slash: bool
-    /// How many columns the words take in a `Trail`.
-    columns: u64
-    /// The most a match can score when one word matches only in the folders.
-    one_miss_most: i32
+    most: i32
 }
 
 pub fn Query.parse(text: str) -> Query {
-    let q = Query { terms: [], mask: 0, any_slash: false, columns: 0, one_miss_most: 0 - PATH_ONLY }
+    let q = Query { terms: [], mask: 0, any_slash: false, most: 0 }
     for word in text.split(" ") {
         if word.is_empty() { continue }
         if q.terms.len() == MAX_TERMS { break }
@@ -66,432 +59,220 @@ pub fn Query.parse(text: str) -> Query {
         let rest: Vec<u32> = []
         for i in 0..bytes.len() + 1 { rest.push(mask_of(bytes[i..bytes.len()])) }
         let head_mask = if bytes.len() >= 4 { 0xffff_ffffu32 } else { (1u32 << (bytes.len() * 8).to_u32()) - 1 }
-        let least: u64 = 1
-        for i in 0..bytes.len() { if bytes[i] == '/' { least = i + 1 } }
         let slash = bytes.contains('/')
-        let column = q.columns
-        q.columns += bytes.len() + 1
-        let term = Term { least, column, slash, miss: if slash { 0 } else { PATH_ONLY }, tails: Tails.of(bytes), mask: rest[0], limits: Limits.of(bytes), head: head_of(bytes), head_mask, rest: move rest, text: move bytes }
-        q.mask = q.mask | term.mask
-        q.any_slash = q.any_slash || term.slash
-        q.one_miss_most += most_in_path(term.text.len())
-        q.terms.push(move term)
+        let least = (std.bytes.rfind_byte(bytes, '/') ?? 0) + 1
+        let ideal = if slash { score(bytes, bytes, least) ?? 0 } else { (score(bytes, bytes, 0) ?? 0) - EXACT_NAME }
+        let most = ideal + CAMEL * (bytes.len() / 2).to_i32()
+        q.mask = q.mask | rest[0]
+        q.any_slash = q.any_slash || slash
+        q.most += most
+        q.terms.push(Term { least, slash, miss: if slash { 0 } else { PATH_ONLY }, most, mask: rest[0], head: head_of(bytes), head_mask, rest: move rest, text: move bytes })
     }
     q
 }
 
-/// The best `k` so far. The worst of them is at the root, so most candidates cost one comparison.
-pub struct Best { items: Vec<Hit>, k: u64 }
-
-pub fn Best.new(k: u64) -> Best { Best { items: Vec.with_capacity(k), k } }
+@inline
+priv fn Term.in_name(t: Term, mask: u32) -> bool { !t.slash && mask & t.mask == t.mask }
 
 @inline
-priv fn Best.is_full(b: Best) -> bool { b.k > 0 && b.items.len() == b.k }
-
-/// The score a candidate has to reach, once `k` are held.
-@inline
-priv fn Best.floor(b: Best) -> i32 { if b.is_full() { b.items[0].score } else { NO_FLOOR } }
-
-/// Whether an entry that scores at most `most` can still place.
-@inline
-priv fn Best.has_room(b: Best, v: View, id: u64, most: i32, floor: i32) -> bool {
-    if most < floor { return false }
-    if !b.is_full() || most > b.items[0].score { return true }
-    most == b.items[0].score && tie_of(v, id) < b.items[0].tie
-}
-
-pub fn Best.offer(mut b: Best, hit: Hit) {
-    if b.k == 0 { return }
-    if b.items.len() < b.k {
-        b.items.push(hit)
-        let i = b.items.len() - 1
-        while i > 0 {
-            let up = (i - 1) / 2
-            if !worse(b.items[i], b.items[up]) { break }
-            b.items.swap(i, up)
-            i = up
-        }
-        return
-    }
-    if !worse(b.items[0], hit) { return }
-    b.items[0] = hit
-    let i: u64 = 0
-    while true {
-        let low = 2 * i + 1
-        if low >= b.items.len() { break }
-        if low + 1 < b.items.len() && worse(b.items[low + 1], b.items[low]) { low += 1 }
-        if !worse(b.items[low], b.items[i]) { break }
-        b.items.swap(i, low)
-        i = low
-    }
-}
-
-/// Best first.
-pub fn Best.sorted(b: Best) -> Vec<Hit> {
-    let out = b.items.clone()
-    out.sort_by({ (x: Hit, y: Hit) -> std.Ordering => if worse(y, x) { .Less } else if worse(x, y) { .Greater } else { .Equal } })
-    out
+priv fn Term.most_in_name(t: Term, head: u32, hump: bool) -> i32 {
+    let most = if hump { t.most } else { t.most - CAMEL * (t.text.len() / 2).to_i32() }
+    if head & t.head_mask != t.head { return if head & 0xff == t.head & 0xff { most } else { most - BOUNDARY } }
+    let next = if t.text.len() < 4 { (head >> (t.text.len() * 8).to_u32()) & 0xff } else { 0 }
+    most + (if next == 0 || next == 46 { EXACT_NAME } else { NAME_PREFIX })
 }
 
 /// Fewer folders, then a shorter name, then the lower id.
 @inline
 priv fn tie_of(v: View, id: u64) -> u64 { (v.depth_of(id).to_u64() << 48) | (v.name_length(id) << 32) | id }
 
-/// One worker's results. `floor` is the highest score any worker knows a hit must reach.
-priv struct Work { best: Best, floor: i32 }
+@derive(Copy)
+priv struct Level { folder: u32, end: u64, reach: [u64; 8], whole: [i32; 8] }
+
+priv struct Work { worst: Hit, limit: i32, path: std.bytes.Bytes, levels: Vec<Level>, todo: Vec<u32>, via: [i32; 8], bounds: [i32; 8] }
 
 @inline
-priv fn Work.offer(mut w: Work, v: View, id: u64, total: i32) {
-    if total < w.floor { return }
-    w.best.offer(Hit { id: id.to_u32(), score: total, tie: tie_of(v, id) })
-    w.floor = std.num.max(w.floor, w.best.floor())
-}
+priv fn Work.has_room(w: Work, most: i32, tie: u64) -> bool { beats(Hit { id: 0, score: std.num.min(most, w.limit), tie }, w.worst) }
 
-/// Step 1, for a query of one word.
-priv fn prefix_range(v: View, t: Term, from: u64, to: u64, mut w: Work) {
-    let want = std.simd.u32x8.splat(t.head)
-    let keep = std.simd.u32x8.splat(t.head_mask)
-    let i = from
-    while i + 8 <= to {
-        let bits = ((std.simd.u32x8.load(v.heads, i * 4) & keep) == want).bitmask()
-        while bits != 0 {
-            prefix_one(v, t, i + bits.trailing_zeros().to_u64(), mut w)
-            bits = bits & (bits - 1)
-        }
-        i += 8
-    }
-    while i < to {
-        if v.head(i) & t.head_mask == t.head { prefix_one(v, t, i, mut w) }
-        i += 1
-    }
-}
-
-/// Whether a name that begins with a word of `size` bytes may have the whole word before its first
-/// dot. Past the fourth byte, telling would take reading the name.
 @inline
-priv fn ends_word(v: View, id: u64, size: u64) -> bool {
-    if v.name_length(id) == size || size >= 4 { return true }
-    (v.head(id) >> (size * 8).to_u32()) & 0xffu32 == 46u32
+priv fn Work.longest(w: Work, most: i32, word: [u8]) -> u64 {
+    let spare = most - w.worst.score
+    if spare < 31 { spare.to_u64() + 2 * word.len() } else { std.u64.MAX }
 }
 
-priv fn prefix_one(v: View, t: Term, id: u64, mut w: Work) {
-    let size = t.text.len()
-    let len = v.name_length(id)
-    if len < size { return }
-    if !w.best.has_room(v, id, t.limits.most_prefix(v.hump(id), ends_word(v, id, size)), w.floor) { return }
-    let name = v.name(id)
-    if !starts_with_fold(name, t.text) { return }
-    if score(name, t.text, 0) is .Some(s) { w.offer(v, id, s) }
-}
-
-/// Step 2. With `humps_only`, only names with a capital after a small letter can still place.
-priv fn name_range(v: View, q: Query, from: u64, to: u64, humps_only: bool, mut w: Work) {
-    let need = std.simd.u32x8.splat(q.mask)
-    let i = from
-    while i + 8 <= to {
-        let bits: u32 = if humps_only { v.humps[i / 8].to_u32() } else { 255 }
-        if bits != 0 { bits = bits & ((std.simd.u32x8.load(v.name_mask, i * 4) & need) == need).bitmask() }
-        while bits != 0 {
-            name_one(v, q, i + bits.trailing_zeros().to_u64(), mut w)
-            bits = bits & (bits - 1)
-        }
-        i += 8
-    }
-    while i < to {
-        if v.name_mask_of(i) & q.mask == q.mask { name_one(v, q, i, mut w) }
-        i += 1
-    }
-}
-
-priv fn name_one(v: View, q: Query, id: u64, mut w: Work) {
-    let hump = v.hump(id)
-    let head = v.head(id)
-    let most: i32 = 0
-    for t in q.terms {
-        if head & t.head_mask == t.head {
-            // Step 1 has been through these.
-            if q.terms.len() == 1 && starts_with_fold(v.name(id), t.text) { return }
-            most += t.limits.most_prefix(hump, true)
-        } else { most += t.limits.most(hump, head & 0xff == t.head & 0xff) }
-    }
-    if !w.best.has_room(v, id, most, w.floor) { return }
-    let name = v.name(id)
-    let total: i32 = 0
-    for t in q.terms {
-        let .Some(s) = score(name, t.text, 0) else { return }
-        total += s
-    }
-    w.offer(v, id, total)
-}
-
-/// One worker's place in the folders. `trail` is the path to the folder it is at. For every level of
-/// it, `reach` has how many bytes of each word the path so far can supply, and `whole` the word's
-/// score once that is all of it. Both begin with a row for the root, where nothing is matched. Runs
-/// come in the order of the file, so the next one mostly shares all but its last folder.
-/// `below` is about the last run that was entered.
-priv struct Place {
-    terms: u64
-    trail: Trail
-    reach: Vec<u8>
-    whole: Vec<i32>
-    todo: Vec<u32>
-    below: Vec<Below>
-}
-
-priv fn Place.new(q: Query) -> Place {
-    let n = q.terms.len()
-    Place {
-        terms: n
-        trail: Trail.new(q.columns)
-        reach: std.Vec.filled(n, 0u8)
-        whole: std.Vec.filled(n, NEVER)
-        todo: []
-        below: std.Vec.filled(n, NOT_BELOW)
-    }
-}
-
-/// Moves to the folder that holds `run`, and returns where its rows of `reach` and `whole` begin.
-priv fn Place.go(mut p: Place, v: View, q: Query, run: u64) -> u64 {
-    let n = p.terms
-    let first = v.run_from(run)
-    let at = v.parent_of(first)
+@inline
+priv fn folder_of(v: View, id: u64) -> u32 {
+    let parent = v.parent_of(id)
     // Only in a damaged file.
-    if at.to_u64() >= first { at = NO_PARENT }
-    let levels = p.trail.ids.len()
-    // A folder has a higher id than the one it is in, so the last level that is not below `at` is
-    // either `at` itself or a folder further up.
+    if parent.to_u64() < id { parent + 1 } else { 0 }
+}
+
+priv fn Work.enter(mut w: Work, v: View, q: Query, folder: u32) -> Level {
+    let at = folder
     while true {
-        while levels > 0 && (at == NO_PARENT || p.trail.ids[levels - 1] > at) { levels -= 1 }
-        if at == NO_PARENT || (levels > 0 && p.trail.ids[levels - 1] == at) { break }
-        p.todo.push(at)
-        let up = v.parent_of(at.to_u64())
-        at = if up != NO_PARENT && up >= at { NO_PARENT } else { up }
+        while w.levels[w.levels.len() - 1].folder > at { w.levels.truncate(w.levels.len() - 1) }
+        if w.levels[w.levels.len() - 1].folder == at { break }
+        w.todo.push(at)
+        at = folder_of(v, at.to_u64() - 1)
     }
-    p.trail.truncate(levels)
-    p.reach.truncate((levels + 1) * n)
-    p.whole.truncate((levels + 1) * n)
-    while !p.todo.is_empty() {
-        let folder = p.todo[p.todo.len() - 1]
-        p.todo.truncate(p.todo.len() - 1)
-        let name = v.name(folder.to_u64())
-        let above = p.trail.ids.len() * n
-        p.trail.push(folder, name)
-        for i in 0..n {
+    let level = w.levels[w.levels.len() - 1]
+    w.path.truncate(level.end)
+    while w.todo.try_pop() is .Some(next) {
+        let name = v.name(next.to_u64() - 1)
+        w.path.push_bytes(name)
+        w.path.push_byte('/')
+        level.folder = next
+        level.end = w.path.len()
+        for i in 0..q.terms.len() {
             let text: [u8] = q.terms[i].text
-            let j = p.reach[above + i].to_u64()
-            let whole = p.whole[above + i]
-            if j < text.len() {
-                for c in name { if lower(c) == text[j] { j += 1; if j == text.len() { break } } }
-                if j < text.len() && text[j] == '/' { j += 1 }
-                if j == text.len() { whole = score(p.trail.path, text, p.trail.path.len()) ?? NEVER }
-            }
-            p.reach.push(j.to_u8())
-            p.whole.push(whole)
+            if level.reach[i] == text.len() { continue }
+            let (taken, _) = forward(name, name.len(), text, 0, level.reach[i])
+            if taken < text.len() && text[taken] == '/' { taken += 1 }
+            level.reach[i] = taken
+            if taken == text.len() { level.whole[i] = score(w.path, text, level.end) ?? NEVER }
         }
+        w.levels.push(level)
     }
-    p.trail.ids.len() * n
+    level
 }
 
-/// Works out what the words that end in a name can score below the folder `p` is at.
-priv fn Place.enter(mut p: Place, q: Query, at: u64) {
-    for i in 0..p.terms {
-        let t = q.terms[i]
-        let reach = p.reach[at + i].to_u64()
-        p.below[i] = if reach < t.least || reach == t.text.len() { NOT_BELOW } else { Below.of(mut p.trail, t.tails, t.text, t.column, t.least, reach) }
-    }
-}
-
-/// Adds up the most each word can score. Unless a word has a `/`, one of them has to miss the name,
-/// because step 2 has been through the rest.
-priv struct Total { most: i32, cheapest_miss: i32 }
-
-@inline
-priv fn Total.add(mut t: Total, in_name: i32, below: i32) {
-    let one = std.num.max(in_name, below)
-    t.most += one
-    t.cheapest_miss = std.num.min(t.cheapest_miss, one - below)
-}
-
-@inline
-priv fn Total.value(t: Total, q: Query) -> i32 { if q.any_slash { t.most } else { t.most - t.cheapest_miss } }
-
-/// Step 3, for one run.
-priv fn folder_run(v: View, q: Query, run: u64, mut place: Place, mut w: Work) {
-    let n = place.terms
-    let at = place.go(v, q, run)
+priv fn Work.folder(mut w: Work, v: View, q: Query, run: u64, best: std.sync.Mutex<Vec<Hit>>) {
+    let from = v.run_from(run)
+    let level = w.enter(v, q, folder_of(v, from))
     let names = v.run_names_of(run)
     let left: u32 = 0
-    let rough = Total { most: 0, cheapest_miss: 0 - NEVER * 2 }
-    for i in 0..n {
+    let most: i32 = 0
+    for i in 0..q.terms.len() {
         let t = q.terms[i]
-        let reach = place.reach[at + i].to_u64()
+        let reach = level.reach[i]
         left = left | t.rest[reach]
-        rough.add(
-            if !t.slash && names & t.mask == t.mask { t.limits.most_prefix(true, true) } else { NEVER },
-            if reach < t.least { NEVER } else if reach == t.text.len() { place.whole[at + i] - t.miss } else { t.tails.most_below() - t.miss }
-        )
+        w.via[i] = (if reach == t.text.len() { level.whole[i] } else if reach < t.least { NEVER } else { t.most }) - t.miss
+        most += if t.in_name(names) { std.num.max(w.via[i], t.most + EXACT_NAME) } else { w.via[i] }
     }
-    if names & left != left || rough.value(q) < std.num.max(w.floor, NEVER / 2) { return }
-    place.enter(q, at)
-    // The same again now that the folders' share is exact. `apart` is the score when every word
-    // misses the name: once that is too low, at least one has to be in it.
-    let exact = Total { most: 0, cheapest_miss: 0 - NEVER * 2 }
-    let apart: i32 = 0
-    for i in 0..n {
+    let tie = v.depth_of(from).to_u64() << 48
+    if names & left != left || !w.has_room(most, tie) { return }
+    for i in 0..q.terms.len() {
         let t = q.terms[i]
-        let below = std.num.max(place.whole[at + i], place.below[i].start_humped) - t.miss
-        exact.add(if !t.slash && names & t.mask == t.mask { t.limits.most_prefix(true, true) } else { NEVER }, below)
-        apart = std.num.max(apart + below, NEVER)
-    }
-    if exact.value(q) < std.num.max(w.floor, NEVER / 2) { return }
-    let some_in_name = n > 1 && apart < w.floor
-    let from = v.run_from(run)
-    let to = v.run_to(run)
-    let need = std.simd.u32x8.splat(left)
-    let i = from
-    while i < to {
-        let bits: u32 = 0
-        let step: u64 = 1
-        if i + 8 <= to {
-            let masks = std.simd.u32x8.load(v.name_mask, i * 4)
-            bits = ((masks & need) == need).bitmask()
-            if some_in_name && bits != 0 {
-                let some: u32 = 0
-                for t in q.terms { if !t.slash { let all = std.simd.u32x8.splat(t.mask); some = some | ((masks & all) == all).bitmask() } }
-                bits = bits & some
-            }
-            step = 8
-        } else if v.name_mask_of(i) & left == left { bits = 1 }
-        while bits != 0 {
-            folder_one(v, q, at, i + bits.trailing_zeros().to_u64(), mut place, mut w)
-            bits = bits & (bits - 1)
+        if !t.slash || level.reach[i] == t.text.len() { continue }
+        let exact = NEVER
+        for x in t.least..level.reach[i] + 1 {
+            w.path.truncate(level.end)
+            w.path.push_bytes(t.text[x..t.text.len()])
+            exact = std.num.max(exact, score_window(w.path, t.text, level.end, w.path.len(), w.longest(most, t.text)) + CAMEL * ((t.text.len() - x) / 2).to_i32())
         }
-        i += step
+        most += exact - w.via[i]
+        w.via[i] = exact
+        if !w.has_room(most, tie) { return }
     }
+    each(v.name_mask, left, left, from, v.run_to(run), { id => w.offer(v, q, id, best) })
 }
 
-priv fn folder_one(v: View, q: Query, at: u64, id: u64, mut place: Place, mut w: Work) {
+@inline
+priv fn Work.offer(mut w: Work, v: View, q: Query, id: u64, best: std.sync.Mutex<Vec<Hit>>) {
     let mask = v.name_mask_of(id)
     let head = v.head(id)
     let hump = v.hump(id)
-    let limit = Total { most: 0, cheapest_miss: 0 - NEVER * 2 }
-    for i in 0..place.terms {
+    let most: i32 = 0
+    for i in 0..q.terms.len() {
         let t = q.terms[i]
-        let in_name = NEVER
-        if !t.slash && mask & t.mask == t.mask {
-            in_name = if head & t.head_mask == t.head { t.limits.most_prefix(hump, ends_word(v, id, t.text.len())) }
-                else { t.limits.most(hump, head & 0xff == t.head & 0xff) }
-        }
-        limit.add(in_name, std.num.max(place.whole[at + i], place.below[i].most(hump, head)) - t.miss)
+        let bound = if t.in_name(mask) { t.most_in_name(head, hump) } else { w.via[i] }
+        w.bounds[i] = bound
+        most += bound
     }
-    let most = limit.value(q)
-    if most < NEVER / 2 || !w.best.has_room(v, id, most, w.floor) { return }
-    let name = v.name(id)
-    let total: i32 = 0
-    let missed = q.any_slash
-    for i in 0..place.terms {
-        let t = q.terms[i]
-        if !t.slash && mask & t.mask == t.mask { if score(name, t.text, 0) is .Some(s) { total += s; continue } }
-        missed = true
-        total -= t.miss
-        if place.whole[at + i] != NEVER { total += place.whole[at + i]; continue }
-        let reach = place.reach[at + i].to_u64()
-        if reach < t.least { return }
-        let .Some(s) = place.trail.score(name, t.text, t.column, reach) else { return }
-        total += s
-    }
-    // Step 2 has been through the entries whose names match every word.
-    if missed { w.offer(v, id, total) }
+    if most >= w.worst.score { w.entry(v, q, id, mask, head, most, best) }
 }
 
-/// Step 3, for a range of runs.
-priv fn folder_range(v: View, q: Query, from: u64, to: u64, mut place: Place, mut w: Work) {
-    let need = std.simd.u32x8.splat(q.mask)
-    let r = from
-    while r < to {
+priv fn Work.entry(mut w: Work, v: View, q: Query, id: u64, mask: u32, head: u32, bound: i32, best: std.sync.Mutex<Vec<Hit>>) {
+    let most = bound
+    let tie = tie_of(v, id)
+    if !w.has_room(most, tie) { return }
+    let name = v.name(id)
+    let text = v.names[std.num.min(std.bytes.load_u32_le(v.name_off, id * 4).to_u64(), v.names.len())..v.names.len()]
+    for i in 0..q.terms.len() {
+        let t = q.terms[i]
+        if t.in_name(mask) {
+            let spare = most - w.worst.score + (if head & 0xff == t.head & 0xff { 0 } else { BOUNDARY })
+            most -= w.bounds[i]
+            let window: Option<(u64, u64)> = .None
+            if name.len() <= 64 && text.len() >= 64 { window = window_of(text, name.len(), t.text) } else {
+                let (done, end) = forward(text, name.len(), t.text, 0, 0)
+                if done == t.text.len() { window = .Some((start_of(name, t.text, end, std.u64.MAX), end)) }
+            }
+            if window is .Some((start, end)) {
+                if spare < 31 && ((end - start).to_i32() > 2 * t.text.len().to_i32() + spare || 2 * (NAME_START - bonus_at(name, start, 0)) > spare) { return }
+                most += score_from(name, t.text, 0, start)
+                if !w.has_room(most, tie) { return }
+                continue
+            }
+            most += w.via[i]
+            if !w.has_room(most, tie) { return }
+        }
+        let level = w.levels[w.levels.len() - 1]
+        if level.reach[i] == t.text.len() { continue }
+        let (done, end) = forward(text, name.len(), t.text, 0, level.reach[i])
+        if done < t.text.len() { return }
+        w.path.truncate(level.end)
+        w.path.push_bytes(name)
+        most -= w.via[i]
+        most += score_window(w.path, t.text, level.end, level.end + end, w.longest(most + t.most - t.miss, t.text)) - t.miss
+        if !w.has_room(most, tie) { return }
+    }
+    let hit = Hit { id: id.to_u32(), score: most, tie }
+    w.worst = best.with({ mut b =>
+        let last = b.len() - 1
+        let i = std.slice.partition_point(b, { x => beats(x, hit) })
+        if i <= last && b[i] != hit {
+            b.copy_within(i + 1, i, last - i)
+            b[i] = hit
+        }
+        b[last]
+    })
+}
+
+@inline
+priv fn each(column: [u8], keep: u32, want: u32, from: u64, to: u64, f: |u64| -> ()) {
+    let rows = column[from * 4..to * 4]
+    let at: u64 = 0
+    while at < rows.len() {
         let bits: u32 = 0
-        let step: u64 = 1
-        if r + 8 <= to {
-            bits = ((std.simd.u32x8.load(v.run_paths, r * 4) & need) == need).bitmask()
-            step = 8
-        } else if std.bytes.load_u32_le(v.run_paths, r * 4) & q.mask == q.mask { bits = 1 }
+        for j in 0..std.num.min(32, (rows.len() - at) / 4) { if std.bytes.load_u32_le(rows, at + j * 4) & keep == want { bits = bits | (1u32 << j.to_u32()) } }
         while bits != 0 {
-            folder_run(v, q, r + bits.trailing_zeros().to_u64(), mut place, mut w)
+            f(from + at / 4 + bits.trailing_zeros().to_u64())
             bits = bits & (bits - 1)
         }
-        r += step
+        at += 128
     }
 }
 
-priv fn raise(shared: std.sync.Atomic<i32>, to: i32) -> i32 {
-    let now = shared.load(.Relaxed)
-    while now < to {
-        let (seen, done) = shared.compare_exchange(now, to, .Relaxed, .Relaxed)
-        if done { return to }
-        now = seen
-    }
-    now
-}
-
-@derive(Copy, Eq)
-priv enum Step { Prefix, Names, Humps, Folders }
-
-/// Takes chunks of one step until none are left.
-priv fn work(v: View, q: Query, step: Step, k: u64, next: std.sync.Atomic<u64>, shared: std.sync.Atomic<i32>) -> Best {
-    let w = Work { best: Best.new(k), floor: NO_FLOOR }
-    let place = Place.new(q)
-    let end = if step == .Folders { v.runs } else { v.count }
-    let size = if step == .Folders { RUN_CHUNK } else { CHUNK }
-    while true {
-        let from = next.fetch_add(size, .Relaxed)
-        if from >= end { break }
-        let to = std.num.min(from + size, end)
-        w.floor = std.num.max(w.floor, raise(shared, w.floor))
-        match step {
-            .Prefix => prefix_range(v, q.terms[0], from, to, mut w)
-            .Names => name_range(v, q, from, to, false, mut w)
-            .Humps => name_range(v, q, from, to, true, mut w)
-            .Folders => folder_range(v, q, from, to, mut place, mut w)
-        }
-    }
-    let _ = raise(shared, w.floor)
-    let Work { best, .. } = move w
-    best
-}
-
-priv fn run_step(v: View, q: Query, step: Step, workers: u64, mut all: Best) needs { std.tasks.Tasks } {
+priv fn run_step(v: View, q: Query, column: [u8], keep: u32, want: u32, folders: bool, limit: i32, workers: u64, best: std.sync.Mutex<Vec<Hit>>) needs { std.tasks.Tasks } {
+    if best.with({ mut b => b[b.len() - 1].score }) > limit { return }
     let next = std.sync.Atomic.new(0u64)
-    let shared = std.sync.Atomic.new(all.floor())
-    if workers < 2 || (step == .Folders && v.runs <= RUN_CHUNK) {
-        for hit in work(v, q, step, all.k, next, shared).items { all.offer(hit) }
-        return
-    }
-    let ids: Vec<u64> = []
-    for i in 0..workers { ids.push(i) }
-    let k = all.k
-    let found = std.tasks.par_map(ids, { _i => work(v, q, step, k, next, shared) })
-    for one in found { for hit in one.items { all.offer(hit) } }
+    let end = column.len() / 4
+    let size = if folders { RUN_CHUNK } else { CHUNK }
+    std.tasks.parallel_for(std.num.min(workers, end / size + 1), { _ =>
+        let w = Work { worst: NOTHING, limit, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
+        while true {
+            let from = next.fetch_add(size, .Relaxed)
+            if from >= end { break }
+            w.worst = best.with({ mut b => b[b.len() - 1] })
+            each(column, keep, want, from, std.num.min(from + size, end), { i => if folders { w.folder(v, q, i, best) } else { w.offer(v, q, i, best) } })
+        }
+    })
 }
 
 /// The best `k` entries for `text`, best first, on at most `workers` threads.
 pub fn search_with(v: View, text: str, k: u64, workers: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let q = Query.parse(text)
-    let all = Best.new(k)
-    if q.terms.is_empty() || v.count == 0 || k == 0 { return [] }
+    if q.terms.is_empty() || k == 0 { return [] }
+    let best = std.sync.Mutex.new(std.Vec.filled(k, NOTHING))
     if !q.any_slash {
-        let step = Step.Names
-        let skip = false
-        if q.terms.len() == 1 {
-            run_step(v, q, .Prefix, workers, mut all)
-            let limits = q.terms[0].limits
-            skip = all.floor() > limits.most(true, true)
-            if all.floor() > limits.most(false, true) { step = .Humps }
-        }
-        if !skip { run_step(v, q, step, workers, mut all) }
-        if all.floor() > q.one_miss_most { return all.sorted() }
+        for t in q.terms { run_step(v, q, v.heads, t.head_mask, t.head, false, std.i32.MAX, workers, best) }
+        run_step(v, q, v.name_mask, q.mask, q.mask, false, q.most, workers, best)
     }
-    run_step(v, q, .Folders, workers, mut all)
-    all.sorted()
+    run_step(v, q, v.run_paths, q.mask, q.mask, true, if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }, workers, best)
+    let all = (move best).into_inner()
+    all.retain({ h => h != NOTHING })
+    all
 }
 
 pub fn search(v: View, text: str, k: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
