@@ -22,19 +22,72 @@ pub fn open_index(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys
 /// The file was only read, so a failed unmap loses nothing.
 pub fn close_index(move map: std.ReadMap) { try { std.ReadMap.close(move map)? } catch { _ => {} } }
 
-pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
-    let b = scan(root)?
-    // Renamed into place, because the old file may still be mapped.
-    let file = std.sys.AtomicFile.create(path, 0o600)?
-    try { file.write_all(b.encode())? } catch { e => {
-        (move file).abort()
-        fail e
-    } }
-    (move file).commit()?
-    b.len()
+pub fn join_path(a: str, b: str) -> str {
+    if a.is_empty() || b.starts_with("/") { return b.clone() }
+    let sep: u64 = if a.ends_with("/") { 0 } else { 1 }
+    let out = std.text.with_capacity(a.len() + sep + b.len())
+    out.push(a)
+    if sep == 1 { out.push("/") }
+    out.push(b)
+    out
 }
 
-fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 3) }
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn write_all_at(fd: std.os.Fd, mut at: u64, data: [u8], path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = std.sys.Fs.write_at(fd, at, data[off..data.len()])?
+        if n == 0 { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 5 } } }
+        off += n
+        at += n
+    }
+}
+
+pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
+    let tree = scan_tree(root)?
+    let n = tree.entry_len.len()
+    // Renamed into place, because the old file may still be mapped.
+    let tmp = "$path.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreate, 0o600)?
+    let ok = try {
+        std.sys.Fs.truncate(fd, 0)?
+        write_tree(tree, root, fd, tmp)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
+    } catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        fail e
+    } }
+    let _ = ok
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.rename(tmp, path)?
+    n
+}
+
+fn ms(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+pub fn sort_u64(mut v: Vec<u64>) {
+    for i in 1..v.len() {
+        let key = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = key
+    }
+}
 
 priv fn hit_line(v: View, h: Hit) -> str { "${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n" }
 
@@ -58,7 +111,7 @@ priv fn dump(v: View, queries: Vec<str>, k: u64) -> str needs { std.tasks.Tasks 
 }
 
 priv fn spread(kind: str, mut took: Vec<u64>) -> str {
-    took.sort()
+    sort_u64(mut took)
     "${kind}_p50_ms=${ms(took[RUNS / 2])} ${kind}_max_ms=${ms(took[RUNS - 1])}"
 }
 

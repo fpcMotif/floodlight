@@ -11,3 +11,4 @@ void bloodlight_clipboard_drop(void) {}
 int32_t bloodlight_clipboard_put(int32_t, const uint8_t *, uint64_t) { return 0; }
 int32_t bloodlight_clipboard_paste(void) { return 0; }
 int32_t bloodlight_picture_load(const uint8_t *, uint64_t, uint32_t) { return 0; }
+int32_t bloodlight_open(int32_t, const uint8_t *, uint64_t) { return 0; }

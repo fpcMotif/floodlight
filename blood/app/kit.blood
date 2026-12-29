@@ -1,0 +1,220 @@
+/// Local Liquid Glass theme, minimal widgets, native SF Symbols, and text fitting.
+namespace bloodlight.app
+
+pub struct Theme {
+    pub accent: ui.Color
+    pub accent_foreground: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub foreground: ui.Color
+    pub muted: ui.Color
+    pub field_placeholder: ui.Color
+    pub field_foreground: ui.Color
+    pub surface: ui.Color
+    pub surface_secondary: ui.Color
+    pub border: ui.Color
+    pub fill: ui.Color
+    pub fill_hover: ui.Color
+    pub fill_pressed: ui.Color
+    pub radius: f32 = 8.0
+    pub field_radius: f32 = 12.0
+    pub border_width: f32 = 1.0
+    pub font_xs: f32 = 12.0
+    pub font_sm: f32 = 14.0
+    pub font_lg: f32 = 20.0
+}
+
+@derive(Copy, Eq)
+pub enum IconName { Search, Clipboard, Globe, Pin, Link, CodeXml, Image, FileText }
+
+@derive(Copy)
+pub struct TextSpec {
+    pub size: f32 = 0.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub line_height: f32 = 0.0
+    pub muted: bool = false
+    pub width: ui.Sizing = .Hug
+    pub align: ui.TextAlign = .Left
+}
+
+@derive(Copy)
+pub struct BtnSpec {
+    pub small: bool = false
+    pub primary: bool = true
+}
+
+pub fn rgba32(v: u32) -> ui.Color {
+    ui.Color.from_rgb(v >> 8, (v & 0xff).to_f32() / 255.0)
+}
+
+priv fn min_alpha(bg: f32, res: f32) -> f32 {
+    if res < bg && bg > 0.0 { return (bg - res) / bg }
+    if res > bg && bg < 1.0 { return (res - bg) / (1.0 - bg) }
+    0.0
+}
+
+pub fn for_blend(c: ui.Color, ground: ui.Color) -> ui.Color {
+    if c.a <= 0.0 || c.a >= 1.0 { return c }
+    let dest = ground.over_srgb(c, c.a)
+    let a = std.f32.max(c.a, std.f32.max(min_alpha(ground.r, dest.r), std.f32.max(min_alpha(ground.g, dest.g), min_alpha(ground.b, dest.b))))
+    ui.Color {
+        r: std.f32.clamp(ground.r + (dest.r - ground.r) / a, 0.0, 1.0)
+        g: std.f32.clamp(ground.g + (dest.g - ground.g) / a, 0.0, 1.0)
+        b: std.f32.clamp(ground.b + (dest.b - ground.b) / a, 0.0, 1.0)
+        a
+    }
+}
+
+priv fn cube(x: f32) -> f32 { x * x * x }
+
+priv fn to_oklab(c: ui.Color) -> (f32, f32, f32) {
+    let l = std.f32.cbrt(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b)
+    let m = std.f32.cbrt(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b)
+    let s = std.f32.cbrt(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b)
+    (
+        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    )
+}
+
+pub fn mix_oklab(x: ui.Color, y: ui.Color, t: f32) -> ui.Color {
+    let a = x.a * (1.0 - t)
+    let b = y.a * t
+    if a + b <= 0.0 { return ui.Color.clear() }
+    let u = to_oklab(x)
+    let v = to_oklab(y)
+    let q = b / (a + b)
+    let ol = u.0 + (v.0 - u.0) * q
+    let oa = u.1 + (v.1 - u.1) * q
+    let ob = u.2 + (v.2 - u.2) * q
+    let l = cube(ol + 0.3963377774 * oa + 0.2158037573 * ob)
+    let m = cube(ol - 0.1055613458 * oa - 0.0638541728 * ob)
+    let s = cube(ol - 0.0894841775 * oa - 1.291485548 * ob)
+    ui.Color {
+        r: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        g: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        b: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        a: std.f32.clamp(a + b, 0.0, 1.0)
+    }
+}
+
+priv fn symbol_name(name: IconName) -> str {
+    match name {
+        .Clipboard => "doc.on.clipboard"
+        .CodeXml => "chevron.left.forwardslash.chevron.right"
+        .FileText => "doc.text"
+        .Globe => "globe"
+        .Image => "photo"
+        .Link => "link"
+        .Pin => "pin"
+        .Search => "magnifyingglass"
+    }
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, name: IconName, size: f32, tint: ui.Color, label: str) {
+    v.icon(key, symbol_name(name), ui.Size { w: size, h: size }, ui.IconSpec { kind: .Symbol, pt_size: size, tint: .Color { color: tint } })
+    if !label.is_empty() { v.describe(ui.READ_ONLY, label) }
+}
+
+pub fn ui_button_desc(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg, flags: u8, desc: str) {
+    let h: f32 = if spec.small { 32.0 } else { 36.0 }
+    let pt = if spec.small { t.font_xs } else { t.font_sm }
+    let px: f32 = if spec.small { 12.0 } else { 16.0 }
+    let (fill, fg, hover, down) = if spec.primary {
+        (t.accent, t.accent_foreground, t.accent_hover, t.accent_pressed)
+    } else {
+        (t.fill, t.foreground, t.fill_hover, t.fill_pressed)
+    }
+    let owner = v.scope_id().child(key)
+    let style = ui.Style {
+        font: ui.Font { size_pt: pt, face: ui.FACE_MEDIUM, explicit_face: true }
+        pad: ui.Insets.xy(px, 0.0)
+        color: .Some(fg)
+        bg: .Some(for_blend(fill, t.surface))
+        border: .Some(t.border)
+        border_w: 0.0
+        focus_for: owner
+        radius: h * 0.5
+        hover_bg: .Some(for_blend(hover, t.surface))
+        pressed_bg: .Some(for_blend(down, t.surface))
+        text_trim: .Cap
+        text_align: .Some(.Center)
+        transition: .Curve(motion.SNAP.enter)
+    }
+    v.button_box(key, label, .Hug, .Fixed(h), v.style(style), move press)
+    v.describe(flags, desc)
+}
+
+pub fn ui_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg) {
+    ui_button_desc(mut v, key, label, t, spec, move press, 0u8, "")
+}
+
+pub fn ui_text(mut v: ui.View<Msg>, key: str, value: str, t: Theme, spec: TextSpec) {
+    let size = if spec.size > 0.0 { spec.size } else { t.font_sm }
+    let c = if spec.muted { t.muted } else { t.foreground }
+    let explicit = spec.line_height > 0.0
+    let base_pitch = if size <= 12.0 { size * (20.0 / 12.0) }
+        else if size <= 14.0 { 20.0 + (size - 12.0) * 2.0 }
+        else if size <= 16.0 { 24.0 + (size - 14.0) * 2.0 }
+        else { std.f32.max(28.0, size * 1.5) }
+    let pitch = if explicit { spec.line_height } else { base_pitch }
+    let face = ui.Font { size_pt: size, face: spec.face, explicit_face: true, align: spec.align, line_height: pitch, trim_line_height: !explicit }
+    v.text_box(key, value, spec.width, .Hug, v.style(ui.Style { color: .Some(c), font: face }))
+}
+
+pub fn ui_empty_state(mut v: ui.View<Msg>, key: str, t: Theme, title: str, description: str, clear_btn: bool) {
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.all(8.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        if !title.is_empty() {
+            let st = v.style(ui.Style { color: .Some(t.foreground), font: ui.Font { size_pt: t.font_sm, face: ui.FACE_MEDIUM, explicit_face: true }, text_trim: .Cap, text_align: .Some(.Center) })
+            v.text_box("title", title, .Fill, .Hug, st)
+            v.describe_heading()
+        }
+        if !description.is_empty() {
+            ui_text(mut v, "description", description, t, TextSpec { muted: true, size: t.font_sm, width: .Fill, align: .Center })
+        }
+        v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            if clear_btn { ui_button(mut v, "clear", "Clear Search", t, BtnSpec {}, Msg.Clear) }
+        }
+    }
+    v.describe(ui.READ_ONLY, title)
+}
+
+pub fn ui_color_swatch(mut v: ui.View<Msg>, key: str, rgba: [u8; 4], label: str, size: f32, t: Theme) {
+    let raw = ui.Color.srgb(rgba[0], rgba[1], rgba[2], rgba[3].to_f32() / 255.0)
+    let paint = if rgba[3] < 255 { rgba32(0xf3f3f3ff).over_srgb(raw, raw.a) } else { raw }
+    let edge = t.foreground.with_alpha(t.foreground.a * 0.12)
+    let st = ui.Style { bg: .Some(paint), corners: .Capsule, border: .Some(edge), border_w: 1.0, focus_for: v.scope_id().child(key) }
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(st) }) { mut _v => () }
+    v.describe(ui.READ_ONLY, label)
+}
+
+pub fn fit_text(s: str, max_chars: u64, middle: bool) -> str {
+    let n = s.len()
+    let count: u64 = 0
+    for i in 0..n { if (s.byte(i) & 0xc0u8) != 0x80u8 { count += 1 } }
+    if count <= max_chars || max_chars <= 1 { return s.clone() }
+    let keep = max_chars - 1
+    let head = if middle { keep / 2 } else { keep }
+    let tail = if middle { keep - head } else { 0 }
+    let head_end: u64 = 0
+    let seen: u64 = 0
+    for i in 0..n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if seen == head { head_end = i; break }
+            seen += 1
+        }
+    }
+    if tail == 0 { return "${s[0..head_end]}…" }
+    let tail_start = n
+    let left: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            left += 1
+            if left == tail { tail_start = i; break }
+        }
+    }
+    "${s[0..head_end]}…${s[tail_start..n]}"
+}

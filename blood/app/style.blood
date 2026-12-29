@@ -6,25 +6,30 @@
 /// are glass. Rows are plain, and the chosen row is a soft light one.
 namespace bloodlight.app
 
-pub fn look() -> hero.theme.Theme {
-    let fill: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff17))
-    let fill_hover: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff2b))
-    hero.theme.ThemeDocument {
-        appearance: .Dark, accent: .Some(accent()), accent_foreground: .Some(hero.core.rgba32(0xffffffff))
-        foreground: .Some(hero.core.rgba32(0xf5f5f5ff)), muted: .Some(white(0.72)), field_placeholder: .Some(white(0.58))
-        surface: .Some(hero.core.rgba32(0x101016ff)), surface_secondary: .Some(white(0.06)), border: .Some(white(0.16))
-        default: fill, default_hover: fill_hover, fill, fill_hover
-    }.resolve()
+pub fn look() -> Theme {
+    let a = accent()
+    let afg = rgba32(0xffffffff)
+    let fg = rgba32(0xf5f5f5ff)
+    let fill = rgba32(0xffffff17)
+    let fill_hover = rgba32(0xffffff2b)
+    let ah = mix_oklab(a, afg, 0.10)
+    let ap = mix_oklab(ah, ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, 0.10)
+    Theme {
+        accent: a, accent_foreground: afg, accent_hover: ah, accent_pressed: ap
+        foreground: fg, muted: white(0.72), field_placeholder: white(0.58), field_foreground: fg
+        surface: rgba32(0x101016ff), surface_secondary: white(0.06), border: white(0.16)
+        fill, fill_hover, fill_pressed: mix_oklab(fill_hover, fg, 0.06)
+    }
 }
 
 /// The one colour that isn't grey: the chosen filter and the main button. Apple's blue in dark mode.
 /// Apple's red is `srgb(255, 69, 58, 1.0)`.
-pub fn accent() -> hero.core.RgbaColor { hero.core.rgba32(0x0a84ffff) }
+pub fn accent() -> ui.Color { rgba32(0x0a84ffff) }
 
 /// White at this strength over the glass. Blood keeps colours in linear light, and macOS lays the
 /// finished window over the glass in sRGB, which makes thin white far too bright. A darker grey evens that out.
-pub fn white(alpha: f32) -> hero.core.RgbaColor {
-    hero.for_blend(hero.core.with_alpha(hero.core.rgba32(0xffffffff), alpha), hero.core.RgbaColor {})
+pub fn white(alpha: f32) -> ui.Color {
+    for_blend(rgba32(0xffffffff).with_alpha(alpha), ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
 }
 
 /// Space at the window's sides, between its parts, and between buttons.
@@ -43,16 +48,16 @@ pub fn window_glass(radius: f32) -> ui.GlassKnobs {
 }
 
 /// A little shade over the backdrop, so that text stays readable on a bright desktop.
-pub fn shade(t: hero.theme.Theme) -> ui.Style { ui.Style { bg: .Some(hero.ink(hero.core.with_alpha(t.surface, 0.34))) } }
+pub fn shade(t: Theme) -> ui.Style { ui.Style { bg: .Some(t.surface.with_alpha(0.34)) } }
 
-pub fn field_glass(t: hero.theme.Theme) -> ui.Style {
+pub fn field_glass(t: Theme) -> ui.Style {
     ui.Style {
-        bg: .Some(hero.ink(hero.for_blend(t.fill, t.surface))), hover_bg: .Some(hero.ink(hero.for_blend(t.fill_hover, t.surface)))
-        border: .Some(hero.ink(t.border)), border_w: t.border_width, radius: t.field_radius, glass: .Pill
+        bg: .Some(for_blend(t.fill, t.surface)), hover_bg: .Some(for_blend(t.fill_hover, t.surface))
+        border: .Some(t.border), border_w: t.border_width, radius: t.field_radius, glass: .Pill
         glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.02, sheen: 0.14, corner: 0.1, wash: 0.006 })
     }
 }
 
-pub fn row_style(t: hero.theme.Theme, chosen: bool) -> ui.Style {
-    ui.Style { hover_bg: if chosen { .None } else { .Some(hero.ink(t.surface_secondary)) }, corners: .Squircle, radius: t.field_radius }
+pub fn row_style(t: Theme, chosen: bool) -> ui.Style {
+    ui.Style { hover_bg: if chosen { .None } else { .Some(t.surface_secondary) }, corners: .Squircle, radius: t.field_radius }
 }

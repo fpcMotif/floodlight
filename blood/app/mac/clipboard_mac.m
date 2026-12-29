@@ -4,6 +4,10 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <crt_externs.h>
+#import <errno.h>
+#import <spawn.h>
+#import <sys/wait.h>
 
 enum { BL_NONE, BL_TEXT, BL_FILES, BL_IMAGE };
 /* Paths in BL_PART_TEXT are separated by a NUL. */
@@ -22,9 +26,8 @@ static NSString *text_of(const uint8_t *bytes, uint64_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
 }
 
-/* Fills BL_PART_PIXELS from an image file's bytes, `max` pixels on its wider side. */
-static bool load_pixels(NSData *file, uint32_t max, uint64_t *size) {
-    CGImageSourceRef source = file == nil ? NULL : CGImageSourceCreateWithData((__bridge CFDataRef)file, NULL);
+/* Fills BL_PART_PIXELS from an image source, `max` pixels on its wider side. */
+static bool load_pixels_source(CGImageSourceRef source, uint32_t max, uint64_t *size) {
     if (source == NULL) return false;
     /* The size comes from the file's header, before anything is decoded. */
     NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
@@ -61,6 +64,12 @@ static bool load_pixels(NSData *file, uint32_t max, uint64_t *size) {
     CGContextRelease(context);
     CGImageRelease(image);
     return ok;
+}
+
+/* Fills BL_PART_PIXELS from an image file's bytes, `max` pixels on its wider side. */
+static bool load_pixels(NSData *file, uint32_t max, uint64_t *size) {
+    CGImageSourceRef source = file == nil ? NULL : CGImageSourceCreateWithData((__bridge CFDataRef)file, NULL);
+    return load_pixels_source(source, max, size);
 }
 
 static bool take_picture(NSPasteboard *board, NSString *app, uint32_t pixels) {
@@ -157,6 +166,7 @@ int32_t bloodlight_clipboard_save(const uint8_t *path, uint64_t len) {
         const char *to = name.fileSystemRepresentation, *part = [name stringByAppendingString:@".part"].fileSystemRepresentation;
         if (access(to, F_OK) == 0) return 1;
         int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return 0;
         NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
         if ([file writeData:picture error:nil] && [file synchronizeAndReturnError:nil] && rename(part, to) == 0) return 1;
         unlink(part);
@@ -169,7 +179,7 @@ int32_t bloodlight_clipboard_put(int32_t kind, const uint8_t *text, uint64_t len
     @autoreleasepool {
         @try {
             NSString *s = text_of(text, len);
-            NSData *data = kind == BL_IMAGE ? [NSData dataWithContentsOfFile:s] : utf8(s);
+            NSData *data = kind == BL_IMAGE ? [NSData dataWithContentsOfFile:s options:NSDataReadingMappedIfSafe error:nil] : utf8(s);
             if (data == nil) return 0;
             NSPasteboard *board = NSPasteboard.generalPasteboard;
             [board clearContents];
@@ -203,7 +213,28 @@ int32_t bloodlight_clipboard_paste(void) {
 int32_t bloodlight_picture_load(const uint8_t *path, uint64_t len, uint32_t pixels) {
     @autoreleasepool {
         bloodlight_clipboard_drop();
-        uint64_t size[2];
-        return load_pixels([NSData dataWithContentsOfFile:text_of(path, len)], pixels, size);
+        NSString *name = text_of(path, len);
+        if (name == nil || name.length == 0) return 0;
+        NSURL *url = [NSURL fileURLWithPath:name];
+        if (url == nil) return 0;
+        uint64_t size[2] = { 0, 0 };
+        return load_pixels_source(CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL), pixels, size);
+    }
+}
+
+int32_t bloodlight_open(int32_t reveal, const uint8_t *target, uint64_t len) {
+    @autoreleasepool {
+        NSString *s = text_of(target, len);
+        const char *arg = s.UTF8String;
+        if (arg == NULL) return 0;
+        const char *argv_open[3] = { "/usr/bin/open", arg, NULL };
+        const char *argv_rev[4] = { "/usr/bin/open", "-R", arg, NULL };
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, "/usr/bin/open", NULL, NULL,
+                             (char *const *)(reveal ? argv_rev : argv_open), *_NSGetEnviron());
+        if (rc != 0) return 0;
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
     }
 }

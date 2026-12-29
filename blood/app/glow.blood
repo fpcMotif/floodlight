@@ -12,17 +12,112 @@ pub fn load_glow(w: ui.Window) -> bool needs { Shade } {
     Shade.register(w.core.host_handle(), GLOW, GLOW_SHADER, "glow_row_fs") == GLOW
 }
 
-pub fn glow_mark(row: ui.Rect, t: hero.theme.Theme, flow: f32) -> ui.PaintRect {
+pub fn glow_mark(row: ui.Rect, t: Theme, flow: f32) -> ui.PaintRect {
     ui.PaintRect {
         at: row.inset(-GLOW_REACH), material: GLOW
         radius: t.field_radius
-        fill: hero.ink(t.accent)
+        fill: t.accent
         border_w: 1.0
         border_color: ui.Color { r: flow, g: 0.0, b: 0.0, a: 1.0 }
     }
 }
 
 priv const GLOW_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+#pragma METAL fp contract(off)
+
+struct QuadInst {
+    float4 rect;
+    float4 clip;
+    uint kind;
+    uint flags;
+    half4 radii;
+    half4 border;
+    half4 fill;
+    half4 second_ink;
+    half4 shadow;
+};
+static_assert(sizeof(QuadInst) == 80, "QuadInst: size");
+
+struct FrameUniforms {
+    float2 viewport_pt;
+    float scale;
+    uint frame_ix;
+};
+static_assert(sizeof(FrameUniforms) == 16, "FrameUniforms: size");
+
+struct ClipRect {
+    float4 rect;
+    float4 radii;
+};
+static_assert(sizeof(ClipRect) == 32, "ClipRect: size");
+
+struct QuadVOut {
+    float4 pos       [[position]];
+    float2 pt;
+    uint   iid       [[flat]];
+};
+
+struct QuadFOut {
+    float4 color [[color(0), index(0)]];
+    float4 mask  [[color(0), index(1)]];
+};
+
+static inline float2 frag_pt(float4 pos, float2 viewport_pt, float2 target_px, float scale) {
+    float s = max(scale, 1e-4f);
+    float2 vp = max(viewport_pt, float2(1.0f));
+    float2 px = max(target_px, float2(1.0f));
+    return select((pos.xy * vp) / px, pos.xy / s, px == vp * s);
+}
+
+static inline bool clip_reject(float4 c, float2 pt) {
+    if (!any(c != 0.0f)) return false;
+    return !(c.z > 0.0f) || !(c.w > 0.0f) ||
+           pt.x < c.x || pt.x >= c.x + c.z ||
+           pt.y < c.y || pt.y >= c.y + c.w;
+}
+
+static inline float clip_coverage(ClipRect cr, float2 pt, float aa) {
+    float4 c = cr.rect;
+    if (!any(c != 0.0f)) return 1.0f;
+    float x0 = c.x, y0 = c.y, x1 = c.x + c.z, y1 = c.y + c.w;
+    if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f) ||
+        !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) {
+        return 0.0f;
+    }
+    float tl = (cr.radii.x > 0.01f && cr.radii.x < 1e9f) ? cr.radii.x : 0.0f;
+    float tr = (cr.radii.y > 0.01f && cr.radii.y < 1e9f) ? cr.radii.y : 0.0f;
+    float br = (cr.radii.z > 0.01f && cr.radii.z < 1e9f) ? cr.radii.z : 0.0f;
+    float bl = (cr.radii.w > 0.01f && cr.radii.w < 1e9f) ? cr.radii.w : 0.0f;
+    float max_r = max(max(tl, tr), max(br, bl));
+    if (max_r <= 0.01f) return (pt.x < x1 && pt.y < y1) ? 1.0f : 0.0f;
+    float2 qbox = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
+    float d = length(max(qbox, float2(0.0f))) + min(max(qbox.x, qbox.y), 0.0f);
+    if (tl > 0.0f && pt.x < x0 + tl && pt.y < y0 + tl) d = max(d, length(pt - float2(x0 + tl, y0 + tl)) - tl);
+    if (tr > 0.0f && pt.x > x1 - tr && pt.y < y0 + tr) d = max(d, length(pt - float2(x1 - tr, y0 + tr)) - tr);
+    if (br > 0.0f && pt.x > x1 - br && pt.y > y1 - br) d = max(d, length(pt - float2(x1 - br, y1 - br)) - br);
+    if (bl > 0.0f && pt.x < x0 + bl && pt.y > y1 - bl) d = max(d, length(pt - float2(x0 + bl, y1 - bl)) - bl);
+    return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+}
+
+static inline float sdf_rrect(float2 p, float2 half_size, float r, bool squircle) {
+    float min_half = min(half_size.x, half_size.y);
+    float rad = min(r, min_half);
+    float2 q = abs(p) - (half_size - float2(rad));
+    float2 qp = max(q, float2(0.0f));
+    float outer;
+    if (squircle && rad > 1.5f && rad < min_half * 0.95f && qp.x > 0.0f && qp.y > 0.0f) {
+        float ratio = rad / max(min_half, 1e-4f);
+        float exp_p = mix(2.7f, 2.0f, smoothstep(0.55f, 0.95f, ratio));
+        float2 u = qp / rad;
+        outer = pow(pow(u.x, exp_p) + pow(u.y, exp_p), 1.0f / exp_p) * rad;
+    } else {
+        outer = length(qp);
+    }
+    return outer + min(max(q.x, q.y), 0.0f) - rad;
+}
+
 static float glow_hash(float2 p) { return fract(sin(dot(p, float2(41.3f, 289.1f))) * 45758.547f); }
 static float glow_noise(float2 p) {
     float2 i = floor(p), f = fract(p);

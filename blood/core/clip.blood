@@ -15,53 +15,348 @@ priv const SECRET_KEEPERS: [str; 13] = [
     "lastpass", "enpass", "proton.pass", "proton pass", "concealed", "sensitive",
 ]
 priv const CODE_MARKS: [str; 7] = ["func ", "struct ", "import ", "class ", "const ", "function ", "export "]
-priv const BLANKS: str = " \t\r\n"
 
-/// Whether `low` is somewhere in `hay`, with A to Z and a to z the same. `low` is lowercase.
-/// It looks for the first and last byte of `low` side by side, 16 places at a time.
-pub fn has_fold(hay: [u8], low: [u8]) -> bool {
-    if low.is_empty() { return true }
-    if hay.len() < low.len() { return false }
-    let tail = low.len() - 1
-    let (first, last) = (low[0], low[tail])
-    let ends = hay[tail..]
+priv const BYTE_RANK: [u8; 128] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 20, 40, 1, 1, 15, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    255, 5, 30, 5, 5, 5, 5, 10, 15, 15, 10, 8, 50, 45, 70, 35,
+    45, 45, 42, 40, 38, 38, 36, 36, 36, 36, 25, 15, 10, 12, 10, 8,
+    5, 175, 40, 75, 95, 220, 55, 50, 125, 160, 8, 22, 100, 65, 155, 170,
+    52, 5, 145, 150, 195, 70, 28, 55, 10, 48, 6, 12, 8, 12, 4, 25,
+    4, 175, 40, 75, 95, 220, 55, 50, 125, 160, 8, 22, 100, 65, 155, 170,
+    52, 5, 145, 150, 195, 70, 28, 55, 10, 48, 6, 10, 5, 10, 4, 1,
+]
+
+priv fn byte_rank(b: u8) -> u8 { if b < 128 { BYTE_RANK[b.to_u64()] } else { 2 } }
+
+@derive(Copy)
+pub struct Needle { p1: u64, p2: u64, b1: u8, b2: u8, c1: u8, c2: u8 }
+
+@inline(always)
+priv fn fold_mask(b: u8) -> u8 { if b >= 'a' && b <= 'z' { 32u8 } else { 0u8 } }
+
+pub fn Needle.of(low: [u8]) -> Needle {
+    let m = low.len()
+    if m == 0 { return Needle { p1: 0, p2: 0, b1: 0, b2: 0, c1: 0, c2: 0 } }
+    let p1: u64 = 0
+    let p2: u64 = m - 1
+    if m > 2 {
+        let r1: u8 = 255
+        for k in 0..m {
+            let rk = byte_rank(low[k])
+            if rk < r1 { r1 = rk; p1 = k }
+        }
+        let b1_pick = low[p1]
+        let r2: u8 = 255
+        let found_diff = false
+        for k in 0..m {
+            if k == p1 { continue }
+            let rk = byte_rank(low[k])
+            let diff = low[k] != b1_pick
+            if (diff && !found_diff) || (diff == found_diff && rk < r2) {
+                found_diff = diff
+                r2 = rk
+                p2 = k
+            }
+        }
+    }
+    let b1 = low[p1]
+    let b2 = low[p2]
+    Needle { p1, p2, b1, b2, c1: fold_mask(b1), c2: fold_mask(b2) }
+}
+
+@overflow(wrap)
+pub fn has_fold_needle(hay: [u8], low: [u8], nd: Needle) -> bool {
+    let m = low.len()
+    if m == 0 { return true }
+    let n = hay.len()
+    if n < m { return false }
+    if m == 1 {
+        let v0 = std.simd.u8x32.splat(nd.b1)
+        let vc0 = std.simd.u8x32.splat(nd.c1)
+        let i: u64 = 0
+        while i + 32 <= n {
+            if ((std.simd.u8x32.load(hay, i) | vc0) == v0).any() { return true }
+            i += 32
+        }
+        while i < n {
+            if (hay[i] | nd.c1) == nd.b1 { return true }
+            i += 1
+        }
+        return false
+    }
+    let limit = n - m + 1
+    let s1 = hay[nd.p1..nd.p1 + limit]
+    let s2 = hay[nd.p2..nd.p2 + limit]
+    let v1 = std.simd.u8x32.splat(nd.b1)
+    let vc1 = std.simd.u8x32.splat(nd.c1)
+    let v2 = std.simd.u8x32.splat(nd.b2)
+    let vc2 = std.simd.u8x32.splat(nd.c2)
     let i: u64 = 0
-    while i < ends.len() {
-        while i + 16 <= ends.len() && !(is_fold(hay, i, first) & is_fold(ends, i, last)).any() { i += 16 }
-        if i < ends.len() && same_fold(hay, i, low) { return true }
+    while i + 32 <= limit {
+        let hits = ((std.simd.u8x32.load(s1, i) | vc1) == v1) & ((std.simd.u8x32.load(s2, i) | vc2) == v2)
+        if hits.any() {
+            if m == 2 { return true }
+            let bits = hits.bitmask()
+            while bits != 0 {
+                let at = i + bits.trailing_zeros().to_u64()
+                if same_fold(hay, at, low) { return true }
+                bits = bits & (bits - 1)
+            }
+        }
+        i += 32
+    }
+    while i < limit {
+        if (s1[i] | nd.c1) == nd.b1 && (s2[i] | nd.c2) == nd.b2 && (m == 2 || same_fold(hay, i, low)) { return true }
         i += 1
     }
     false
 }
 
-@inline
-priv fn is_fold(hay: [u8], at: u64, low: u8) -> simd<bool, 16> {
-    let case = std.simd.u8x16.splat(if std.text.is_ascii_lower(low) { 32u8 } else { 0u8 })
-    (std.simd.u8x16.load(hay, at) | case) == std.simd.u8x16.splat(low)
+/// Whether `low` is somewhere in `hay`, with A to Z and a to z the same. `low` is lowercase.
+/// It looks for the first and last byte of `low` side by side, 16 places at a time.
+pub fn has_fold(hay: [u8], low: [u8]) -> bool {
+    let m = low.len()
+    if m == 0 { return true }
+    if hay.len() < m { return false }
+    has_fold_needle(hay, low, Needle.of(low))
 }
 
+/// Scans `hay` once in 32-byte SIMD for every occurrence of `low` followed by at least 1 byte,
+/// setting bit `slot_of[lower(hay[at + low.len()])]` (when `< 64`) in the returned bitmask.
+@overflow(wrap)
+pub fn find_fold_next_slots(hay: [u8], low: [u8], nd: Needle, slot_of: [u8; 256], want_mask: u64) -> u64 {
+    let m = low.len()
+    let n = hay.len()
+    if m == 0 || n <= m || want_mask == 0 { return 0 }
+    let limit = n - m
+    let found: u64 = 0
+    if m == 1 {
+        let v0 = std.simd.u8x32.splat(nd.b1)
+        let vc0 = std.simd.u8x32.splat(nd.c1)
+        let i: u64 = 0
+        while i + 32 <= limit {
+            let hits = (std.simd.u8x32.load(hay, i) | vc0) == v0
+            if hits.any() {
+                let bits = hits.bitmask()
+                while bits != 0 {
+                    let at = i + bits.trailing_zeros().to_u64()
+                    let sl = slot_of[lower(hay[at + 1]).to_u64()]
+                    if sl < 64 {
+                        found = found | (1u64 << sl.to_u64())
+                        if (found & want_mask) == want_mask { return found }
+                    }
+                    bits = bits & (bits - 1)
+                }
+            }
+            i += 32
+        }
+        while i < limit {
+            if (hay[i] | nd.c1) == nd.b1 {
+                let sl = slot_of[lower(hay[i + 1]).to_u64()]
+                if sl < 64 {
+                    found = found | (1u64 << sl.to_u64())
+                    if (found & want_mask) == want_mask { return found }
+                }
+            }
+            i += 1
+        }
+        return found
+    }
+    let s1 = hay[nd.p1..nd.p1 + limit]
+    let s2 = hay[nd.p2..nd.p2 + limit]
+    let v1 = std.simd.u8x32.splat(nd.b1)
+    let vc1 = std.simd.u8x32.splat(nd.c1)
+    let v2 = std.simd.u8x32.splat(nd.b2)
+    let vc2 = std.simd.u8x32.splat(nd.c2)
+    let i: u64 = 0
+    while i + 32 <= limit {
+        let hits = ((std.simd.u8x32.load(s1, i) | vc1) == v1) & ((std.simd.u8x32.load(s2, i) | vc2) == v2)
+        if hits.any() {
+            let bits = hits.bitmask()
+            while bits != 0 {
+                let at = i + bits.trailing_zeros().to_u64()
+                if m == 2 || same_fold(hay, at, low) {
+                    let sl = slot_of[lower(hay[at + m]).to_u64()]
+                    if sl < 64 {
+                        found = found | (1u64 << sl.to_u64())
+                        if (found & want_mask) == want_mask { return found }
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+        i += 32
+    }
+    while i < limit {
+        if (s1[i] | nd.c1) == nd.b1 && (s2[i] | nd.c2) == nd.b2 && (m == 2 || same_fold(hay, i, low)) {
+            let sl = slot_of[lower(hay[i + m]).to_u64()]
+            if sl < 64 {
+                found = found | (1u64 << sl.to_u64())
+                if (found & want_mask) == want_mask { return found }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn same_fold(hay: [u8], at: u64, low: [u8]) -> bool {
     for i in 0..low.len() { if lower(hay[at + i]) != low[i] { return false } }
     true
 }
 
+priv const SECRET_MASKS: [u32; 13] = [
+    0x0446_c009u32, 0x0046_e019u32, 0x0046_c009u32, 0x0100_2595u32, 0x004a_211bu32, 0x0004_8411u32, 0x0004_2899u32,
+    0x000c_8801u32, 0x0004_a011u32, 0x400e_e001u32, 0x000e_e001u32, 0x0000_681du32, 0x002c_2110u32,
+]
+
 /// Whether the app a copy came from keeps secrets.
 pub fn is_secret_keeper(bundle: str, name: str) -> bool {
-    std.slice.any(SECRET_KEEPERS, { m => has_fold(bundle, m) || has_fold(name, m) })
+    let bm = mask_of(bundle)
+    let nm = mask_of(name)
+    for i in 0..13 {
+        let req = SECRET_MASKS[i]
+        if ((bm & req) == req && has_fold(bundle, SECRET_KEEPERS[i])) || ((nm & req) == req && has_fold(name, SECRET_KEEPERS[i])) { return true }
+    }
+    false
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn trim_blanks(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && is_blank(s.byte(lo)) { lo += 1 }
+    while hi > lo && is_blank(s.byte(hi - 1)) { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+priv fn json_ws(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_blank(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn json_str(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() || s.byte(at) != '"' { return .None }
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '"' { return .Some(i) }
+        if c < 0x20u8 { return .None }
+        if c == '\\' {
+            if i >= s.len() { return .None }
+            let e = s.byte(i)
+            i += 1
+            if e == 'u' {
+                if i + 4 > s.len() { return .None }
+                for k in 0..4 { if std.enc.hex_nibble(s.byte(i + k)).is_none() { return .None } }
+                i += 4
+            } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_lit(s: str, at: u64, lit: str) -> Option<u64> {
+    if at + lit.len() > s.len() { return .None }
+    for k in 0..lit.len() { if s.byte(at + k) != lit.byte(k) { return .None } }
+    .Some(at + lit.len())
+}
+
+priv fn json_num(s: str, at: u64) -> Option<u64> {
+    let i = at
+    if i < s.len() && s.byte(i) == '-' { i += 1 }
+    if i >= s.len() { return .None }
+    if s.byte(i) == '0' { i += 1 }
+    else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        i += 1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    } else { return .None }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    .Some(i)
+}
+
+priv fn json_val(s: str, at: u64, depth: u64) -> Option<u64> {
+    let i = json_ws(s, at)
+    if i >= s.len() || depth > 128 { return .None }
+    let c = s.byte(i)
+    if c == '"' { return json_str(s, i) }
+    if c == 't' { return json_lit(s, i, "true") }
+    if c == 'f' { return json_lit(s, i, "false") }
+    if c == 'n' { return json_lit(s, i, "null") }
+    if c == '{' {
+        i = json_ws(s, i + 1)
+        if i < s.len() && s.byte(i) == '}' { return .Some(i + 1) }
+        while true {
+            let .Some(k) = json_str(s, i) else { return .None }
+            i = json_ws(s, k)
+            if i >= s.len() || s.byte(i) != ':' { return .None }
+            let .Some(v) = json_val(s, i + 1, depth + 1) else { return .None }
+            i = json_ws(s, v)
+            if i >= s.len() { return .None }
+            if s.byte(i) == '}' { return .Some(i + 1) }
+            if s.byte(i) != ',' { return .None }
+            i = json_ws(s, i + 1)
+        }
+    }
+    if c == '[' {
+        i = json_ws(s, i + 1)
+        if i < s.len() && s.byte(i) == ']' { return .Some(i + 1) }
+        while true {
+            let .Some(v) = json_val(s, i, depth + 1) else { return .None }
+            i = json_ws(s, v)
+            if i >= s.len() { return .None }
+            if s.byte(i) == ']' { return .Some(i + 1) }
+            if s.byte(i) != ',' { return .None }
+            i += 1
+        }
+    }
+    json_num(s, i)
+}
+
+priv fn is_valid_json(s: str) -> bool {
+    let .Some(end) = json_val(s, 0, 0) else { return false }
+    json_ws(s, end) == s.len()
 }
 
 /// What `text` holds, and the one fact that goes with it: a link's site, a colour, a language or a path.
 pub fn look_at(text: str) -> (Look, str) {
-    if !text.contains("\n") && !text.contains("\r") {
-        if text.starts_with("file://") { return (.Path, text[7..text.len()].clone()) }
-        if text.starts_with("~/") || text.starts_with("/") { return (.Path, text.clone()) }
+    if !text.is_empty() {
+        let b0 = text.byte(0)
+        if (b0 == '/' || b0 == '~' || b0 == 'f') && !text.contains("\n") && !text.contains("\r") {
+            if text.starts_with("file://") { return (.Path, text[7..text.len()].clone()) }
+            if text.starts_with("~/") || text.starts_with("/") { return (.Path, text.clone()) }
+        }
     }
-    let t = text.trim_matches(BLANKS)
-    if site_of(t) is .Some(site) { return (.Link, move site) }
-    if color_of(t) is .Some(color) { return (.Color, move color) }
-    if (t.starts_with("{") || t.starts_with("[")) && (try std.json.Doc.parse(t)) is .Ok(_) { return (.Code, "JSON") }
-    if std.slice.any(CODE_MARKS, { m => t.contains(m) }) { return (.Code, "Code") }
-    if t.starts_with("<!DOCTYPE") || t.starts_with("<html") || (t.starts_with("<") && t.ends_with(">") && t.contains("</")) { return (.Code, "HTML") }
+    let t = trim_blanks(text)
+    if t.is_empty() { return (.Plain, "") }
+    let first = t.byte(0)
+    if first == 'h' {
+        if site_of(t) is .Some(site) { return (.Link, move site) }
+    } else if first == '#' {
+        if color_of(t) is .Some(color) { return (.Color, move color) }
+    } else if first == '{' || first == '[' {
+        if is_valid_json(t) { return (.Code, "JSON") }
+    }
+    if t.contains(" ") && std.slice.any(CODE_MARKS, { m => t.contains(m) }) { return (.Code, "Code") }
+    if first == '<' && (t.starts_with("<!DOCTYPE") || t.starts_with("<html") || (t.ends_with(">") && t.contains("</"))) { return (.Code, "HTML") }
     (.Plain, "")
 }
 
@@ -69,17 +364,20 @@ pub fn look_at(text: str) -> (Look, str) {
 pub fn site_of(text: str) -> Option<str> {
     let start: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return .None }
     let b = std.bytes.of_str(text)
-    let end = std.bytes.find_byte3(b, start, b.len(), '/', '?', '#')
+    let end = start
+    while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
     if std.bytes.rfind_byte(b[start..end], '@') is .Some(i) { start += i + 1 }
     end = std.bytes.find_byte(b, start, end, ':')
     if end - start >= 4 && same_fold(b, start, "www.") { start += 4 }
-    if start == end || std.bytes.ByteSet.of(BLANKS).contains_any(b) { .None } else { .Some(text[start..end].clone()) }
+    if start == end { return .None }
+    for c in b { if is_blank(c) { return .None } }
+    .Some(text[start..end].clone())
 }
 
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA`, as lowercase `#rrggbb` or `#rrggbbaa`.
 priv fn color_of(text: str) -> Option<str> {
     if !text.starts_with("#") || !std.slice.all(std.bytes.of_str(text)[1..], { c => std.enc.hex_nibble(c) is .Some(_) }) { return .None }
-    let low = text.ascii_lower_str()
+    let low = lower_ascii(text)
     match low.len() {
         4 => .Some("#${low[1..2]}${low[1..2]}${low[2..3]}${low[2..3]}${low[3..4]}${low[3..4]}")
         7 | 9 => .Some(move low)
@@ -97,7 +395,7 @@ pub fn rgba_of(color: str) -> [u8; 4] {
 
 /// The start of `text` on one line.
 pub fn one_line(text: str, most: u64) -> str {
-    let out = ""
+    let out = std.text.with_capacity(std.num.min(text.len(), most + 4))
     let gap = false
     for c in text.chars() {
         if out.len() >= most { break }

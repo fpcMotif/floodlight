@@ -57,6 +57,7 @@ pub struct State {
     pub selected: u64 = 0
     pub search_ns: u64 = 0
     pub answers: Vec<Answer> = [Answer {}]
+    pub answer_slot: [u8; 128] = [0u8; 128]
     pub asked: bool = false
     /// The rows do not answer the query yet.
     pub stale: bool = false
@@ -79,7 +80,7 @@ pub struct State {
     pub problem: str = ""
     /// For pictures: nothing that is pressed changes the window.
     pub posed: bool = false
-    pub theme: hero.theme.Theme = look()
+    pub theme: Theme = look()
     pub glow: bool = false
 }
 
@@ -92,7 +93,7 @@ priv fn Filter.shows(f: Filter, k: Kind) -> bool {
 }
 
 pub fn Filter.places(f: Filter, rows: [Row]) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let out: Vec<u64> = std.Vec.with_capacity(rows.len())
     for i in 0..rows.len() { if f.shows(rows[i].kind) { out.push(i) } }
     out
 }
@@ -145,6 +146,15 @@ priv fn State.apply_filter(mut s: State) {
     s.begin_list(false)
 }
 
+pub fn State.refilter_in_place(mut s: State) {
+    s.answers[s.at].shown = s.filter.places(s.rows())
+    if s.count() == 0 { s.selected = 0; s.top = 0.0; return }
+    if s.selected >= s.count() { s.selected = s.count() - 1 }
+    s.top = std.num.clamp(s.top, 0.0, max_top(s.count()))
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn State.begin_list(mut s: State, keep: bool) {
     s.asked = false
     s.ready = [0, 0]
@@ -156,48 +166,81 @@ priv fn State.begin_list(mut s: State, keep: bool) {
 
 priv fn State.drop_lists(mut s: State) {
     s.answers = [Answer {}]
+    s.answer_slot = [0u8; 128]
     s.at = 0
     s.stale = false
     s.loading = false
     s.begin_list(false)
 }
 
-pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && s.ready[key / 64] >> key % 64 & 1 == 1 }
+@inline(always)
+@overflow(wrap)
+pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && ((s.ready[key >> 6] >> (key & 63)) & 1) == 1 }
 
 pub fn State.is_waiting(s: State) -> bool {
-    if s.board == .Clips { s.visible && !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
+    if !s.visible { return false }
+    if s.board == .Clips { !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
 }
 
 pub fn State.ask(mut s: State) -> Ask {
-    let used = std.mem.replace(mut s.answers, std.Vec.from_fn(128) { _ => Answer {} })
+    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
+    let fresh: Vec<Answer> = std.Vec.with_capacity(keys.len() + 1)
+    fresh.push(Answer {})
+    let used = std.mem.replace(mut s.answers, move fresh)
     std.mem.swap(mut s.answers[0], mut used[s.at])
+    s.answer_slot = [0u8; 128]
     s.at = 0
     s.asked = true
     s.ready = [0, 0]
-    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
     Ask { list: s.lists, query: s.query.clone(), keys, filter: s.filter, used: move used }
 }
 
 pub fn State.take_ahead(mut s: State, move a: Answer) {
     if a.list != s.lists || !s.asked { return }
-    s.ready[a.key / 64] |= 1 << a.key % 64
     let key = a.key
-    s.answers[key] = move a
+    if key >= 128 { return }
+    s.ready[key >> 6] |= 1 << (key & 63)
+    let slot = s.answer_slot[key].to_u64()
+    if slot != 0 && slot < s.answers.len() {
+        s.answers[slot] = move a
+    } else {
+        s.answer_slot[key] = s.answers.len().to_u8()
+        s.answers.push(move a)
+    }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn State.enter(mut s: State, move text: str) {
-    if s.query == text { return }
+    let ql = s.query.len()
+    let tl = text.len()
+    if ql == tl && str_prefix_eq(s.query, text, ql) { return }
     let start = std.perf.now_ns()
     let key = s.key_to(text)
     s.query = move text
     s.stale = !s.is_ready(key)
-    if s.stale { s.ready = [0, 0] } else { s.at = key; s.begin_list(false) }
+    if s.stale { s.ready = [0, 0] } else { s.at = s.answer_slot[key].to_u64(); s.begin_list(false) }
     s.search_ns = std.perf.now_ns() - start
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn str_prefix_eq(a: str, b: str, n: u64) -> bool {
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn State.key_to(s: State, text: str) -> u64 {
-    if text.len() == s.query.len() + 1 && text.starts_with(s.query) { text.byte(s.query.len()).to_u64() }
-    else if text.len() + 1 == s.query.len() && s.query.starts_with(text) { BACKSPACE }
+    let ql = s.query.len()
+    let tl = text.len()
+    if tl == ql + 1 && str_prefix_eq(text, s.query, ql) { text.byte(ql).to_u64() }
+    else if tl + 1 == ql && str_prefix_eq(s.query, text, tl) { BACKSPACE }
     else { 0 }
 }
 
@@ -352,7 +395,13 @@ pub fn State.status(s: State) -> str {
     "$names in ${took(s.search_ns)}"
 }
 
-priv fn took(ns: u64) -> str { if ns < 100 { "under 100 ns" } else if ns < 10_000 { "$ns ns" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 2)} ms" } }
+priv fn took(ns: u64) -> str {
+    if ns < 100 { return "under 100 ns" }
+    if ns < 10_000 { return "$ns ns" }
+    let h = (ns + 5_000) / 10_000
+    let f = h % 100
+    "${h / 100}.${if f < 10 { "0" } else { "" }}$f ms"
+}
 
 pub fn thousands(n: u64) -> str {
     let digits = "$n"

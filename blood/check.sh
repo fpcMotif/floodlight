@@ -19,11 +19,11 @@ for part in core app; do
 done
 
 echo "== build"
-"$blood" build bloodlight.main --release -o "$out/bloodlight-cli"
+"$blood" build bloodlight.main --release --opt z --lto full --strip-blame -o "$out/bloodlight-cli"
 app="$out/Bloodlight.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 cp -R licenses "$app/Resources/"
-"$blood" build bloodlight.app.main --release -o "$app/MacOS/bloodlight"
+"$blood" build bloodlight.app.main --release --opt z --lto full --strip-blame -o "$app/MacOS/bloodlight"
 cat > "$app/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

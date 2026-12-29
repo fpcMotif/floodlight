@@ -104,7 +104,7 @@ pub fn bench_clips(folder: str, queries: Vec<str>) -> str needs { std.sys.Fs, st
 }
 
 priv fn times(mut took: Vec<u64>) -> str {
-    took.sort()
+    sort_u64(mut took)
     "p50_ms=${ms(took[took.len() / 2])} max_ms=${ms(took[took.len() - 1])}\n"
 }
 

@@ -17,13 +17,13 @@ pub const NAME_PREFIX: i32 = 40
 /// Nothing can match, as a score.
 pub const NEVER: i32 = -1_000_000
 
-@inline
+@inline(always)
 pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
-@inline
+@inline(always)
 priv fn is_separator(c: u8) -> bool { c == '/' || c == '-' || c == '_' || c == '.' || c == ' ' }
 
-@inline
+@inline(always)
 priv fn is_hump(before: u8, c: u8) -> bool { c >= 'A' && c <= 'Z' && before >= 'a' && before <= 'z' }
 
 /// `needle` must be lowercase already. `name_start` is where the file name begins inside `hay`
@@ -34,18 +34,35 @@ pub fn score(hay: [u8], needle: [u8], name_start: u64) -> Option<i32> requires n
     if done < needle.len() { .None } else { .Some(score_window(hay[0..hay.len()], needle, name_start, end, std.u64.MAX)) }
 }
 
+@overflow(wrap)
 priv fn forward(text: [u8], len: u64, word: [u8], from: u64, done: u64) -> (u64, u64) {
     let at = from
     let j = done
     let end = from
-    while j < word.len() && at < len {
-        let low = std.simd.u8x32.load_tail(text, at, 0).to_ascii_lower()
+    let wlen = word.len()
+    let tlen = text.len()
+    while j < wlen && at < len {
+        if tlen - at < 32 {
+            let need = word[j]
+            while at < len {
+                if lower(text[at]) == need {
+                    end = at + 1
+                    j += 1
+                    if j == wlen { return (j, end) }
+                    need = word[j]
+                }
+                at += 1
+            }
+            return (j, end)
+        }
+        let low = std.simd.u8x32.load(text, at).to_ascii_lower()
         let ahead = if len - at < 32 { (1u32 << (len - at).to_u32()) - 1 } else { 0xffff_ffffu32 }
-        while j < word.len() {
+        while j < wlen {
             let hits = (low == word[j]).bitmask() & ahead
             if hits == 0 { break }
-            ahead = ahead & (0xffff_fffeu32 << hits.trailing_zeros())
-            end = at + hits.trailing_zeros().to_u64() + 1
+            let tz = hits.trailing_zeros()
+            ahead = ahead & (0xffff_fffeu32 << tz)
+            end = at + tz.to_u64() + 1
             j += 1
         }
         at += 32
@@ -53,14 +70,32 @@ priv fn forward(text: [u8], len: u64, word: [u8], from: u64, done: u64) -> (u64,
     (j, end)
 }
 
+@overflow(wrap)
 fn start_of(hay: [u8], needle: [u8], end: u64, longest: u64) -> u64 {
-    let at = end
     let j = needle.len()
+    if j == 1 { return end - 1 }
+    let at = end
     let start = end
+    let hlen = hay.len()
     while j > 0 {
         if end - at >= longest { return end }
         let from = at - std.num.min(at, 32)
-        let low = std.simd.u8x32.load_tail(hay, from, 0).to_ascii_lower()
+        if hlen - from < 32 {
+            let need = needle[j - 1]
+            let p = at
+            while p > from {
+                p -= 1
+                if lower(hay[p]) == need {
+                    start = p
+                    j -= 1
+                    if j == 0 { return start }
+                    need = needle[j - 1]
+                }
+            }
+            at = from
+            continue
+        }
+        let low = std.simd.u8x32.load(hay, from).to_ascii_lower()
         let behind = 0xffff_ffffu32 >> (32 - (at - from)).to_u32()
         while j > 0 {
             let hits = (low == needle[j - 1]).bitmask() & behind
@@ -75,56 +110,139 @@ fn start_of(hay: [u8], needle: [u8], end: u64, longest: u64) -> u64 {
     start
 }
 
+@inline
 priv fn score_window(hay: [u8], needle: [u8], name_start: u64, end: u64, longest: u64) -> i32 {
     let start = start_of(hay, needle, end, longest)
     if start == end { NEVER } else { score_from(hay, needle, name_start, start) }
 }
 
-@inline
+@inline(always)
 fn bonus_at(hay: [u8], k: u64, name_start: u64) -> i32 {
     if k == name_start { return NAME_START }
     if k == 0 || is_separator(hay[k - 1]) { return BOUNDARY }
     if is_hump(hay[k - 1], hay[k]) { CAMEL } else { 0 }
 }
 
-fn score_from(hay: [u8], needle: [u8], name_start: u64, start: u64) -> i32 {
+@overflow(wrap)
+fn score_from_known(hay: [u8], needle: [u8], name_start: u64, start: u64, with_name_bonus: bool) -> i32 {
     let j: u64 = 0
     let total: i32 = 0
     let gap: u64 = 0
+    let nlen = needle.len()
+    let need = needle[0]
     for k in start..hay.len() {
-        if lower(hay[k]) != needle[j] { gap += 1; continue }
+        if lower(hay[k]) != need { gap += 1; continue }
         let bonus = bonus_at(hay, k, name_start)
         total += MATCH + bonus + (if k >= name_start { IN_NAME } else { 0 })
         total += if j == 0 { bonus } else if gap == 0 { CONSECUTIVE } else { 1 - GAP_START - std.num.min(gap, LONGEST_GAP).to_i32() }
         j += 1
-        if j == needle.len() { break }
+        if j == nlen { break }
+        need = needle[j]
         gap = 0
     }
-    total + name_bonus(hay[name_start..hay.len()], needle)
+    if with_name_bonus { total + name_bonus(hay[name_start..hay.len()], needle) } else { total }
 }
 
+@inline
+fn score_from(hay: [u8], needle: [u8], name_start: u64, start: u64) -> i32 {
+    score_from_known(hay, needle, name_start, start, true)
+}
+
+@inline(always)
+@overflow(wrap)
+fn score_prefix_hump(name: [u8], needle: [u8], base: i32) -> i32 {
+    let m = needle.len()
+    let total = base
+    for k in 1..m {
+        if is_hump(name[k - 1], name[k]) { total += CAMEL }
+    }
+    total + (if name.len() == m || name[m] == '.' { EXACT_NAME } else { NAME_PREFIX })
+}
+
+/// Fused single-load forward+backward+score for a non-prefix name match when `name.len() <= 32` and `text.len() >= 32`.
+/// Returns `NEVER` if no match, `NEVER + 1` if pruned by `spare`/camel upper bound.
+@inline(always)
+@overflow(wrap)
+fn score_name_32(text: [u8], name: [u8], word: [u8], spare: i32, no_hump_room: bool) -> i32 {
+    let nlen = name.len()
+    let m = word.len()
+    let raw = std.simd.u8x32.load(text, 0)
+    let ahead: u32 = if nlen == 32 { 0xffff_ffffu32 } else { (1u32 << nlen.to_u32()) - 1 }
+    if no_hump_room {
+        let up_mask: u32 = 0
+        for k in 1..m {
+            let b = word[k]
+            if b >= 'a' && b <= 'z' { up_mask = up_mask | (raw == (b - 32)).bitmask() }
+        }
+        if (up_mask & ahead & 0xffff_fffeu32) == 0 { return NEVER + 1 }
+    }
+    let low = raw.to_ascii_lower()
+    let end: u32 = 0
+    for j in 0..m {
+        let hits = (low == word[j]).bitmask() & ahead
+        if hits == 0 { return NEVER }
+        let tz = hits.trailing_zeros()
+        ahead = ahead & (0xffff_fffeu32 << tz)
+        end = tz + 1
+    }
+    if m == 1 {
+        let start = (end - 1).to_u64()
+        if spare < 31 && 2 * (NAME_START - bonus_at(name, start, 0)) > spare { return NEVER + 1 }
+        return score_from_known(name, word, 0, start, false)
+    }
+    let behind: u32 = if end == 32 { 0xffff_ffffu32 } else { (1u32 << end) - 1 }
+    let start_u32: u32 = end
+    let j = m
+    while j > 0 {
+        j -= 1
+        let hits = (low == word[j]).bitmask() & behind
+        let last = 31 - hits.leading_zeros()
+        behind = (1u32 << last) - 1
+        start_u32 = last
+    }
+    let start = start_u32.to_u64()
+    if spare < 31 && ((end - start_u32).to_i32() > 2 * m.to_i32() + spare || 2 * (NAME_START - bonus_at(name, start, 0)) > spare) { return NEVER + 1 }
+    score_from_known(name, word, 0, start, false)
+}
+
+@inline
 priv fn name_bonus(name: [u8], needle: [u8]) -> i32 {
     if !starts_with_fold(name, needle) { return 0 }
     if name.len() == needle.len() || name[needle.len()] == '.' { EXACT_NAME } else { NAME_PREFIX }
 }
 
 /// Whether `hay` begins with the lowercase `needle`, ignoring ASCII case.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn starts_with_fold(hay: [u8], needle: [u8]) -> bool {
-    if needle.len() > hay.len() { return false }
-    for i in 0..needle.len() { if lower(hay[i]) != needle[i] { return false } }
+    let n = needle.len()
+    if n > hay.len() { return false }
+    for i in 0..n { if lower(hay[i]) != needle[i] { return false } }
     true
 }
 
 /// Whether a small letter is followed by a capital, as in `MyFile`.
+@overflow(wrap)
 pub fn has_hump(name: [u8]) -> bool {
-    for i in 1..name.len() { if is_hump(name[i - 1], name[i]) { return true } }
+    let n = name.len()
+    if n < 2 { return false }
+    let prev = name[0]
+    for i in 1..n {
+        let c = name[i]
+        if c >= 'A' && c <= 'Z' && prev >= 'a' && prev <= 'z' { return true }
+        prev = c
+    }
     false
 }
 
 /// The first four bytes of `name` in lowercase as one number, the first byte lowest.
+@overflow(wrap)
 pub fn head_of(name: [u8]) -> u32 {
-    let out: u32 = 0
-    for i in 0..std.num.min(name.len(), 4) { out = out | (lower(name[i]).to_u32() << (i * 8).to_u32()) }
+    let n = name.len()
+    if n == 0 { return 0 }
+    let out = lower(name[0]).to_u32()
+    if n > 1 { out = out | (lower(name[1]).to_u32() << 8) }
+    if n > 2 { out = out | (lower(name[2]).to_u32() << 16) }
+    if n > 3 { out = out | (lower(name[3]).to_u32() << 24) }
     out
 }

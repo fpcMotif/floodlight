@@ -5,60 +5,400 @@ const MAX_DEPTH: u64 = 48
 
 /// Generated, enormous, and never what someone types a name to find.
 priv fn is_pruned(name: str) -> bool {
+    let n = name.len()
+    if n < 4 || n > 12 { return false }
     match name {
         "node_modules" | "DerivedData" | "__pycache__" | "Caches" | "target" | "build" | ".build" | "Pods" => true
         _ => false
     }
 }
 
-priv fn list_folder(path: str) -> Vec<(str, u32)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<(str, u32)> = []
-    for e in std.sys.Fs.list(path)? {
+priv struct FolderOut {
+    names: Vec<u8>
+    meta: Vec<u32>
+}
+
+pub struct FlatTree {
+    pub names: Vec<u8>
+    pub entry_len: Vec<u16>
+    pub entry_child: Vec<u32>
+    pub folder_from: Vec<u32>
+    pub folder_name_off: Vec<u32>
+}
+
+priv fn list_folder(path: str) -> FolderOut needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    let keep: u64 = 0
+    let bytes: u64 = 0
+    for e in entries {
         let dir = e.kind == .Dir
         if e.name.starts_with(".") || (dir && is_pruned(e.name)) { continue }
-        out.push((e.name.clone(), if dir { UNREAD } else { NOT_A_FOLDER }))
+        if e.name.len() > 0xffff { continue }
+        keep += 1
+        bytes += e.name.len()
     }
-    out
+    if keep == 0 { return FolderOut { names: [], meta: [] } }
+    let names = std.Vec.with_capacity_u8(bytes)
+    let meta: Vec<u32> = std.Vec.with_capacity(keep)
+    for e in entries {
+        let dir = e.kind == .Dir
+        if e.name.starts_with(".") || (dir && is_pruned(e.name)) { continue }
+        if e.name.len() > 0xffff { continue }
+        names.push_str(e.name)
+        meta.push(e.name.len().to_u32() | (if dir { 0x1_0000u32 } else { 0u32 }))
+    }
+    FolderOut { names, meta }
+}
+
+priv fn FlatTree.append_folder(mut t: FlatTree, f: FolderOut) fails { BadIndex } {
+    if t.entry_len.len() + f.meta.len() >= NO_PARENT.to_u64() || t.names.len() + f.names.len() > 0xffff_ffff { fail BadIndex.TooLarge }
+    t.folder_name_off.push(t.names.len().to_u32())
+    t.names.push_bytes(f.names.view_of())
+    for m in f.meta {
+        t.entry_len.push((m & 0xffffu32).to_u16())
+        t.entry_child.push(if (m & 0x1_0000u32) != 0u32 { UNREAD } else { NOT_A_FOLDER })
+    }
+    t.folder_from.push(t.entry_len.len().to_u32())
 }
 
 const NOT_A_FOLDER: u32 = 0xffff_ffff
 const UNREAD: u32 = 0xffff_fffe
 /// How many folders one task lists: enough to pay for the task.
 const BATCH: u64 = 16
+const WAVE: u64 = 256
+
+priv struct LevelPaths {
+    bytes: Vec<u8>
+    off: Vec<u32>
+}
+
+priv fn LevelPaths.count(lp: LevelPaths) -> u64 { if lp.off.len() > 0 { lp.off.len() - 1 } else { 0 } }
+
+priv fn FlatTree.append_wave(mut tree: FlatTree, found: Vec<FolderOut>) fails { BadIndex } {
+    let add_entries: u64 = 0
+    let add_bytes: u64 = 0
+    for fo in found { add_entries += fo.meta.len(); add_bytes += fo.names.len() }
+    tree.names.reserve(add_bytes)
+    tree.entry_len.reserve(add_entries)
+    tree.entry_child.reserve(add_entries)
+    tree.folder_from.reserve(found.len())
+    tree.folder_name_off.reserve(found.len())
+    for fo in found { tree.append_folder(fo)? }
+}
+
+priv fn list_folder_at(lp: LevelPaths, idx: u64) -> FolderOut needs { std.sys.Fs } {
+    let p_from = lp.off[idx].to_u64()
+    let p_to = lp.off[idx + 1].to_u64()
+    let path = std.text.from_utf8_lossy(lp.bytes.view_range(p_from, p_to))
+    try { list_folder(path)? } catch { std.sys.IoError { .. } => FolderOut { names: [], meta: [] } }
+}
+
+pub fn scan_tree(root: str) -> FlatTree needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
+    let tree = FlatTree { names: [], entry_len: [], entry_child: [], folder_from: [0u32], folder_name_off: [] }
+    tree.append_folder(list_folder(root)?)?
+    let root_bytes = std.Vec.with_capacity_u8(root.len())
+    root_bytes.push_str(root)
+    let level = LevelPaths { bytes: move root_bytes, off: [0u32, root.len().to_u32()] }
+    for _ in 1..MAX_DEPTH {
+        let level_n = level.count()
+        if level_n == 0 { break }
+        let first = tree.folder_name_off.len() - level_n
+        let next = LevelPaths { bytes: [], off: [0u32] }
+        for f in 0..level_n {
+            let folder_idx = first + f
+            let e_from = tree.folder_from[folder_idx].to_u64()
+            let e_to = tree.folder_from[folder_idx + 1].to_u64()
+            let off = tree.folder_name_off[folder_idx].to_u64()
+            let p_from = level.off[f].to_u64()
+            let p_to = level.off[f + 1].to_u64()
+            let sep = p_to > p_from && level.bytes[p_to - 1] != '/'
+            for i in e_from..e_to {
+                let len = tree.entry_len[i].to_u64()
+                if tree.entry_child[i] == UNREAD {
+                    let folder = tree.folder_name_off.len() + next.count()
+                    if folder >= UNREAD.to_u64() { fail BadIndex.TooLarge }
+                    next.bytes.push_bytes(level.bytes.view_range(p_from, p_to))
+                    if sep { next.bytes.push('/') }
+                    next.bytes.push_bytes(tree.names.view_range(off, off + len))
+                    next.off.push(next.bytes.len().to_u32())
+                    tree.entry_child[i] = folder.to_u32()
+                }
+                off += len
+            }
+        }
+        level = LevelPaths { bytes: [], off: [0u32] }
+        let next_n = next.count()
+        if next_n == 0 { break }
+        let at: u64 = 0
+        while at < next_n {
+            let end = std.num.min(at + WAVE, next_n)
+            let count = end - at
+            let nw = std.num.min(8, (count + BATCH - 1) / BATCH)
+            let found = std.Vec.with_capacity<FolderOut>(count)
+            for _ in 0..count { found.push(FolderOut { names: [], meta: [] }) }
+            if nw <= 1 {
+                for k in 0..count { found[k] = list_folder_at(next, at + k) }
+            } else {
+                let cursor = std.sync.Atomic.new(0u64)
+                let mu = std.sync.Mutex.new(move found)
+                std.tasks.parallel_for(nw, { _ =>
+                    while true {
+                        let start = cursor.fetch_add(BATCH, .Relaxed)
+                        if start >= count { break }
+                        let stop = std.num.min(start + BATCH, count)
+                        let batch = std.Vec.with_capacity<FolderOut>(stop - start)
+                        for k in start..stop { batch.push(list_folder_at(next, at + k)) }
+                        mu.with({ mut dst =>
+                            let bi: u64 = 0
+                            for item in move batch {
+                                dst[start + bi] = move item
+                                bi += 1
+                            }
+                        })
+                    }
+                })
+                found = std.sync.Mutex.into_inner(move mu)
+            }
+            tree.append_wave(found)?
+            at = end
+        }
+        level = move next
+    }
+    tree
+}
 
 /// Lists the folders at one depth after another, many at a time, then writes them down in the order
 /// that walking them one by one would give, so the threads never change the result.
 /// Fails only when `root` itself cannot be read. A folder below it that cannot be read is listed
 /// without its contents, since a home folder always has a few.
 pub fn scan(root: str) -> Builder needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
-    let listings: Vec<Vec<(str, u32)>> = [list_folder(root)?]
-    let level: Vec<str> = [root.clone()]
-    for _ in 1..MAX_DEPTH {
-        let first = listings.len() - level.len()
-        let next: Vec<str> = []
-        for f in 0..level.len() {
-            for i in 0..listings[first + f].len() {
-                if listings[first + f][i].1 != UNREAD { continue }
-                let folder = listings.len() + next.len()
-                if folder >= UNREAD.to_u64() { fail BadIndex.TooLarge }
-                next.push(std.path.join(level[f], listings[first + f][i].0))
-                listings[first + f][i].1 = folder.to_u32()
-            }
-        }
-        let found = std.tasks.par_map_dynamic(next, BATCH, { path => try { list_folder(path)? } catch { _ => [] } })
-        listings.append_move(move found)
-        level = move next
-    }
-    let b = Builder.new(root)
-    write_down(mut b, listings, 0, NO_PARENT)?
+    let tree = scan_tree(root)?
+    let b = Builder.with_capacity(root, tree.entry_len.len(), tree.names.len())
+    write_down(mut b, tree, 0, NO_PARENT)?
     b
 }
 
-priv fn write_down(mut b: Builder, listings: Vec<Vec<(str, u32)>>, folder: u64, parent: u32) fails { BadIndex } {
+priv fn write_down(mut b: Builder, tree: FlatTree, folder: u64, parent: u32) fails { BadIndex } {
     let first = b.len()
-    for entry in listings[folder] { let _ = b.add(parent, std.bytes.of_str(entry.0), entry.1 != NOT_A_FOLDER)? }
-    for i in 0..listings[folder].len() {
-        let inner = listings[folder][i].1
-        if inner < UNREAD { write_down(mut b, listings, inner.to_u64(), (first + i).to_u32())? }
+    let e_from = tree.folder_from[folder].to_u64()
+    let e_to = tree.folder_from[folder + 1].to_u64()
+    let off = tree.folder_name_off[folder].to_u64()
+    for i in e_from..e_to {
+        let len = tree.entry_len[i].to_u64()
+        let _ = b.add(parent, tree.names.view_range(off, off + len), tree.entry_child[i] != NOT_A_FOLDER)?
+        off += len
     }
+    for i in e_from..e_to {
+        let inner = tree.entry_child[i]
+        if inner < UNREAD { write_down(mut b, tree, inner.to_u64(), (first + (i - e_from)).to_u32())? }
+    }
+}
+
+priv struct StreamOut {
+    buf: Vec<u8>
+    flushed: u64
+    written: u64
+}
+
+priv const STREAM_CAP: u64 = 65536
+
+priv fn StreamOut.flush(mut s: StreamOut, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.buf.is_empty() {
+        write_all_at(fd, mut s.flushed, s.buf.view_of(), path)?
+        s.buf.clear()
+    }
+}
+
+priv fn StreamOut.ensure(mut s: StreamOut, fd: std.os.Fd, path: str, need: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.buf.len() + need > STREAM_CAP { s.flush(fd, path)? }
+}
+
+priv fn StreamOut.bytes(mut s: StreamOut, fd: std.os.Fd, path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.is_empty() { return }
+    if data.len() > STREAM_CAP / 2 {
+        s.flush(fd, path)?
+        write_all_at(fd, mut s.flushed, data, path)?
+        s.written += data.len()
+        return
+    }
+    s.ensure(fd, path, data.len())?
+    s.buf.push_bytes(data)
+    s.written += data.len()
+}
+
+priv fn StreamOut.u8(mut s: StreamOut, fd: std.os.Fd, path: str, v: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.ensure(fd, path, 1)?
+    s.buf.push(v)
+    s.written += 1
+}
+
+priv fn StreamOut.u16(mut s: StreamOut, fd: std.os.Fd, path: str, v: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.ensure(fd, path, 2)?
+    s.buf.push_u16_le(v)
+    s.written += 2
+}
+
+priv fn StreamOut.u32(mut s: StreamOut, fd: std.os.Fd, path: str, v: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.ensure(fd, path, 4)?
+    s.buf.push_u32_le(v)
+    s.written += 4
+}
+
+priv fn StreamOut.align(mut s: StreamOut, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rem = s.written % ALIGN
+    if rem == 0 { return }
+    let pad = ALIGN - rem
+    s.ensure(fd, path, pad)?
+    for _ in 0..pad { s.buf.push(0) }
+    s.written += pad
+}
+
+priv const COL_PATH_MASK: u8 = 0
+priv const COL_NAME_MASK: u8 = 1
+priv const COL_PARENT: u8 = 2
+priv const COL_NAME_OFF: u8 = 3
+priv const COL_NAME_LEN: u8 = 4
+priv const COL_FLAGS: u8 = 5
+priv const COL_DEPTH: u8 = 6
+priv const COL_NAMES: u8 = 7
+priv const COL_HEADS: u8 = 8
+priv const COL_HUMPS: u8 = 9
+priv const COL_RUN_START: u8 = 10
+priv const COL_RUN_NAMES: u8 = 11
+priv const COL_RUN_PATHS: u8 = 12
+
+@derive(Copy)
+priv struct WalkState {
+    next_id: u64 = 0
+    name_off: u64 = 0
+    hump_byte: u8 = 0
+    hump_bit: u8 = 0
+}
+
+@overflow(wrap)
+priv fn emit_col(tree: FlatTree, folder: u64, parent: u32, parent_mask: u32, parent_depth: u8, col: u8, mut ws: WalkState, mut s: StreamOut, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = ws.next_id
+    let e_from = tree.folder_from[folder].to_u64()
+    let e_to = tree.folder_from[folder + 1].to_u64()
+    let count = e_to - e_from
+    let off = tree.folder_name_off[folder].to_u64()
+    let depth = parent_depth.saturating_add(1)
+    if count > 0 {
+        if col == COL_PATH_MASK || col == COL_NAME_MASK {
+            let extra = if col == COL_PATH_MASK { parent_mask } else { 0u32 }
+            for i in e_from..e_to {
+                let len = tree.entry_len[i].to_u64()
+                s.u32(fd, path, mask_of(tree.names.view_range(off, off + len)) | extra)?
+                off += len
+            }
+        } else if col == COL_PARENT {
+            for _ in e_from..e_to { s.u32(fd, path, parent)? }
+        } else if col == COL_NAME_OFF {
+            for i in e_from..e_to {
+                s.u32(fd, path, ws.name_off.to_u32())?
+                ws.name_off += tree.entry_len[i].to_u64()
+            }
+        } else if col == COL_NAME_LEN {
+            for i in e_from..e_to { s.u16(fd, path, tree.entry_len[i])? }
+        } else if col == COL_FLAGS {
+            for i in e_from..e_to { s.u8(fd, path, if tree.entry_child[i] != NOT_A_FOLDER { 1 } else { 0 })? }
+        } else if col == COL_DEPTH {
+            for _ in e_from..e_to { s.u8(fd, path, depth)? }
+        } else if col == COL_NAMES {
+            let total_len: u64 = 0
+            for i in e_from..e_to { total_len += tree.entry_len[i].to_u64() }
+            s.bytes(fd, path, tree.names.view_range(off, off + total_len))?
+        } else if col == COL_HEADS {
+            for i in e_from..e_to {
+                let len = tree.entry_len[i].to_u64()
+                s.u32(fd, path, head_of(tree.names.view_range(off, off + len)))?
+                off += len
+            }
+        } else if col == COL_HUMPS {
+            for i in e_from..e_to {
+                let len = tree.entry_len[i].to_u64()
+                if has_hump(tree.names.view_range(off, off + len)) { ws.hump_byte = ws.hump_byte | (1u8 << ws.hump_bit) }
+                ws.hump_bit += 1
+                if ws.hump_bit == 8 {
+                    s.u8(fd, path, ws.hump_byte)?
+                    ws.hump_byte = 0
+                    ws.hump_bit = 0
+                }
+                off += len
+            }
+        } else if col == COL_RUN_START {
+            s.u32(fd, path, first.to_u32())?
+        } else if col == COL_RUN_NAMES || col == COL_RUN_PATHS {
+            let m = if col == COL_RUN_PATHS { parent_mask } else { 0u32 }
+            for i in e_from..e_to {
+                let len = tree.entry_len[i].to_u64()
+                m = m | mask_of(tree.names.view_range(off, off + len))
+                off += len
+            }
+            s.u32(fd, path, m)?
+        }
+    }
+    ws.next_id += count
+    let need_mask = col == COL_PATH_MASK || col == COL_RUN_PATHS
+    let child_off = tree.folder_name_off[folder].to_u64()
+    for i in e_from..e_to {
+        let len = tree.entry_len[i].to_u64()
+        let inner = tree.entry_child[i]
+        if inner < UNREAD {
+            let cm = if need_mask { parent_mask | mask_of(tree.names.view_range(child_off, child_off + len)) } else { 0u32 }
+            emit_col(tree, inner.to_u64(), (first + (i - e_from)).to_u32(), cm, depth, col, mut ws, mut s, fd, path)?
+        }
+        child_off += len
+    }
+}
+
+pub fn write_tree(tree: FlatTree, root: str, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = tree.entry_len.len()
+    let runs: u64 = 0
+    for f in 0..tree.folder_name_off.len() {
+        if tree.folder_from[f + 1] > tree.folder_from[f] { runs += 1 }
+    }
+    let root_bytes = std.bytes.of_str(root)
+    let hdr = std.Vec.zeroed_u8(HEADER)
+    hdr.put_u64_le(0, FLIX_VERSION_2)
+    hdr.put_u32_le(8, n.to_u32())
+    hdr.put_u32_le(12, root_bytes.len().to_u32())
+    hdr.put_u64_le(16, tree.names.len())
+    let base_lens = [n * 4, n * 4, n * 4, n * 4, n * 2, n, n, tree.names.len(), root_bytes.len()]
+    let pos = HEADER
+    for i in 0..base_lens.len() {
+        pos = (pos + ALIGN - 1) / ALIGN * ALIGN
+        hdr.put_u64_le(24 + 8 * i, pos)
+        pos += base_lens[i]
+    }
+    let total = (pos + ALIGN - 1) / ALIGN * ALIGN
+    hdr.put_u64_le(96, total)
+    let ehdr = std.Vec.zeroed_u8(EXTRAS_HEADER)
+    ehdr.put_u64_le(0, EXTRAS_VERSION_1)
+    ehdr.put_u64_le(8, runs)
+    let ex_lens = [n * 4, (n + 7) / 8, runs * 4, runs * 4, runs * 4]
+    let epos = total + EXTRAS_HEADER
+    for i in 0..ex_lens.len() {
+        epos = (epos + ALIGN - 1) / ALIGN * ALIGN
+        ehdr.put_u64_le(16 + 8 * i, epos)
+        epos += ex_lens[i]
+    }
+    let s = StreamOut { buf: std.Vec.with_capacity_u8(STREAM_CAP), flushed: 0, written: 0 }
+    s.bytes(fd, path, hdr.view_of())?
+    for col in [COL_PATH_MASK, COL_NAME_MASK, COL_PARENT, COL_NAME_OFF, COL_NAME_LEN, COL_FLAGS, COL_DEPTH, COL_NAMES] {
+        s.align(fd, path)?
+        let ws = WalkState {}
+        emit_col(tree, 0, NO_PARENT, 0, 0, col, mut ws, mut s, fd, path)?
+    }
+    s.align(fd, path)?
+    s.bytes(fd, path, root_bytes.view_of())?
+    s.align(fd, path)?
+    s.bytes(fd, path, ehdr.view_of())?
+    for col in [COL_HEADS, COL_HUMPS, COL_RUN_START, COL_RUN_NAMES, COL_RUN_PATHS] {
+        s.align(fd, path)?
+        let ws = WalkState {}
+        emit_col(tree, 0, NO_PARENT, 0, 0, col, mut ws, mut s, fd, path)?
+        if col == COL_HUMPS && ws.hump_bit > 0 { s.u8(fd, path, ws.hump_byte)? }
+    }
+    s.flush(fd, path)?
 }
