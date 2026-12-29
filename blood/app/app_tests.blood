@@ -323,12 +323,14 @@ test "text, files and pictures go from the clipboard into the history" {
     }
 }
 
+priv fn first_places(n: u64) -> Vec<u64> { std.Vec.from_fn(n) { i => i } }
+
 /// The window with a history of `n` copies, all of them ready.
 priv fn shown_clips(mut s: State, n: u64) -> ui.Scene<Msg> {
     s.board = .Clips
-    s.take_clips(n, false)
+    s.take_clips(first_places(n), false)
     for i in 0..n {
-        s.clips.push(ClipRow {
+        s.answers[s.at].clips.push(ClipRow {
             id: 100 + i, title: "copy $i", note: "Notes", kind: .Text, look: if i % 3 == 0 { .Color } else { .Plain }, fact: "#ff0000", pinned: i == 0,
             image: ui.ImageId.none(), image_w: 0.0, image_h: 0.0,
         })
@@ -345,7 +347,7 @@ test "Return pastes the chosen copy and Command-C only copies it" {
     press(mut w, mut s, .Down, ui.Mods {})
     press(mut w, mut s, .Enter, ui.Mods {})
     assert s.action == .Use { id: 101, paste: true }
-    assert !s.visible && s.clips.is_empty() && s.clip_count == 0
+    assert !s.visible && s.clips().is_empty() && s.count() == 0
     let t = State {}
     let x = shown_clips(mut t, 12)
     press(mut x, mut t, .Char { ch: 99 }, ui.Mods { cmd: true })
@@ -361,9 +363,9 @@ test "Command-P pins and Command-D deletes, and the window stays" {
     assert s.action == .Forget { id: 100 } && s.visible && s.query.is_empty()
     // After the last row is deleted, the one before it is chosen.
     s.selected = 11
-    s.take_clips(11, true)
+    s.take_clips(first_places(11), true)
     assert s.selected == 10
-    s.take_clips(0, true)
+    s.take_clips([], true)
     assert s.selected == 0 && s.top == 0.0
 }
 
@@ -385,7 +387,7 @@ test "each hotkey opens its own side of the window, and the same one again hides
 test "the rows that are ready always cover the ones on screen" (seed: u64, top: u16, count: u16) {
     let s = State { board: .Clips }
     let n = count.to_u64() % 1200 + 1
-    s.take_clips(n, false)
+    s.take_clips(first_places(n), false)
     s.top = std.num.min(top.to_f32(), std.num.max(n.to_f32() * ROW - LIST, 0.0))
     let at = list_at(s.top, n)
     let (from, end) = s.clips_wanted()
@@ -444,4 +446,39 @@ test "rows made ahead are only shown for the text they were made for" (seed: u64
         }
     }
     assert ready > 20
+}
+
+test "copies made ready ahead are the ones the history lists" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(seed)
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        let h = bloodlight.History.open("/h", bloodlight.ClipLimits {}, 1000)?
+        defer (move h).close()
+        let s = State { board: .Clips, stale: true }
+        let ready: u64 = 0
+        for step in 0..400u64 {
+            let old = s.query.clone()
+            let count = h.clips.len()
+            match r.below(12) {
+                0 | 1 => {
+                    let text = "${["a", "b", "é"][r.below(3)]}${["b", " a", "é"][r.below(3)]} $step"
+                    let _ = h.add([bloodlight.NewClip { kind: if r.below(9) == 0 { .Image } else { .Text }, text: move text, picture: "$step" }], 2000 + step)?
+                    s.stale = true
+                }
+                2 => { if count > 0 { h.toggle_pin(r.below(count), 2000 + step)?; s.stale = true } }
+                3 => { if count > 0 { h.remove_at(r.below(count))?; s.stale = true } }
+                4 => update(mut s, .PickClips { at: r.below(4) }, mut cmds)
+                5 => update(mut s, .Query { text: ["", "ab", "é", "a b"][r.below(4)].clone() }, mut cmds)
+                6 | 7 => update(mut s, .Query { text: old[0..old.floor_char_boundary(std.num.max(old.len(), 1) - 1)].clone() }, mut cmds)
+                _ => update(mut s, .Query { text: "${old}${["a", "b", " ", "é"][r.below(4)]}" }, mut cmds)
+            }
+            if s.query != old && !s.stale { ready += 1 }
+            if s.stale { s.take_clips(places_of(h, s.query, s.clip_filter), r.below(2) == 0) }
+            assert s.shown() == places_of(h, s.query, s.clip_filter)
+            for i in 0..s.clips().len() { assert s.clips()[i].id == h.clips[s.shown()[i]].id }
+            if !s.clips().is_empty() { assert s.preview().id == s.clips()[0].id && s.clips().len() == std.num.min(s.count(), FIRST_SCREEN) }
+            if !s.asked && r.below(4) != 0 { copies_ahead(h, mut s, 3000) }
+        }
+        assert ready > 20
+    }
 }

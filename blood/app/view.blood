@@ -169,23 +169,24 @@ priv fn symbol(mut v: ui.View<Msg>, name: hero.theme.IconName, t: hero.theme.The
 /// The history on the left, and the chosen copy in full on the right.
 priv fn clips(s: State, mut v: ui.View<Msg>) {
     v.row("board", ui.Box { w: .Fill, h: .Fixed { pt: LIST }, gap: GAP }) { mut v =>
-        let at = list_at(s.top, s.clip_count)
+        let at = list_at(s.top, s.count())
         v.list("clips", ui.Box { w: .Fixed { pt: CLIPS_LIST }, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { clip_row(s, mut v, i) } }
         scrolls(mut v)
         let frame = v.style(ui.Style { border: .Some(hero.ink(s.theme.border)), border_w: s.theme.border_width, corners: .Squircle, radius: s.theme.radius * 2.0, clip_children: true })
         hero.surface(mut v, "preview", s.theme, .Secondary, ui.Box { w: .Fill, h: .Fill, gap: GAP, style: frame, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+            let p = s.preview()
             v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                if !s.preview.image.is_none() { v.image("picture", ui.Size { w: s.preview.image_w, h: s.preview.image_h }, s.preview.image) }
-                else { hero.text(mut v, "text", s.preview.text, s.theme, hero.Text { size: s.theme.font_xs, line_height: 17.0, width: .Fill }) }
+                if !p.image.is_none() { v.image("picture", ui.Size { w: p.image_w, h: p.image_h }, p.image) }
+                else { hero.text(mut v, "text", p.text, s.theme, hero.Text { size: s.theme.font_xs, line_height: 17.0, width: .Fill }) }
             }
-            hero.text(mut v, "facts", s.preview.facts, s.theme, hero.Text { size: s.theme.font_xs, muted: true, width: .Fill })
+            hero.text(mut v, "facts", p.facts, s.theme, hero.Text { size: s.theme.font_xs, muted: true, width: .Fill })
         }
     }
 }
 
 priv fn clip_row(s: State, mut v: ui.View<Msg>, i: u64) {
     let .Some(k) = s.clip(i) else { return }
-    let r = s.clips[k]
+    let r = s.clips()[k]
     line(s, mut v, i, ui.tokens.fit(r.title, 30, .Right), ui.tokens.fit(r.note, 38, .Right), { mut v => clip_icon(s.theme, r, mut v) }) { mut v =>
         if r.pinned { hero.hero_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
     }
