@@ -1450,7 +1450,6 @@ priv fn scan_ahead_chunk(
 
 pub struct AheadScratch {
     priv out: Vec<Vec<Hit>> = []
-    priv slot_all: Vec<Vec<Hit>> = []
     priv pool: Vec<Vec<Hit>> = []
     priv queries: Vec<Query> = []
     priv tail_keys: Vec<u64> = []
@@ -1539,21 +1538,28 @@ priv fn run_ahead_pass(
             }
             if w_active == 0 { break }
             scan_ahead_chunk(pass, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, k, from, std.num.min(from + CHUNK, end), mut bests, mut worsts, mut w_active, mut w_dirty)
-        }
-        let rem = w_dirty & p_active
-        if rem != 0 {
-            merged.with({ mut dst =>
-                let m = rem
-                while m != 0 {
-                    let s = m.trailing_zeros()
-                    m = m & (m - 1)
-                    for hit in bests[s] { let _ = place_cap(mut dst[s], hit, k) }
-                }
-            })
+            let flush = w_dirty & p_active
+            if flush != 0 {
+                w_dirty = 0
+                merged.with({ mut dst =>
+                    let m = flush
+                    while m != 0 {
+                        let s = m.trailing_zeros()
+                        m = m & (m - 1)
+                        for hit in bests[s] { let _ = place_cap(mut dst[s], hit, k) }
+                        bests[s].clear()
+                        if dst[s].len() == k {
+                            let w = dst[s][k - 1]
+                            if beats(w, worsts[s]) { worsts[s] = w }
+                            floor_raise(floors[s], worsts[s])
+                        }
+                    }
+                })
+            }
         }
         pool_mu.with({ mut p =>
             for buf in move bests {
-                if buf.cap() > 0 { buf.clear(); p.push(move buf) }
+                if buf.cap() > 0 && buf.cap() <= 32 { buf.clear(); p.push(move buf) }
             }
         })
     })
@@ -1658,15 +1664,11 @@ pub fn search_ahead_into(v: View, query: str, keys: str, k: u64, workers: u64, m
         let base_mask = mask_of(lq_bytes)
         if base_mask == 0 || any_match(v.run_paths, base_mask) {
             scratch.queries.clear()
-            if scratch.slot_all.len() < n_slots {
-                scratch.slot_all.reserve(n_slots - scratch.slot_all.len())
-                while scratch.slot_all.len() < n_slots { scratch.slot_all.push([]) }
-            }
-            scratch.slot_all.truncate(n_slots)
+            let slot_all = std.Vec.with_capacity<Vec<Hit>>(n_slots)
             for s in 0..n_slots {
                 let ki = slot_key[s]
                 scratch.queries.push(Query.parse("$query${keys[ki..ki + 1]}"))
-                scratch.slot_all[s].clear()
+                slot_all.push(std.mem.take(mut scratch.out[ki]))
             }
             let all_mask: u64 = if n_slots == 64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << n_slots) - 1 }
             let base_head = if lq_len == 0 { 0u32 } else { head_of(lq_bytes) }
@@ -1676,26 +1678,26 @@ pub fn search_ahead_into(v: View, query: str, keys: str, k: u64, workers: u64, m
             if base_mask == 0 || any_match(v.run_names, base_mask) {
                 let p1 = if lq_len == 0 { AheadPass.HeadEmpty } else { AheadPass.HeadBase }
                 let p2 = if lq_len == 0 { AheadPass.MaskEmpty } else { AheadPass.MaskBase }
-                run_ahead_pass(p1, v, scratch.queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, all_mask, k, mut scratch.slot_all, mut scratch.pool)
+                run_ahead_pass(p1, v, scratch.queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, all_mask, k, mut slot_all, mut scratch.pool)
                 let active2: u64 = 0
                 for s in 0..n_slots {
                     let q = scratch.queries[s]
-                    let ws = if scratch.slot_all[s].len() == k { scratch.slot_all[s][k - 1].score } else { NOTHING.score }
+                    let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
                     if ws <= q.most && (q.mask == 0 || any_match(v.run_names, q.mask)) {
                         active2 = active2 | (1u64 << s)
                     }
                 }
                 if active2 != 0 {
-                    run_ahead_pass(p2, v, scratch.queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, active2, k, mut scratch.slot_all, mut scratch.pool)
+                    run_ahead_pass(p2, v, scratch.queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, active2, k, mut slot_all, mut scratch.pool)
                 }
             }
             for s in 0..n_slots {
                 let q = scratch.queries[s]
-                let ws = if scratch.slot_all[s].len() == k { scratch.slot_all[s][k - 1].score } else { NOTHING.score }
+                let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
+                let ki = slot_key[s]
+                scratch.out[ki] = std.mem.take(mut slot_all[s])
                 if ws <= q.most + EXACT_NAME - PATH_ONLY && (q.mask == 0 || any_match(v.run_paths, q.mask)) {
-                    scratch.tail_keys.push(slot_key[s])
-                } else {
-                    std.mem.swap(mut scratch.out[slot_key[s]], mut scratch.slot_all[s])
+                    scratch.tail_keys.push(ki)
                 }
             }
         }
