@@ -592,6 +592,15 @@ priv fn place_cap(mut best: Vec<Hit>, hit: Hit, k: u64) -> Hit {
         if beats(best[mid], hit) { lo = mid + 1 } else { hi = mid }
     }
     if lo < n && best[lo] == hit { return NOTHING }
+    if n == best.cap() {
+        if n == 0 {
+            best.reserve(std.num.min(k, 16))
+        } else {
+            let grown: Vec<Hit> = std.Vec.with_capacity(k)
+            for x in best { grown.push(x) }
+            best = move grown
+        }
+    }
     best.push(hit)
     if lo < n {
         best.copy_within(lo + 1, lo, n - lo)
@@ -1511,7 +1520,7 @@ priv fn run_ahead_pass(
     for s in 0..n_slots {
         pworsts[s] = if slot_all[s].len() == k { slot_all[s][k - 1] } else { NOTHING }
     }
-    let prime_end = if nw > 1 { std.num.min(24_576, end) } else { end }
+    let prime_end = if nw > 1 { std.num.min(65_536, end) } else { end }
     let p_active = active
     let p_dirty: u64 = 0
     let pf: u64 = 0
