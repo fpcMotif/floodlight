@@ -16,12 +16,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["bloodlight_*", "blood_mac_register_material"]
-        common: Link { include_dirs: ["."] }
-        macos: Link {
-            c_sources: ["mac/clipboard_mac.m"]
-            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreGraphics", "Foundation", "ImageIO"]
-        }
-        linux: Link { c_sources: ["clipboard_none.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        common: Link { c_flags: ["-std=c2x", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["mac/clipboard_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Carbon"] }
+        linux: Link { c_sources: ["clipboard_none.c"] }
     }
 }

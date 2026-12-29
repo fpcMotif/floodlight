@@ -1,98 +1,81 @@
-#include "../clipboard.h"
-
+/* What the window needs from the system clipboard. Call everything on the main thread.
+ * A copy is taken once and then read part by part, so a picture goes from the clipboard to its file
+ * without passing through Blood's memory. */
 #import <AppKit/AppKit.h>
-#import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <CommonCrypto/CommonDigest.h>
-#import <ImageIO/ImageIO.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <unistd.h>
 
-static const NSUInteger kMaxText = 32000;
-static const NSUInteger kMaxFiles = 100;
-static const NSUInteger kMaxPicture = 15 * 1024 * 1024;
-static const uint64_t kMaxPictureArea = 64ull * 1024 * 1024;
+enum { BL_NONE, BL_TEXT, BL_FILES, BL_IMAGE };
+/* Paths in BL_PART_TEXT are separated by a NUL. */
+enum { BL_PART_TEXT, BL_PART_APP, BL_PART_APP_NAME, BL_PART_HASH, BL_PART_PIXELS };
+enum { BL_WIDTH, BL_HEIGHT, BL_PIXELS_WIDTH, BL_PIXELS_HEIGHT, BL_FILE_BYTES };
+
+static const uint64_t kMaxText = 32000, kMaxFiles = 100, kMaxPicture = 15 * 1024 * 1024, kMaxPictureArea = 64 * 1024 * 1024;
 static NSString *const kOwnWrite = @"com.bloodlight.own-write";
-static NSString *const kPlainText = @"public.utf8-plain-text";
 
-static NSData *parts[5];
+static NSData *parts[5], *picture;
 static uint64_t numbers[5];
-static NSData *picture;
 
-static void forget(void) {
-    for (int i = 0; i < 5; i++) {
-        parts[i] = nil;
-        numbers[i] = 0;
-    }
-    picture = nil;
-}
-
-static NSData *utf8(NSString *s) { return s == nil ? nil : [s dataUsingEncoding:NSUTF8StringEncoding]; }
+static NSData *utf8(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncoding]; }
 
 static NSString *text_of(const uint8_t *bytes, uint64_t len) {
-    return [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
 }
 
 /* Fills BL_PART_PIXELS from an image file's bytes, `max` pixels on its wider side. */
-static bool load_pixels(CGImageSourceRef source, uint32_t max) {
-    NSDictionary *how = @{
-        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(max),
-        (__bridge NSString *)kCGImageSourceShouldCache: @NO,
-    };
-    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)how);
-    if (image == NULL) return false;
+static bool load_pixels(NSData *file, uint32_t max, uint64_t *size) {
+    CGImageSourceRef source = file == nil ? NULL : CGImageSourceCreateWithData((__bridge CFDataRef)file, NULL);
+    if (source == NULL) return false;
+    /* The size comes from the file's header, before anything is decoded. */
+    NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    uint64_t wide = [about[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+    uint64_t high = [about[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    bool fits = wide > 0 && high > 0 && high <= kMaxPictureArea / wide;
+    CGImageRef image = !fits ? NULL : CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)@{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(max),
+        (id)kCGImageSourceShouldCache: @NO,
+    });
+    CFRelease(source);
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-    bool ok = false;
-    if (w > 0 && h > 0 && w <= max && h <= max) {
-        NSMutableData *pixels = [NSMutableData dataWithLength:w * h * 4];
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, w * 4, space, (uint32_t)kCGImageAlphaPremultipliedLast);
-        CGColorSpaceRelease(space);
-        if (context != NULL) {
-            CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), image);
-            CGContextRelease(context);
-            /* The window wants colours that are not multiplied by their alpha. */
-            uint8_t *p = pixels.mutableBytes;
-            for (size_t i = 0; i < w * h; i++, p += 4) {
-                uint32_t a = p[3];
-                if (a == 0 || a == 255) continue;
-                for (int c = 0; c < 3; c++) p[c] = (uint8_t)MIN(255u, (p[c] * 255u + a / 2) / a);
-            }
-            parts[BL_PART_PIXELS] = pixels;
-            numbers[BL_PIXELS_WIDTH] = w;
-            numbers[BL_PIXELS_HEIGHT] = h;
-            ok = true;
+    NSMutableData *pixels = w > max || h > max ? nil : [NSMutableData dataWithLength:w * h * 4];
+    CGContextRef context = pixels.length == 0 ? NULL
+        : CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, w * 4, NSColorSpace.sRGBColorSpace.CGColorSpace, (uint32_t)kCGImageAlphaPremultipliedLast);
+    bool ok = context != NULL;
+    if (ok) {
+        CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+        /* The window wants colours that are not multiplied by their alpha. */
+        uint8_t *p = pixels.mutableBytes;
+        for (size_t i = 0; i < w * h; i++, p += 4) {
+            int a = p[3];
+            if (a == 0 || a == 255) continue;
+            for (int c = 0; c < 3; c++) p[c] = MIN(255, (p[c] * 255 + a / 2) / a);
         }
+        parts[BL_PART_PIXELS] = pixels;
+        numbers[BL_PIXELS_WIDTH] = w;
+        numbers[BL_PIXELS_HEIGHT] = h;
+        size[BL_WIDTH] = wide;
+        size[BL_HEIGHT] = high;
     }
+    CGContextRelease(context);
     CGImageRelease(image);
     return ok;
 }
 
-static bool take_picture(NSData *data, bool is_png, NSString *app, uint32_t pixels) {
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    if (source == NULL) return false;
-    /* The size comes from the file's header, before anything is decoded. */
-    NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
-    uint64_t w = [about[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
-    uint64_t h = [about[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
-    bool ok = w > 0 && h > 0 && w <= UINT32_MAX && h <= kMaxPictureArea / w && load_pixels(source, pixels);
-    CFRelease(source);
-    if (!ok) return false;
-    if (!is_png) data = [[NSBitmapImageRep imageRepWithData:data] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+static bool take_picture(NSPasteboard *board, NSString *app, uint32_t pixels) {
+    NSData *png = [board dataForType:NSPasteboardTypePNG];
+    NSData *data = png ?: [board dataForType:NSPasteboardTypeTIFF];
+    if (data.length > kMaxPicture || !load_pixels(data, pixels, numbers)) return false;
+    if (png == nil) data = [[NSBitmapImageRep imageRepWithData:data] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     if (data == nil) return false;
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
     bool shot = [app isEqualToString:@"com.apple.screencapture"] || [app isEqualToString:@"com.apple.screencaptureui"];
-    parts[BL_PART_TEXT] = utf8(shot ? @"Screenshot" : is_png ? @"PNG Image" : @"TIFF Image");
-    parts[BL_PART_HASH] = [NSData dataWithBytes:hex length:2 * CC_SHA256_DIGEST_LENGTH];
-    numbers[BL_WIDTH] = w;
-    numbers[BL_HEIGHT] = h;
+    parts[BL_PART_TEXT] = utf8(shot ? @"Screenshot" : png != nil ? @"PNG Image" : @"TIFF Image");
+    parts[BL_PART_HASH] = utf8(hex);
     numbers[BL_FILE_BYTES] = data.length;
     picture = data;
     return true;
@@ -100,123 +83,113 @@ static bool take_picture(NSData *data, bool is_png, NSString *app, uint32_t pixe
 
 static int32_t take(uint32_t pixels) {
     NSPasteboard *board = NSPasteboard.generalPasteboard;
-    NSArray<NSString *> *types = board.types;
-    for (NSString *mark in @[ kOwnWrite, @"com.nanospot.own-write", @"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType",
-                              @"org.nspasteboard.AutoGeneratedType", @"com.apple.is-sensitive" ])
-        if ([types containsObject:mark]) return BL_NONE;
+    if ([board availableTypeFromArray:@[ kOwnWrite, @"com.nanospot.own-write", @"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType",
+                                         @"org.nspasteboard.AutoGeneratedType", @"com.apple.is-sensitive" ]] != nil) return BL_NONE;
     NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
     parts[BL_PART_APP] = utf8(app.bundleIdentifier);
     parts[BL_PART_APP_NAME] = utf8(app.localizedName);
 
-    NSArray<NSURL *> *urls = [board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
     NSMutableOrderedSet<NSString *> *paths = [NSMutableOrderedSet orderedSet];
-    for (NSURL *url in urls) {
+    for (NSURL *url in [board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }]) {
         NSString *path = url.URLByStandardizingPath.path;
         if (path.length > 0) [paths addObject:path];
     }
     if (paths.count > kMaxFiles) return BL_NONE;
     if (paths.count > 0) {
-        NSMutableData *joined = [NSMutableData data];
-        for (NSString *path in paths) {
-            if (joined.length > 0) [joined appendBytes:"" length:1];
-            [joined appendData:utf8(path)];
-        }
-        parts[BL_PART_TEXT] = joined;
+        parts[BL_PART_TEXT] = utf8([paths.array componentsJoinedByString:@"\0"]);
         return BL_FILES;
     }
-    NSData *data = [board dataForType:NSPasteboardTypePNG];
-    bool is_png = data != nil;
-    if (!is_png) data = [board dataForType:NSPasteboardTypeTIFF];
-    if (data != nil && data.length <= kMaxPicture && take_picture(data, is_png, app.bundleIdentifier, pixels)) return BL_IMAGE;
-    NSData *text = utf8([board stringForType:kPlainText]);
+    if (take_picture(board, app.bundleIdentifier, pixels)) return BL_IMAGE;
+    NSData *text = utf8([board stringForType:NSPasteboardTypeString]);
     if (text.length == 0 || text.length > kMaxText) return BL_NONE;
     parts[BL_PART_TEXT] = text;
     return BL_TEXT;
 }
 
+/* Goes up with every copy anywhere. */
 int64_t bloodlight_clipboard_count(void) {
     @autoreleasepool { return NSPasteboard.generalPasteboard.changeCount; }
 }
 
+/* Lets go of what was taken. */
+void bloodlight_clipboard_drop(void) {
+    @autoreleasepool {
+        for (int i = 0; i < 5; i++) {
+            parts[i] = nil;
+            numbers[i] = 0;
+        }
+        picture = nil;
+    }
+}
+
+/* Takes what is on the clipboard: BL_NONE when it is marked private, too large or Bloodlight's own. */
 int32_t bloodlight_clipboard_take(uint32_t pixels) {
     @autoreleasepool {
-        forget();
+        bloodlight_clipboard_drop();
+        int32_t kind = BL_NONE;
+        int64_t count = bloodlight_clipboard_count();
         @try {
-            int32_t kind = take(pixels);
-            if (kind == BL_NONE) forget();
-            return kind;
-        } @catch (__unused NSException *e) {
-            forget();
-            return BL_NONE;
+            kind = take(pixels);
+        } @catch (NSException *) {
         }
+        if (bloodlight_clipboard_count() != count) kind = BL_NONE;
+        if (kind == BL_NONE) bloodlight_clipboard_drop();
+        return kind;
     }
 }
 
 uint64_t bloodlight_clipboard_len(uint32_t part) { return part < 5 ? parts[part].length : 0; }
 
 uint64_t bloodlight_clipboard_read(uint32_t part, uint8_t *out, uint64_t cap) {
-    if (part >= 5 || parts[part].length > cap) return 0;
-    [parts[part] getBytes:out length:parts[part].length];
-    return parts[part].length;
+    uint64_t len = bloodlight_clipboard_len(part);
+    if (len == 0 || len > cap) return 0;
+    [parts[part] getBytes:out length:len];
+    return len;
 }
 
 uint64_t bloodlight_clipboard_number(uint32_t which) { return which < 5 ? numbers[which] : 0; }
 
+/* Writes the picture that was taken as a PNG at `path`, which appears whole or not at all. */
 int32_t bloodlight_clipboard_save(const uint8_t *path, uint64_t len) {
     @autoreleasepool {
-        NSString *to = text_of(path, len);
-        if (picture == nil || to == nil) return 0;
-        if (access(to.fileSystemRepresentation, F_OK) == 0) return 1;
-        NSString *part = [to stringByAppendingString:@".part"];
-        int fd = open(part.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd < 0) return 0;
-        const uint8_t *from = picture.bytes;
-        size_t left = picture.length;
-        while (left > 0) {
-            ssize_t n = write(fd, from, left);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            from += n;
-            left -= (size_t)n;
-        }
-        bool ok = left == 0 && fsync(fd) == 0;
-        ok = close(fd) == 0 && ok;
-        if (ok && rename(part.fileSystemRepresentation, to.fileSystemRepresentation) == 0) return 1;
-        unlink(part.fileSystemRepresentation);
+        NSString *name = text_of(path, len);
+        if (picture == nil || name == nil) return 0;
+        const char *to = name.fileSystemRepresentation, *part = [name stringByAppendingString:@".part"].fileSystemRepresentation;
+        if (access(to, F_OK) == 0) return 1;
+        int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+        if ([file writeData:picture error:nil] && [file synchronizeAndReturnError:nil] && rename(part, to) == 0) return 1;
+        unlink(part);
         return 0;
     }
 }
 
-void bloodlight_clipboard_drop(void) {
-    @autoreleasepool { forget(); }
-}
-
+/* Puts text, or the file or PNG at a path, on the clipboard. */
 int32_t bloodlight_clipboard_put(int32_t kind, const uint8_t *text, uint64_t len) {
     @autoreleasepool {
         @try {
             NSString *s = text_of(text, len);
-            if (s == nil) return 0;
-            NSData *data = kind == BL_IMAGE ? [NSData dataWithContentsOfFile:s] : nil;
-            if (kind == BL_IMAGE && data == nil) return 0;
+            NSData *data = kind == BL_IMAGE ? [NSData dataWithContentsOfFile:s] : utf8(s);
+            if (data == nil) return 0;
             NSPasteboard *board = NSPasteboard.generalPasteboard;
             [board clearContents];
             BOOL ok = kind == BL_FILES ? [board writeObjects:@[ [NSURL fileURLWithPath:s] ]]
-                : kind == BL_IMAGE     ? [board setData:data forType:NSPasteboardTypePNG]
-                                       : [board setString:s forType:kPlainText];
+                                       : [board setData:data forType:kind == BL_IMAGE ? NSPasteboardTypePNG : NSPasteboardTypeString];
             [board setString:@"1" forType:kOwnWrite];
-            return ok ? 1 : 0;
-        } @catch (__unused NSException *e) {
+            return ok;
+        } @catch (NSException *) {
             return 0;
         }
     }
 }
 
+/* Presses Command-V in the app in front, when the person has allowed Bloodlight to. */
 int32_t bloodlight_clipboard_paste(void) {
     if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return 0;
     /* The window has to be gone first, so that the keys reach the app behind it. */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         for (int down = 1; down >= 0; down--) {
-            CGEventRef key = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, down == 1);
+            CGEventRef key = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, down);
             if (key == NULL) return;
             CGEventSetFlags(key, kCGEventFlagMaskCommand);
             CGEventPost(kCGHIDEventTap, key);
@@ -226,15 +199,11 @@ int32_t bloodlight_clipboard_paste(void) {
     return 1;
 }
 
+/* Reads the picture at `path` into BL_PART_PIXELS, at most `pixels` on its wider side. */
 int32_t bloodlight_picture_load(const uint8_t *path, uint64_t len, uint32_t pixels) {
     @autoreleasepool {
-        forget();
-        NSString *s = text_of(path, len);
-        if (s == nil) return 0;
-        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:s], NULL);
-        if (source == NULL) return 0;
-        bool ok = load_pixels(source, pixels);
-        CFRelease(source);
-        return ok ? 1 : 0;
+        bloodlight_clipboard_drop();
+        uint64_t size[2];
+        return load_pixels([NSData dataWithContentsOfFile:text_of(path, len)], pixels, size);
     }
 }
