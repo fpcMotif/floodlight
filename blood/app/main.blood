@@ -71,7 +71,8 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
 priv fn dispatch_msg(mut session: ui.Session<Msg>, mut s: State, move msg: Msg) {
     let sink = session.take_cmds()
     update(mut s, move msg, mut sink)
-    ui.dispatch_commit(mut session.scene, move sink)
+    session.queue_cmds(move sink)
+    let _ = session.next_send(0)
 }
 
 priv fn flush_ime(mut w: ui.Window) needs { ui.WindowHost } {
@@ -123,9 +124,9 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
         let _ = w.set_glass(window_glass(CORNER))
         if !w.register_hotkey(HOTKEY, SPACE_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-Space" }
         if !w.register_hotkey(CLIPS_HOTKEY, C_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-C" }
+        dispatch_msg(mut session, mut s, Msg.Type)
     }
     session.invalidate()
-    let need_focus = !posed
     let host_vis = !on_macos
     let pending_reveal = on_macos
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -161,10 +162,6 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             session.dirty = false
             present_panel(mut w, mut session, kind, s.visible, mut pending_reveal, mut host_vis)
             if session.quit() { break }
-            if need_focus {
-                need_focus = false
-                dispatch_msg(mut session, mut s, Msg.Type)
-            }
         } else if w.needs_active_disarm(session.scene.wants_frame_now()) {
             present_panel(mut w, mut session, ui.engine.FrameKind.Idle, s.visible, mut pending_reveal, mut host_vis)
         }
@@ -188,9 +185,6 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             }
             if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0 && now_ns > 0 { ev = ui.engine.HostEvent { t_ns: now_ns, ..ev } }
             if !session.accepts_tick(ev) { continue }
-            if ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR {
-                dispatch_msg(mut session, mut s, Msg.Focus { on: ev.kind == ui.engine.EV_FOCUS })
-            }
             let (rd, pump) = ui.engine.RouteDriver.begin_step(mut w, ev, mut session.scene)
             while true {
                 match move pump {
@@ -210,6 +204,9 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
                 }
             }
             if !rd.alive() || session.quit() { break true }
+            if ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR {
+                dispatch_msg(mut session, mut s, Msg.Focus { on: ev.kind == ui.engine.EV_FOCUS })
+            }
         } else { false }
         if quit || session.quit() { break }
         let changed = false
