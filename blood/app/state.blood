@@ -153,6 +153,7 @@ pub fn State.refilter_in_place(mut s: State) {
     s.top = std.num.clamp(s.top, 0.0, max_top(s.count()))
 }
 
+@inline(always)
 priv fn State.begin_list(mut s: State, keep: bool) {
     s.asked = false
     s.ready = [0, 0]
@@ -171,7 +172,8 @@ priv fn State.drop_lists(mut s: State) {
     s.begin_list(false)
 }
 
-pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && s.ready[key / 64] >> key % 64 & 1 == 1 }
+@inline(always)
+pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && ((s.ready[key >> 6] >> (key & 63)) & 1) == 1 }
 
 pub fn State.is_waiting(s: State) -> bool {
     if !s.visible { return false }
@@ -195,7 +197,7 @@ pub fn State.take_ahead(mut s: State, move a: Answer) {
     if a.list != s.lists || !s.asked { return }
     let key = a.key
     if key >= 128 { return }
-    s.ready[key / 64] |= 1 << key % 64
+    s.ready[key >> 6] |= 1 << (key & 63)
     let slot = s.answer_slot[key].to_u64()
     if slot != 0 && slot < s.answers.len() {
         s.answers[slot] = move a
@@ -205,6 +207,7 @@ pub fn State.take_ahead(mut s: State, move a: Answer) {
     }
 }
 
+@inline(always)
 priv fn State.enter(mut s: State, move text: str) {
     if s.query == text { return }
     let start = std.perf.now_ns()
@@ -215,9 +218,22 @@ priv fn State.enter(mut s: State, move text: str) {
     s.search_ns = std.perf.now_ns() - start
 }
 
+@inline(always)
+priv fn str_prefix_eq(a: str, b: str, n: u64) -> bool {
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
 priv fn State.key_to(s: State, text: str) -> u64 {
-    if text.len() == s.query.len() + 1 && text.starts_with(s.query) { text.byte(s.query.len()).to_u64() }
-    else if text.len() + 1 == s.query.len() && s.query.starts_with(text) { BACKSPACE }
+    let ql = s.query.len()
+    let tl = text.len()
+    if tl == ql + 1 && str_prefix_eq(text, s.query, ql) { text.byte(ql).to_u64() }
+    else if tl + 1 == ql && str_prefix_eq(s.query, text, tl) { BACKSPACE }
     else { 0 }
 }
 

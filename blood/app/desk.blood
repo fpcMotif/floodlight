@@ -99,8 +99,9 @@ pub fn places_of(h: bloodlight.History, query: str, filter: u64) -> Vec<u64> { h
 pub fn copies_ahead(h: bloodlight.History, mut s: State, now: u64, image_of: (bloodlight.Clip) -> ui.ImageId) {
     let ask = s.ask()
     ask.used = []
+    let all_shown = h.list_ahead(ask.query, ask.keys, CLIP_FILTERS[s.clip_filter])
     for i in 0..ask.keys.len() {
-        let shown = places_of(h, ask.text(i), s.clip_filter)
+        let shown = std.mem.take(mut all_shown[i])
         let n = std.num.min(shown.len(), FIRST_SCREEN)
         let clips: Vec<ClipRow> = std.Vec.with_capacity(n)
         let missing_image = for j in 0..n {

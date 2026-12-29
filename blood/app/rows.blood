@@ -190,16 +190,10 @@ pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, work
     rows
 }
 
-fn find_reuse(apps: Vec<App>, files: Option<bloodlight.View>, text: str, filter: Filter, mut searcher: bloodlight.Searcher, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
+fn collect_ahead_hits(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], text: str, filter: Filter, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
     let words = text.trim()
     if words.is_empty() { return ([], []) }
-    if files is .Some(v) {
-        searcher.run(v, words, FILE_HITS)
-        collect_rows_cap(apps, files, searcher.hits(), words, filter, AHEAD_ROWS, mut path_buf, mut cands)
-    } else {
-        let none: Vec<bloodlight.Hit> = []
-        collect_rows_cap(apps, .None, none, words, filter, AHEAD_ROWS, mut path_buf, mut cands)
-    }
+    collect_rows_cap(apps, files, hits, words, filter, AHEAD_ROWS, mut path_buf, mut cands)
 }
 
 pub fn expand_answer(files: Option<bloodlight.View>, text: str, mut a: Answer) -> bool {
@@ -245,15 +239,32 @@ pub fn Ask.text(ask: Ask, i: u64) -> str {
     ask.query[0..ask.query.floor_char_boundary(std.num.max(ask.query.len(), 1) - 1)].clone()
 }
 
+priv fn find_fold_pos(hay: [u8], needle: [u8]) -> u64 {
+    let m = needle.len()
+    let n = hay.len()
+    if m == 0 { return 0 }
+    if n < m { return n }
+    let first = needle[0]
+    let limit = n - m + 1
+    for i in 0..limit {
+        if bloodlight.lower(hay[i]) != first { continue }
+        let ok = for j in 1..m {
+            if bloodlight.lower(hay[i + j]) != needle[j] { break false }
+        } else { true }
+        if ok { return i }
+    }
+    n
+}
+
 pub fn likely_keys(query: str, rows: [Row]) -> str {
     let words = bloodlight.lower_ascii(query)
     let from = match std.bytes.rfind_byte(words, ' ') { .Some(i) => i + 1, .None => 0 }
-    let last = words[from..words.len()]
+    let last: [u8] = words[from..words.len()]
     let counts = [0i64; 256]
     for r in rows {
-        let title = bloodlight.lower_ascii(r.title)
-        let next = std.bytes.find(title, 0, title.len(), last) + last.len()
-        if next < title.len() { counts[title.byte(next).to_u64()] -= 1 }
+        let tb: [u8] = r.title
+        let next = find_fold_pos(tb, last) + last.len()
+        if next < tb.len() { counts[bloodlight.lower(tb[next]).to_u64()] -= 1 }
     }
     let keys = std.bytes.of_str(KEYS)
     for i in 1..keys.len() {
@@ -316,16 +327,20 @@ pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answe
             stamp = cur_stamp
         }
         let files = view_of(map)
+        let all_hits: Vec<Vec<bloodlight.Hit>> = if files is .Some(v) {
+            bloodlight.search_ahead(v, ask.query, ask.keys, FILE_HITS, SEEKERS)
+        } else { [] }
+        if asks.len() > 0 { continue }
         let next = std.sync.Atomic.new(0u64)
         std.tasks.parallel_for(SEEKERS, { _ =>
-            let searcher = bloodlight.Searcher.new(FILE_HITS)
             let path_buf = std.bytes.Bytes.with_capacity(256)
             let cands: Vec<bloodlight.Hit> = std.Vec.with_capacity(MAX_ROWS)
+            let empty_hits: [bloodlight.Hit] = []
             while true {
                 let i = next.fetch_add(1, .Relaxed)
                 if i >= ask.keys.len() || asks.len() > 0 { break }
-                let q = ask.text(i)
-                let (rows, more_hits) = find_reuse(apps, files, q, ask.filter, mut searcher, mut path_buf, mut cands)
+                let hits = if all_hits.is_empty() { empty_hits } else { all_hits[i].view_of() }
+                let (rows, more_hits) = collect_ahead_hits(apps, files, hits, ask.text(i), ask.filter, mut path_buf, mut cands)
                 for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
                 let shown = ask.filter.places(rows)
                 let _ = answers.try_send(Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), rows: move rows, shown: move shown, more_hits: move more_hits })
