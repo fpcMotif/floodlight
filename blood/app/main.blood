@@ -45,7 +45,9 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
     while true {
         sem.acquire(1)
         let (got, closed): (Option<Ask>, bool) = mb.with({ mut m =>
-            if m.typed.is_empty() { (.None, m.typed_closed) } else { (m.typed.try_remove(0), false) }
+            if m.typed_closed { (.None, true) }
+            else if m.typed.is_empty() { (.None, false) }
+            else { (m.typed.try_remove(0), false) }
         })
         let .Some(ask) = move got else { if closed { return } else { continue } }
         let _ = pending.fetch_sub(1, .Relaxed)
@@ -325,6 +327,7 @@ pub fn main() -> u8 {
             let seeker = fork { find_ahead_box(apps, p.index, mb, seek_sem, pending) }
             code = window(p, apps, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, mb, scan_sem, seek_sem, pending)
             mb.with({ mut m => m.scan_closed = true; m.typed_closed = true })
+            let _ = pending.fetch_add(1, .Relaxed)
             scan_sem.release(1)
             seek_sem.release(1)
             scanner.join_ok()
