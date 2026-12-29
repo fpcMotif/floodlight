@@ -57,6 +57,7 @@ pub struct State {
     pub selected: u64 = 0
     pub search_ns: u64 = 0
     pub answers: Vec<Answer> = [Answer {}]
+    pub answer_slot: [u8; 128] = [0u8; 128]
     pub asked: bool = false
     /// The rows do not answer the query yet.
     pub stale: bool = false
@@ -92,7 +93,8 @@ priv fn Filter.shows(f: Filter, k: Kind) -> bool {
 }
 
 pub fn Filter.places(f: Filter, rows: [Row]) -> Vec<u64> {
-    let out: Vec<u64> = []
+    if f == .All { return std.Vec.from_fn(rows.len()) { i => i } }
+    let out: Vec<u64> = std.Vec.with_capacity(rows.len())
     for i in 0..rows.len() { if f.shows(rows[i].kind) { out.push(i) } }
     out
 }
@@ -145,6 +147,13 @@ priv fn State.apply_filter(mut s: State) {
     s.begin_list(false)
 }
 
+pub fn State.refilter_in_place(mut s: State) {
+    s.answers[s.at].shown = s.filter.places(s.rows())
+    if s.count() == 0 { s.selected = 0; s.top = 0.0; return }
+    if s.selected >= s.count() { s.selected = s.count() - 1 }
+    s.top = std.num.clamp(s.top, 0.0, max_top(s.count()))
+}
+
 priv fn State.begin_list(mut s: State, keep: bool) {
     s.asked = false
     s.ready = [0, 0]
@@ -156,6 +165,7 @@ priv fn State.begin_list(mut s: State, keep: bool) {
 
 priv fn State.drop_lists(mut s: State) {
     s.answers = [Answer {}]
+    s.answer_slot = [0u8; 128]
     s.at = 0
     s.stale = false
     s.loading = false
@@ -165,24 +175,35 @@ priv fn State.drop_lists(mut s: State) {
 pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && s.ready[key / 64] >> key % 64 & 1 == 1 }
 
 pub fn State.is_waiting(s: State) -> bool {
-    if s.board == .Clips { s.visible && !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
+    if !s.visible { return false }
+    if s.board == .Clips { !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
 }
 
 pub fn State.ask(mut s: State) -> Ask {
-    let used = std.mem.replace(mut s.answers, std.Vec.from_fn(128) { _ => Answer {} })
+    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
+    let fresh: Vec<Answer> = std.Vec.with_capacity(keys.len() + 1)
+    fresh.push(Answer {})
+    let used = std.mem.replace(mut s.answers, move fresh)
     std.mem.swap(mut s.answers[0], mut used[s.at])
+    s.answer_slot = [0u8; 128]
     s.at = 0
     s.asked = true
     s.ready = [0, 0]
-    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
     Ask { list: s.lists, query: s.query.clone(), keys, filter: s.filter, used: move used }
 }
 
 pub fn State.take_ahead(mut s: State, move a: Answer) {
     if a.list != s.lists || !s.asked { return }
-    s.ready[a.key / 64] |= 1 << a.key % 64
     let key = a.key
-    s.answers[key] = move a
+    if key >= 128 { return }
+    s.ready[key / 64] |= 1 << key % 64
+    let slot = s.answer_slot[key].to_u64()
+    if slot != 0 && slot < s.answers.len() {
+        s.answers[slot] = move a
+    } else {
+        s.answer_slot[key] = s.answers.len().to_u8()
+        s.answers.push(move a)
+    }
 }
 
 priv fn State.enter(mut s: State, move text: str) {
@@ -191,7 +212,7 @@ priv fn State.enter(mut s: State, move text: str) {
     let key = s.key_to(text)
     s.query = move text
     s.stale = !s.is_ready(key)
-    if s.stale { s.ready = [0, 0] } else { s.at = key; s.begin_list(false) }
+    if s.stale { s.ready = [0, 0] } else { s.at = s.answer_slot[key].to_u64(); s.begin_list(false) }
     s.search_ns = std.perf.now_ns() - start
 }
 
