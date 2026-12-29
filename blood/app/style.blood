@@ -7,20 +7,14 @@
 namespace bloodlight.app
 
 pub fn look() -> hero.theme.Theme {
-    let b = hero.theme.ThemeBuilder.new(.Dark, .Default)
-    b.accent(accent())
-    b.document.accent_foreground = .Some(hero.core.rgba32(0xffffffff))
-    b.document.foreground = .Some(hero.core.rgba32(0xf5f5f5ff))
-    b.document.muted = .Some(white(0.72))
-    b.document.field_placeholder = .Some(white(0.58))
-    b.document.surface = .Some(hero.core.rgba32(0x101016ff))
-    b.document.surface_secondary = .Some(white(0.06))
-    b.document.border = .Some(white(0.16))
-    b.document.default = .Some(hero.core.rgba32(0xffffff17))
-    b.document.default_hover = .Some(hero.core.rgba32(0xffffff2b))
-    b.document.fill = .Some(hero.core.rgba32(0xffffff17))
-    b.document.fill_hover = .Some(hero.core.rgba32(0xffffff2b))
-    b.build()
+    let fill: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff17))
+    let fill_hover: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff2b))
+    hero.theme.ThemeDocument {
+        appearance: .Dark, accent: .Some(accent()), accent_foreground: .Some(hero.core.rgba32(0xffffffff))
+        foreground: .Some(hero.core.rgba32(0xf5f5f5ff)), muted: .Some(white(0.72)), field_placeholder: .Some(white(0.58))
+        surface: .Some(hero.core.rgba32(0x101016ff)), surface_secondary: .Some(white(0.06)), border: .Some(white(0.16))
+        default: fill, default_hover: fill_hover, fill, fill_hover
+    }.resolve()
 }
 
 /// The one colour that isn't grey: the chosen filter and the main button. Apple's blue in dark mode.
@@ -50,10 +44,6 @@ pub fn window_glass(radius: f32) -> ui.GlassKnobs {
 
 /// A little shade over the backdrop, so that text stays readable on a bright desktop.
 pub fn shade(t: hero.theme.Theme) -> ui.Style { ui.Style { bg: .Some(hero.ink(hero.core.with_alpha(t.surface, 0.34))) } }
-
-pub fn words(size: f32, face: u8, color: hero.core.RgbaColor) -> ui.Style {
-    ui.Style { color: .Some(hero.ink(color)), font: ui.Font { size_pt: size, face, explicit_face: true } }
-}
 
 pub fn field_glass(t: hero.theme.Theme) -> ui.Style {
     ui.Style {
