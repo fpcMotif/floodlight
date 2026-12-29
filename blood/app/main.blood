@@ -173,11 +173,10 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 64)
             w.poll(poll_wait, mut into)
         }
-        let quit = false
-        for i in 0..n {
+        let quit = for i in 0..n {
             let ev = ev_buf.get(i)
             if ev.kind == ui.engine.EV_QUIT {
-                if posed || (ev.mods & ui.QUIT_APP) != 0 { quit = true; break }
+                if posed || (ev.mods & ui.QUIT_APP) != 0 { break true }
                 w.set_visible(false)
                 host_vis = false
                 pending_reveal = false
@@ -207,8 +206,8 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
                     }
                 }
             }
-            if !rd.alive() || session.quit() { quit = true; break }
-        }
+            if !rd.alive() || session.quit() { break true }
+        } else { false }
         if quit || session.quit() { break }
         let changed = false
         if s.summoned && !s.scanning && !posed {

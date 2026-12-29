@@ -33,7 +33,7 @@ priv fn thumb_get(thumbs: [(u64, ui.ImageId)], id: u64) -> Option<ui.ImageId> {
 priv fn thumb_take(mut thumbs: Vec<(u64, ui.ImageId)>, id: u64) -> Option<ui.ImageId> {
     for i in 0..thumbs.len() {
         if thumbs[i].0 == id {
-            let p = thumbs.swap_remove(i) catch { _ => return .None }
+            let p = thumbs.swap_remove(i) catch { std.NotFound {} => return .None }
             return .Some(p.1)
         }
     }

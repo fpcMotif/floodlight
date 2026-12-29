@@ -1,7 +1,6 @@
 /// Local Liquid Glass theme, minimal widgets, and the 8 Lucide icons used by Bloodlight.
 namespace bloodlight.app
 
-@derive(Copy)
 pub struct Theme {
     pub accent: ui.Color
     pub accent_foreground: ui.Color
@@ -259,31 +258,31 @@ pub fn ui_color_swatch(mut v: ui.View<Msg>, key: str, rgba: [u8; 4], label: str,
 }
 
 pub fn fit_text(s: str, max_chars: u64, middle: bool) -> str {
-    let b = std.bytes.of_str(s)
+    let n = s.len()
     let count: u64 = 0
-    for i in 0..b.len() { if (b[i] & 0xc0u8) != 0x80u8 { count += 1 } }
+    for i in 0..n { if (s.byte(i) & 0xc0u8) != 0x80u8 { count += 1 } }
     if count <= max_chars || max_chars <= 1 { return s.clone() }
     let keep = max_chars - 1
     let head = if middle { keep / 2 } else { keep }
     let tail = if middle { keep - head } else { 0 }
     let head_end: u64 = 0
     let seen: u64 = 0
-    for i in 0..b.len() {
-        if (b[i] & 0xc0u8) != 0x80u8 {
+    for i in 0..n {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
             if seen == head { head_end = i; break }
             seen += 1
         }
     }
     if tail == 0 { return "${s[0..head_end]}…" }
-    let tail_start = b.len()
+    let tail_start = n
     let left: u64 = 0
-    let i = b.len()
+    let i = n
     while i > 0 {
         i -= 1
-        if (b[i] & 0xc0u8) != 0x80u8 {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
             left += 1
             if left == tail { tail_start = i; break }
         }
     }
-    "${s[0..head_end]}…${s[tail_start..b.len()]}"
+    "${s[0..head_end]}…${s[tail_start..n]}"
 }
