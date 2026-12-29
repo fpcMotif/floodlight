@@ -57,6 +57,7 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
     if !desk.is_open() { s.problem = "Another Bloodlight is running, so this one keeps no clipboard history" }
     if !posed { r.set_quit_policy(.Explicit) }
     let opened = false
+    let drawn: u64 = 0
     while r.next(mut s, shell, draw_main, update) {
         if r.has_open_error(ui.app.MAIN) { return 2 }
         if !opened && r.is_open(ui.app.MAIN) {
@@ -107,7 +108,8 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             s.take(move rows)
             changed = true
         }
-        if s.board == .Names && !posed && !s.asked { let _ = typed.try_send(s.ask()) }
+        if s.board == .Names && !posed && !s.asked && s.lists == drawn { let _ = typed.try_send(s.ask()) }
+        drawn = s.lists
         if s.board == .Names && read_facts(mut s, std.time.wall_ns()) { changed = true }
         let action = std.mem.replace(mut s.action, .None)
         match action {
@@ -119,7 +121,7 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             _ => {}
         }
         if changed { r.invalidate(ui.app.MAIN) }
-        r.set_idle_wait_ms(if s.is_waiting() { AHEAD_MILLIS } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS })
+        r.set_idle_wait_ms(if s.is_waiting() { if s.asked { AHEAD_MILLIS } else { 0 } } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS })
     }
     0
 }

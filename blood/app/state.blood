@@ -165,7 +165,7 @@ priv fn State.drop_lists(mut s: State) {
 pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && s.ready[key / 64] >> key % 64 & 1 == 1 }
 
 pub fn State.is_waiting(s: State) -> bool {
-    if s.board == .Clips { s.visible && !s.asked } else { s.asked && s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len() }
+    if s.board == .Clips { s.visible && !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
 }
 
 pub fn State.ask(mut s: State) -> Ask {
