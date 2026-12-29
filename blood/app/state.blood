@@ -115,7 +115,7 @@ pub fn State.take_clips(mut s: State, move shown: Vec<u64>, keep: bool) {
     s.answers[s.at].clips = []
     s.stale = false
     s.begin_list(keep)
-    if s.count() == 0 { s.selected = 0; s.top = 0.0; s.answers[s.at].preview = Preview {}; s.loading = false; return }
+    if s.count() == 0 { s.selected = 0; s.top = 0.0; s.answers[s.at].preview = Preview {}; return }
     s.select(std.num.min(s.selected, s.count() - 1))
     s.top = std.num.clamp(s.top, 0.0, max_top(s.count()))
 }
@@ -190,7 +190,7 @@ priv fn State.enter(mut s: State, move text: str) {
     let key = s.key_to(text)
     s.query = move text
     s.stale = !s.is_ready(key)
-    if s.stale { s.ready = [0, 0] } else { s.at = key; s.loading = false; s.begin_list(false) }
+    if s.stale { s.ready = [0, 0] } else { s.at = key; s.begin_list(false) }
     s.search_ns = std.perf.now_ns() - start
 }
 

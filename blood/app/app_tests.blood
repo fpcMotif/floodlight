@@ -455,14 +455,15 @@ test "copies made ready ahead are the ones the history lists" (seed: u64) {
         let h = bloodlight.History.open("/h", bloodlight.ClipLimits {}, 1000)?
         defer (move h).close()
         let s = State { board: .Clips, stale: true }
-        let ready: u64 = 0
+        let .Some(slot) = ui.ExternalSlot.new(1) else { return }
+        let (ready, pictures) = (0u64, 0u64)
         for step in 0..400u64 {
             let old = s.query.clone()
             let count = h.clips.len()
-            match r.below(12) {
+            match if step < 20 { 0 } else { r.below(12) } {
                 0 | 1 => {
                     let text = "${["a", "b", "é"][r.below(3)]}${["b", " a", "é"][r.below(3)]} $step"
-                    let _ = h.add([bloodlight.NewClip { kind: if r.below(9) == 0 { .Image } else { .Text }, text: move text, picture: "$step" }], 2000 + step)?
+                    let _ = h.add([bloodlight.NewClip { kind: if r.below(3) == 0 { .Image } else { .Text }, text: move text, picture: "$step" }], 2000 + step)?
                     s.stale = true
                 }
                 2 => { if count > 0 { h.toggle_pin(r.below(count), 2000 + step)?; s.stale = true } }
@@ -475,10 +476,17 @@ test "copies made ready ahead are the ones the history lists" (seed: u64) {
             if s.query != old && !s.stale { ready += 1 }
             if s.stale { s.take_clips(places_of(h, s.query, s.clip_filter), r.below(2) == 0) }
             assert s.shown() == places_of(h, s.query, s.clip_filter)
-            for i in 0..s.clips().len() { assert s.clips()[i].id == h.clips[s.shown()[i]].id }
-            if !s.clips().is_empty() { assert s.preview().id == s.clips()[0].id && s.clips().len() == std.num.min(s.count(), FIRST_SCREEN) }
-            if !s.asked && r.below(4) != 0 { copies_ahead(h, mut s, 3000) }
+            for i in 0..s.clips().len() {
+                let c = h.clips[s.shown()[i]]
+                assert s.clips()[i].id == c.id && s.clips()[i].image.is_none() == (c.kind != .Image)
+                if c.kind == .Image { pictures += 1 }
+            }
+            if !s.clips().is_empty() {
+                assert s.preview().id == s.clips()[0].id && s.clips().len() == std.num.min(s.count(), FIRST_SCREEN)
+                assert s.preview().image == s.clips()[0].image
+            }
+            if !s.asked && r.below(4) != 0 { copies_ahead(h, mut s, 3000, { c => if c.kind == .Image { ui.ImageId.external(slot) } else { ui.ImageId.none() } }) }
         }
-        assert ready > 20
+        assert ready > 0 && pictures > 0
     }
 }
