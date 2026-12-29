@@ -1,0 +1,189 @@
+namespace bloodlight.app
+
+const SPACE_KEY: u32 = 49
+/// How old the index may be when the window opens before it is made again.
+const FRESH_SECONDS: u64 = 60
+const POLL_MILLIS: u64 = 100
+const AHEAD_MILLIS: u64 = 8
+/// How often the clipboard's counter is read. Reading it copies nothing.
+const CLIPBOARD_MILLIS: u64 = 250
+const C_KEY: u32 = 8
+
+/// What the thread that scans sends back.
+enum Scan { Done { entries: u64 }, Failed { why: str } }
+
+/// Where files are looked for, and where the index of them is.
+priv struct Places { root: str, index: str, clips: str, app_folders: Vec<str> }
+
+pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Bloodlight", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.app.Size { w: WIDTH, h: HEIGHT }, visible: s.visible, close: if s.posed { .Close } else { .Hide } },
+        capacity: 1024,
+    })
+    sh.on_change({ i => Msg.Focus { on: i.focused } })
+}
+
+priv fn draw_main(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+priv fn scan_on_request(p: Places, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let _ = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
+        let result: Scan = try { .Done { entries: bloodlight.write_index(p.root, p.index)? } } catch {
+            std.sys.IoError { path, .. } => .Failed { why: "Could not read or write $path" }
+            bloodlight.BadIndex.Corrupt | bloodlight.BadIndex.TooLarge | bloodlight.BadIndex.BadName | bloodlight.BadIndex.NoExtras => .Failed { why: "There are too many files to index" }
+        }
+        let _ = found.try_send(move result)
+    }
+}
+
+priv fn open_with(args: [str]) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => { return } }
+}
+
+/// Shows the window until someone quits. `posed` is for pictures: the index is only read.
+priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>, typed: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) -> u8
+    needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let s = State { board, query: query.clone(), stale: board == .Clips || !query.is_empty(), posed }
+    let map = open_files(p.index)
+    defer bloodlight.close_index(move map)
+    s.files = entries_in(map)
+    let scanned_at: Option<u64> = .None
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let desk = Desk.open(p.clips, std.time.wall_ns().to_u64())
+    defer (move desk).close()
+    if !desk.is_open() { s.problem = "Another Bloodlight is running, so this one keeps no clipboard history" }
+    if !posed { r.set_quit_policy(.Explicit) }
+    let opened = false
+    let drawn: u64 = 0
+    while r.next(mut s, shell, draw_main, update) {
+        if r.has_open_error(ui.app.MAIN) { return 2 }
+        if !opened && r.is_open(ui.app.MAIN) {
+            opened = true
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                s.glow = load_glow(w)
+                if posed { return }
+                let _ = w.set_dock_icon_visible(false)
+                let _ = w.set_glass(window_glass(CORNER))
+                if !w.register_hotkey(HOTKEY, SPACE_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-Space" }
+                if !w.register_hotkey(CLIPS_HOTKEY, C_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-C" }
+            }
+            if !posed { let _ = r.send(mut s, ui.app.MAIN, Msg.Type, update) }
+            r.invalidate(ui.app.MAIN)
+        }
+        let changed = false
+        if s.summoned && !s.scanning && !posed {
+            let now = std.sys.Clock.now()
+            let old = match scanned_at { .Some(t) => now - t > FRESH_SECONDS * 1_000_000_000, .None => true }
+            if old && asks.try_send(true) is .Ok(_) {
+                s.scanning = true
+                changed = true
+            }
+        }
+        s.summoned = false
+        while found.try_recv() is .Ok(one) {
+            s.scanning = false
+            changed = true
+            scanned_at = .Some(std.sys.Clock.now())
+            match move one {
+                .Failed { why } => { s.problem = move why }
+                .Done { entries } => {
+                    let fresh = try { bloodlight.open_index(p.index)? } catch { std.sys.IoError { .. } => { continue } }
+                    bloodlight.close_index(std.mem.replace(mut map, move fresh))
+                    s.files = entries
+                    s.asked = false
+                    // Nothing moves once someone is choosing a row.
+                    if s.selected == 0 && s.top == 0.0 && !s.query.is_empty() { s.stale = true }
+                }
+            }
+        }
+        if desk.turn(mut s, mut r, std.time.wall_ns().to_u64()) { changed = true }
+        while answers.try_recv() is .Ok(a) { s.take_ahead(move a) }
+        if s.stale && s.board == .Names {
+            let start = std.sys.Clock.now()
+            let rows = find(apps, view_of(map), s.query)
+            s.search_ns = std.sys.Clock.now() - start
+            s.take(move rows)
+            changed = true
+        }
+        if s.board == .Names && !posed && !s.asked && s.lists == drawn { let _ = typed.try_send(s.ask()) }
+        drawn = s.lists
+        if s.board == .Names && read_facts(mut s, std.time.wall_ns()) { changed = true }
+        let action = std.mem.replace(mut s.action, .None)
+        match action {
+            .None => {}
+            .Open { target } => open_with([target.clone()])
+            .Reveal { path } => open_with(["-R", path.clone()])
+            .Copy { text } => { let _ = put_text(text) }
+            // `Desk.turn` has done the rest.
+            _ => {}
+        }
+        if changed { r.invalidate(ui.app.MAIN) }
+        r.set_idle_wait_ms(if s.is_waiting() { if s.asked { AHEAD_MILLIS } else { 0 } } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS })
+    }
+    0
+}
+
+/// Asks the disk for the size and age of the rows on screen, each once.
+priv fn read_facts(mut s: State, now: i64) -> bool needs { std.sys.Fs } {
+    let at = list_at(s.top, s.shown().len())
+    let any = false
+    for i in at.first..at.end {
+        let r = s.shown()[i]
+        if s.answers[s.at].rows[r].read_facts() { any = true }
+    }
+    s.now = now
+    any
+}
+
+pub fn open_files(index: str) -> std.ReadMap needs { std.sys.Fs } {
+    try { bloodlight.open_index(index)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+pub fn view_of(map: std.ReadMap) -> Option<bloodlight.View> {
+    (try bloodlight.View.of(map.view_of())).ok()
+}
+
+priv fn entries_in(map: std.ReadMap) -> u64 { match view_of(map) { .Some(v) => v.count, .None => 0 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, MacSys, Mac.Live, Shade, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(home) = std.sys.home_dir() else { std.sys.Stdio.eprintln("bloodlight: no home folder"); return 1 }
+        let folder = std.path.join(home, "Library/Application Support/Bloodlight")
+        let p = Places {
+            root: home.clone(),
+            index: std.path.join(folder, "names.flix"),
+            clips: std.path.join(folder, "clipboard"),
+            app_folders: ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", std.path.join(home, "Applications")],
+        }
+        let args = std.os.args()
+        // For `--headless-render`: one search over an index file, or over a folder of clipboard history.
+        let clips = args.len() >= 3 && args[0] == "--pose-clips"
+        let posed = clips || (args.len() >= 3 && args[0] == "--pose")
+        if !args.is_empty() && !posed { std.sys.Stdio.eprintln("usage: bloodlight [--pose INDEX QUERY | --pose-clips FOLDER QUERY]"); return 2 }
+        if clips { p.clips = args[1].clone() } else if posed { p.index = args[1].clone() }
+        else { std.sys.Fs.make_dir_all(folder) catch { _ => { std.sys.Stdio.eprintln("bloodlight: cannot make $folder"); return 1 } } }
+        let asks: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        defer (move asks).release()
+        let found: std.sync.Channel<Scan> = std.sync.Channel.unbounded()
+        defer (move found).release()
+        let typed: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        defer (move typed).release()
+        let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        defer (move answers).release()
+        let apps = find_apps(p.app_folders)
+        let code: u8 = 0
+        scope {
+            let scanner = fork { scan_on_request(p, asks, found) }
+            let seeker = fork { find_ahead(apps, p.index, typed, answers) }
+            code = window(p, apps, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, asks, found, typed, answers)
+            asks.close()
+            typed.close()
+            scanner.join_ok()
+            seeker.join_ok()
+        }
+        code
+    }
+}

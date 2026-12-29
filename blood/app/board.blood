@@ -1,0 +1,178 @@
+/// The system clipboard, and what the window shows of the history.
+namespace bloodlight.app
+
+extern service MacSys {
+    fn count() -> i64 = "bloodlight_clipboard_count"
+    fn take(pixels: u32) -> i32 = "bloodlight_clipboard_take"
+    fn len(part: u32) -> u64 = "bloodlight_clipboard_len"
+    fn read(part: u32, mut out: [u8]) -> u64 = "bloodlight_clipboard_read"
+    fn number(which: u32) -> u64 = "bloodlight_clipboard_number"
+    fn save(path: [u8]) -> i32 = "bloodlight_clipboard_save"
+    fn drop() = "bloodlight_clipboard_drop"
+    fn put(kind: i32, text: [u8]) -> i32 = "bloodlight_clipboard_put"
+    fn paste() -> i32 = "bloodlight_clipboard_paste"
+    fn load(path: [u8], pixels: u32) -> i32 = "bloodlight_picture_load"
+}
+
+/// What Bloodlight asks of the Mac. `clipboard.h` says what each does.
+service Mac {
+    fn count() -> i64;
+    fn take(pixels: u32) -> i32;
+    fn len(part: u32) -> u64;
+    fn read(part: u32, mut out: [u8]) -> u64;
+    fn number(which: u32) -> u64;
+    fn save(path: [u8]) -> i32;
+    fn drop();
+    fn put(kind: i32, text: [u8]) -> i32;
+    fn paste() -> i32;
+    fn load(path: [u8], pixels: u32) -> i32;
+}
+
+layer Mac.Live: Mac needs { MacSys } {
+    fn count() -> i64 { MacSys.count() }
+    fn take(pixels: u32) -> i32 { MacSys.take(pixels) }
+    fn len(part: u32) -> u64 { MacSys.len(part) }
+    fn read(part: u32, mut out: [u8]) -> u64 { MacSys.read(part, mut out) }
+    fn number(which: u32) -> u64 { MacSys.number(which) }
+    fn save(path: [u8]) -> i32 { MacSys.save(path) }
+    fn drop() { MacSys.drop() }
+    fn put(kind: i32, text: [u8]) -> i32 { MacSys.put(kind, text) }
+    fn paste() -> i32 { MacSys.paste() }
+    fn load(path: [u8], pixels: u32) -> i32 { MacSys.load(path, pixels) }
+}
+
+const PART_TEXT: u32 = 0
+const PART_APP: u32 = 1
+const PART_APP_NAME: u32 = 2
+const PART_HASH: u32 = 3
+const PART_PIXELS: u32 = 4
+
+const TEXT: i32 = 1
+const FILES: i32 = 2
+const IMAGE: i32 = 3
+
+/// Texels to show: straight RGBA, `w` by `h`.
+pub struct Pixels { pub rgba: Vec<u8>, pub w: u64, pub h: u64 }
+
+/// Goes up with every copy anywhere.
+pub fn clipboard_count() -> i64 needs { Mac } { Mac.count() }
+
+priv fn part(which: u32) -> Vec<u8> needs { Mac } {
+    let out: Vec<u8> = std.Vec.filled(Mac.len(which), 0u8)
+    let _ = Mac.read(which, mut out)
+    out
+}
+
+priv fn words_of(which: u32) -> str needs { Mac } { std.text.from_utf8_lossy(part(which)) }
+
+/// Adds what is on the clipboard to `h`. A picture's file is there before the history names it.
+pub fn capture(mut h: bloodlight.History, now: u64) -> bool needs { Mac, std.sys.Fs } fails { std.sys.IoError } {
+    let kind = Mac.take(bloodlight.THUMB)
+    if kind == 0 { return false }
+    defer Mac.drop()
+    let app = words_of(PART_APP)
+    let named = words_of(PART_APP_NAME)
+    let app_name = if named.is_empty() { "Clipboard" } else { named }
+    let text = words_of(PART_TEXT)
+    let copies: Vec<bloodlight.NewClip> = match kind {
+        FILES => text.split("\0").map({ path => bloodlight.NewClip { kind: .File, text: path.clone(), app: app.clone(), app_name: app_name.clone() } })
+        IMAGE => {
+            let picture = words_of(PART_HASH)
+            let path = h.picture_path(picture)
+            if Mac.save(path) == 0 { fail std.sys.IoError { path, kind: .Other { code: 5 } } }
+            [bloodlight.NewClip {
+                kind: .Image, text, app, app_name, picture,
+                width: Mac.number(0).to_u32(), height: Mac.number(1).to_u32(), bytes: Mac.number(4),
+                thumb: part(PART_PIXELS), thumb_w: Mac.number(2).to_u32(), thumb_h: Mac.number(3).to_u32(),
+            }]
+        }
+        _ => [bloodlight.NewClip { kind: .Text, text, app, app_name }]
+    }
+    h.add(copies, now)?
+}
+
+/// Puts `c` back on the clipboard. Text that names a file goes back as text.
+pub fn put_back(h: bloodlight.History, c: bloodlight.Clip) -> bool needs { Mac } {
+    match c.kind {
+        .Text => put_text(h.text(c))
+        .File => Mac.put(FILES, h.text(c)) != 0
+        .Image => Mac.put(IMAGE, h.picture_path(h.fact(c))) != 0
+    }
+}
+
+pub fn put_text(text: str) -> bool needs { Mac } { Mac.put(TEXT, text) != 0 }
+
+/// The picture at `path`, at most `most` pixels wide or high.
+pub fn load_picture(path: str, most: u32) -> Option<Pixels> needs { Mac } {
+    if Mac.load(path, most) == 0 { return .None }
+    defer Mac.drop()
+    .Some(Pixels { rgba: part(PART_PIXELS), w: Mac.number(2), h: Mac.number(3) })
+}
+
+/// One row of the history as it is drawn.
+pub struct ClipRow {
+    pub id: u64
+    pub title: str
+    pub note: str
+    pub kind: bloodlight.ClipKind
+    pub look: bloodlight.Look
+    /// The path whose icon stands for it, or the colour that was copied.
+    pub fact: str
+    pub pinned: bool
+    pub image: ui.ImageId
+    pub image_w: f32
+    pub image_h: f32
+}
+
+/// The chosen copy in full.
+pub struct Preview {
+    pub id: u64 = 0
+    pub text: str = ""
+    pub facts: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub image_w: f32 = 0.0
+    pub image_h: f32 = 0.0
+}
+
+const HIDDEN: str = "••••••••"
+/// How much of a long text the window shows.
+const PREVIEW_BYTES: u64 = 1600
+
+pub fn row_of(h: bloodlight.History, c: bloodlight.Clip, now: u64) -> ClipRow {
+    let ago = bloodlight.age((now - std.num.min(c.when, now)).to_i64())
+    let (w, tall) = h.size(c)
+    let (fact, more) = match c.kind {
+        .File => (h.text(c), " · File")
+        .Image => ("", " · $w×$tall")
+        .Text => (h.fact(c), if c.look == .Link { " · ${h.fact(c)}" } else { "" })
+    }
+    let (tw, th) = h.thumb_size(c)
+    let scale = ICON / std.num.max(std.num.max(tw, th), 1).to_f32()
+    ClipRow {
+        id: c.id, title: if c.secret { HIDDEN } else { h.title(c) }, note: "${h.app_name(c)} · $ago$more", kind: c.kind, look: c.look, fact,
+        pinned: c.pinned != 0, image: ui.ImageId.none(), image_w: tw.to_f32() * scale, image_h: th.to_f32() * scale,
+    }
+}
+
+/// The words of `c`'s preview; its picture is loaded apart from them.
+pub fn preview_of(h: bloodlight.History, c: bloodlight.Clip) -> Preview {
+    if c.secret { return Preview { id: c.id, text: HIDDEN, facts: "From an app that keeps passwords" } }
+    let text = if c.kind == .Image { "" } else { h.text(c) }
+    let (w, tall) = h.size(c)
+    let facts = match c.kind {
+        .Image => "$w×$tall · ${size_words(h.picture_bytes(c))}"
+        .File => "File"
+        .Text => "${counted(text.char_count(), "character")} · ${counted(text.count("\n") + 1, "line")}"
+    }
+    let start = bloodlight.cut_text(text, PREVIEW_BYTES)
+    let (image_w, image_h) = fitted((w, tall))
+    Preview { id: c.id, text: if start.len() < text.len() { "$start…" } else { "$start" }, facts, image_w, image_h }
+}
+
+pub fn size_words(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes bytes" }
+    if bytes < 1_000_000 { return "${bytes / 1000} KB" }
+    "${std.text.fmt_f64_fixed(bytes.to_f64() / 1.0e6, 1)} MB"
+}
+
+fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${thousands(n)} ${what}s" } }

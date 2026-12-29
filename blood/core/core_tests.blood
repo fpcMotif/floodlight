@@ -1,0 +1,232 @@
+/// Compares every shortcut the search takes with the plain definition of a match, on made-up trees
+/// and on files written by the Zig core.
+namespace bloodlight
+
+/// Scores that the Zig core gives, as (text, word, where the name begins, score).
+priv fn zig_scores() -> Vec<(str, str, u64, Option<i32>)> {
+    [
+        ("readme.md", "rdm", 0, .Some(82)),
+        ("readme.md", "xyz", 0, .None),
+        ("ab", "abc", 0, .None),
+        ("ReadMe.MD", "readme", 0, .Some(290)),
+        ("notes.txt", "notes", 0, .Some(259)),
+        ("notesbook.txt", "notes", 0, .Some(179)),
+        ("n_o_t_e_s.txt", "notes", 0, .Some(139)),
+        ("src/budget.xlsx", "budget", 4, .Some(283)),
+        ("budget/q3.xlsx", "budget", 7, .Some(137)),
+        ("xxabcxx", "abc", 0, .Some(67)),
+        ("xaxbxcx", "abc", 0, .Some(51)),
+        ("axxxxabc", "abc", 0, .Some(67)),
+        ("xxxxxabc", "abc", 0, .Some(67)),
+        ("readme", "readme", 0, .Some(283)),
+        ("xreadme", "readme", 0, .Some(139)),
+        ("r_e_a_d", "read", 0, .Some(115)),
+        ("MyReadMe", "readme", 0, .Some(160)),
+        ("a", "a", 0, .Some(163)),
+        ("abc-abc", "abc", 0, .Some(131)),
+        ("x.y.z", "xyz", 0, .Some(91)),
+        ("docs/readme/x.txt", "readme", 13, .Some(137)),
+        ("my-app", "app", 0, .Some(83)),
+        ("mapping", "app", 0, .Some(67)),
+        ("report.pdf", "rpt", 0, .Some(74)),
+        ("v9_0-A/b", "9", 0, .Some(19)),
+        ("Library/Application Support/Code/User/settings.json", "set", 39, .Some(92)),
+        ("anything", "", 0, .Some(0)),
+    ]
+}
+
+test "scores are the ones the Zig core gives" {
+    for (text, word, name_start, want) in zig_scores() { assert score(std.bytes.of_str(text), std.bytes.of_str(word), name_start) == want }
+}
+
+test "masks are the ones the Zig core gives" {
+    assert mask_of(std.bytes.of_str("readme.md")) == 1073877017
+    assert mask_of(std.bytes.of_str("rdm")) == 135176
+    assert mask_of(std.bytes.of_str("xyz")) == 58720256
+    assert mask_of(std.bytes.of_str("ab")) == 3
+    assert mask_of(std.bytes.of_str("abc")) == 7
+    assert mask_of(std.bytes.of_str("ReadMe.MD")) == 1073877017
+    assert mask_of(std.bytes.of_str("readme")) == 135193
+    assert mask_of(std.bytes.of_str("notes.txt")) == 1082941456
+    assert mask_of(std.bytes.of_str("notes")) == 811024
+    assert mask_of(std.bytes.of_str("notesbook.txt")) == 1082942482
+    assert mask_of(std.bytes.of_str("n_o_t_e_s.txt")) == 3230425104
+    assert mask_of(std.bytes.of_str("src/budget.xlsx")) == 1084098654
+    assert mask_of(std.bytes.of_str("budget")) == 1572954
+    assert mask_of(std.bytes.of_str("budget/q3.xlsx")) == 1218250842
+    assert mask_of(std.bytes.of_str("xxabcxx")) == 8388615
+    assert mask_of(std.bytes.of_str("xaxbxcx")) == 8388615
+    assert mask_of(std.bytes.of_str("axxxxabc")) == 8388615
+    assert mask_of(std.bytes.of_str("xxxxxabc")) == 8388615
+    assert mask_of(std.bytes.of_str("xreadme")) == 8523801
+    assert mask_of(std.bytes.of_str("r_e_a_d")) == 2147614745
+    assert mask_of(std.bytes.of_str("read")) == 131097
+    assert mask_of(std.bytes.of_str("MyReadMe")) == 16912409
+    assert mask_of(std.bytes.of_str("a")) == 1
+    assert mask_of(std.bytes.of_str("abc-abc")) == 2147483655
+    assert mask_of(std.bytes.of_str("x.y.z")) == 1132462080
+    assert mask_of(std.bytes.of_str("docs/readme/x.txt")) == 1083068445
+    assert mask_of(std.bytes.of_str("my-app")) == 2164297729
+    assert mask_of(std.bytes.of_str("app")) == 32769
+    assert mask_of(std.bytes.of_str("mapping")) == 45377
+    assert mask_of(std.bytes.of_str("report.pdf")) == 1074446392
+    assert mask_of(std.bytes.of_str("rpt")) == 688128
+    assert mask_of(std.bytes.of_str("v9_0-A/b")) == 2753560579
+    assert mask_of(std.bytes.of_str("9")) == 536870912
+    assert mask_of(std.bytes.of_str("Library/Application Support/Code/User/settings.json")) == 1092545375
+    assert mask_of(std.bytes.of_str("set")) == 786448
+    assert mask_of(std.bytes.of_str("anything")) == 17310145
+    assert mask_of(std.bytes.of_str("")) == 0
+}
+
+/// A small generator, so that a failing seed can be run again.
+struct Dice { state: u64 }
+
+fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11) % sides
+}
+
+/// Few different letters, so that words match often and in many ways.
+priv fn Dice.word(mut d: Dice, letters: str, longest: u64) -> str {
+    let from = std.bytes.of_str(letters)
+    let out: Vec<u8> = []
+    for _ in 0..1 + d.roll(longest) { out.push(from[d.roll(from.len())]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// With `grouped`, entries come one folder at a time, as a scan writes them.
+priv fn Dice.tree(mut d: Dice, count: u64, grouped: bool) -> Builder fails { BadIndex } {
+    let b = Builder.new("/r")
+    let folders: Vec<u32> = [NO_PARENT]
+    while b.len() < count {
+        let parent = folders[d.roll(folders.len())]
+        for _ in 0..(if grouped { 1 + d.roll(20) } else { 1 }) {
+            let dir = d.roll(3) == 0
+            let id = b.add(parent, d.word("aabbcABC.-_1 ", 9), dir)?
+            if dir { folders.push(id) }
+        }
+    }
+    b
+}
+
+/// What the search has to return, from the definition alone.
+priv fn plain_search(v: View, text: str, k: u64) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    let words: Vec<Vec<u8>> = []
+    for w in text.split(" ") {
+        let word: Vec<u8> = []
+        for c in std.bytes.of_str(w) { word.push(lower(c)) }
+        if !word.is_empty() { words.push(move word) }
+    }
+    for id in 0..v.count {
+        let name = v.name(id)
+        let path = std.bytes.of_str(v.path(id) ?? "")
+        let name_start = path.len() - name.len()
+        let total: i32 = 0
+        let fits = !words.is_empty()
+        for w in words {
+            let slash = std.bytes.find_byte(w, 0, w.len(), '/') < w.len()
+            if !slash { if score(name, w, 0) is .Some(s) { total += s; continue } }
+            if !slash && name_start == 0 { fits = false; break }
+            let .Some(s) = score(path, w, name_start) else { fits = false; break }
+            total += s - (if slash { 0 } else { 1000 })
+        }
+        if fits { all.push(Hit { id: id.to_u32(), score: total, tie: tie_of(v, id) }) }
+    }
+    all.sort_by({ (x: Hit, y: Hit) -> std.Ordering => if x.score != y.score { if x.score > y.score { .Less } else { .Greater } } else if x.tie < y.tie { .Less } else { .Greater } })
+    all.truncate(k)
+    all
+}
+
+test "the search finds what the plain definition finds, in the same order" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = Dice { state: seed * 7919 + 88172645463325252 }
+        for round in 0..24 {
+            let bytes = d.tree(1 + d.roll(700), round % 3 != 0)?.encode()
+            let v = View.of(bytes)?
+            for _ in 0..24 {
+                let text = d.word("aaabbcABC.-1//", 1 + d.roll(6))
+                for _ in 0..d.roll(3) { text = "$text ${d.word("aaabbcABC.-1//", 1 + d.roll(6))}" }
+                let k = [1u64, 3, 10, 60][d.roll(4)]
+                let want = plain_search(v, text, k)
+                for workers in [1u64, 4] { assert search_with(v, text, k, workers) == want }
+            }
+        }
+    }
+}
+
+test "a search over many folders is the same on every number of threads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = Dice { state: 4242 }
+        let bytes = d.tree(60_000, true)?.encode()
+        let v = View.of(bytes)?
+        assert v.runs > RUN_CHUNK
+        for text in ["a", "ab", "abc", "b/c", "a c", "ab ca", "c/a b", "zz", "", " ", "/"] {
+            let want = plain_search(v, text, 60)
+            for workers in 1..5 { assert search_with(v, text, 60, workers) == want }
+        }
+        assert search(v, "ab", 0).is_empty()
+    }
+}
+
+test "an index keeps its names, folders and paths" {
+    let b = Builder.new("/Users/me")
+    let docs = b.add(NO_PARENT, "Docs", true)?
+    let deep = b.add(docs, "Tax", true)?
+    let file = b.add(deep, "MyPlan.pdf", false)?
+    let bytes = b.encode()
+    let v = View.of(bytes)?
+    assert v.count == 3 && v.root_text() == "/Users/me"
+    assert (v.path(file.to_u64()) ?? "") == "Docs/Tax/MyPlan.pdf"
+    assert v.is_dir(1) && !v.is_dir(2)
+    assert v.hump(2) && !v.hump(1)
+    assert v.runs == 3
+}
+
+test "a file from the Zig core gets the missing columns and nothing else changes" {
+    let d = Dice { state: 99 }
+    let whole = d.tree(300, true)?.encode()
+    let zig = whole.clone()
+    zig.truncate(std.bytes.load_u64_le(whole, 96))
+    assert (try View.of(zig)) is .Err(.NoExtras)
+    add_extras(mut zig)?
+    assert zig == whole
+}
+
+test "a damaged file is refused or searched, and never crashes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = Dice { state: 1234567 }
+        let good = d.tree(80, true)?.encode()
+        for _ in 0..4000 {
+            let bad = good.clone()
+            for _ in 0..1 + d.roll(3) { bad[d.roll(if d.roll(2) == 0 { 104 } else { bad.len() })] = d.roll(256).to_u8() }
+            if d.roll(4) == 0 { bad.truncate(d.roll(bad.len())) }
+            let v = try { View.of(bad)? } catch { _ => { continue } }
+            for text in ["a", "b/c", "ab a"] { for hit in search_with(v, text, 5, 1) { let _ = v.path(hit.id.to_u64()) } }
+        }
+    }
+}
+
+test "names an index cannot hold are refused" {
+    let b = Builder.new("/")
+    assert (try b.add(NO_PARENT, "a/b", false)) is .Err(.BadName)
+    assert (try b.add(7, "a", false)) is .Err(.Corrupt)
+}
+
+test "a scan leaves out hidden and generated folders" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for path in ["/h/Docs/tax.pdf", "/h/.git/config", "/h/node_modules/x/y.js", "/h/src/Main.zig", "/h/note.txt"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.Fs.write(path, std.bytes.of_str("x"))?
+        }
+        let bytes = scan("/h")?.encode()
+        let v = View.of(bytes)?
+        let paths: Vec<str> = []
+        for id in 0..v.count { paths.push(v.path(id) ?? "") }
+        paths.sort()
+        assert paths == ["Docs", "Docs/tax.pdf", "note.txt", "src", "src/Main.zig"]
+    }
+}

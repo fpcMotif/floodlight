@@ -1,0 +1,119 @@
+/// What a copy is: its kind, what its text holds, and how it reads in one line. The rules are the
+/// ones floodlight's clipboard history has.
+namespace bloodlight
+
+@derive(Copy, Eq, Show, std.EnumTag, std.Variants) pub enum ClipKind { Text, File, Image }
+
+/// What copied text holds, decided once when it is copied.
+@derive(Copy, Eq, Show, std.EnumTag, std.Variants) pub enum Look { Plain, Link, Color, Code, Path }
+
+/// Longer text is not kept.
+pub const MAX_TEXT: u64 = 32_000
+
+priv const SECRET_KEEPERS: [str; 13] = [
+    "1password", "onepassword", "passwords", "keychain", "bitwarden", "keepass", "dashlane",
+    "lastpass", "enpass", "proton.pass", "proton pass", "concealed", "sensitive",
+]
+priv const CODE_MARKS: [str; 7] = ["func ", "struct ", "import ", "class ", "const ", "function ", "export "]
+priv const BLANKS: str = " \t\r\n"
+
+/// Whether `low` is somewhere in `hay`, with A to Z and a to z the same. `low` is lowercase.
+/// It looks for the first and last byte of `low` side by side, 16 places at a time.
+pub fn has_fold(hay: [u8], low: [u8]) -> bool {
+    if low.is_empty() { return true }
+    if hay.len() < low.len() { return false }
+    let tail = low.len() - 1
+    let (first, last) = (low[0], low[tail])
+    let ends = hay[tail..]
+    let i: u64 = 0
+    while i < ends.len() {
+        while i + 16 <= ends.len() && !(is_fold(hay, i, first) & is_fold(ends, i, last)).any() { i += 16 }
+        if i < ends.len() && same_fold(hay, i, low) { return true }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn is_fold(hay: [u8], at: u64, low: u8) -> simd<bool, 16> {
+    let case = std.simd.u8x16.splat(if std.text.is_ascii_lower(low) { 32u8 } else { 0u8 })
+    (std.simd.u8x16.load(hay, at) | case) == std.simd.u8x16.splat(low)
+}
+
+priv fn same_fold(hay: [u8], at: u64, low: [u8]) -> bool {
+    for i in 0..low.len() { if lower(hay[at + i]) != low[i] { return false } }
+    true
+}
+
+/// Whether the app a copy came from keeps secrets.
+pub fn is_secret_keeper(bundle: str, name: str) -> bool {
+    std.slice.any(SECRET_KEEPERS, { m => has_fold(bundle, m) || has_fold(name, m) })
+}
+
+/// What `text` holds, and the one fact that goes with it: a link's site, a colour, a language or a path.
+pub fn look_at(text: str) -> (Look, str) {
+    if !text.contains("\n") && !text.contains("\r") {
+        if text.starts_with("file://") { return (.Path, text[7..text.len()].clone()) }
+        if text.starts_with("~/") || text.starts_with("/") { return (.Path, text.clone()) }
+    }
+    let t = text.trim_matches(BLANKS)
+    if site_of(t) is .Some(site) { return (.Link, move site) }
+    if color_of(t) is .Some(color) { return (.Color, move color) }
+    if (t.starts_with("{") || t.starts_with("[")) && (try std.json.Doc.parse(t)) is .Ok(_) { return (.Code, "JSON") }
+    if std.slice.any(CODE_MARKS, { m => t.contains(m) }) { return (.Code, "Code") }
+    if t.starts_with("<!DOCTYPE") || t.starts_with("<html") || (t.starts_with("<") && t.ends_with(">") && t.contains("</")) { return (.Code, "HTML") }
+    (.Plain, "")
+}
+
+/// The site a web address names, without `www.`.
+pub fn site_of(text: str) -> Option<str> {
+    let start: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return .None }
+    let b = std.bytes.of_str(text)
+    let end = std.bytes.find_byte3(b, start, b.len(), '/', '?', '#')
+    if std.bytes.rfind_byte(b[start..end], '@') is .Some(i) { start += i + 1 }
+    end = std.bytes.find_byte(b, start, end, ':')
+    if end - start >= 4 && same_fold(b, start, "www.") { start += 4 }
+    if start == end || std.bytes.ByteSet.of(BLANKS).contains_any(b) { .None } else { .Some(text[start..end].clone()) }
+}
+
+/// `#RGB`, `#RRGGBB` or `#RRGGBBAA`, as lowercase `#rrggbb` or `#rrggbbaa`.
+priv fn color_of(text: str) -> Option<str> {
+    if !text.starts_with("#") || !std.slice.all(std.bytes.of_str(text)[1..], { c => std.enc.hex_nibble(c) is .Some(_) }) { return .None }
+    let low = text.ascii_lower_str()
+    match low.len() {
+        4 => .Some("#${low[1..2]}${low[1..2]}${low[2..3]}${low[2..3]}${low[3..4]}${low[3..4]}")
+        7 | 9 => .Some(move low)
+        _ => .None
+    }
+}
+
+/// The red, green, blue and alpha of a colour as `look_at` gives it.
+pub fn rgba_of(color: str) -> [u8; 4] {
+    let b = std.bytes.of_str(color)
+    let out: [u8; 4] = [0, 0, 0, 255]
+    for i in 0..4 { if b.len() >= 3 + i * 2 { out[i] = (std.enc.hex_nibble(b[1 + i * 2]) ?? 0) * 16 + (std.enc.hex_nibble(b[2 + i * 2]) ?? 0) } }
+    out
+}
+
+/// The start of `text` on one line.
+pub fn one_line(text: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if out.len() >= most { break }
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' { gap = !out.is_empty(); continue }
+        if gap { out.push(" "); gap = false }
+        out.push_char(c)
+    }
+    if out.is_empty() { "(Only spaces)" } else { out }
+}
+
+/// How long ago, in the shortest words.
+pub fn age(ns: i64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 60 { return "just now" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h" }
+    let days = s / 86400
+    if days < 30 { "${days}d" } else if days < 360 { "${days / 30}mo" } else { "${std.num.max(days / 365, 1)}y" }
+}

@@ -1,0 +1,64 @@
+/// Walks a folder into an index, skipping what a launcher never needs.
+namespace bloodlight
+
+const MAX_DEPTH: u64 = 48
+
+/// Generated, enormous, and never what someone types a name to find.
+priv fn is_pruned(name: str) -> bool {
+    match name {
+        "node_modules" | "DerivedData" | "__pycache__" | "Caches" | "target" | "build" | ".build" | "Pods" => true
+        _ => false
+    }
+}
+
+priv fn list_folder(path: str) -> Vec<(str, u32)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, u32)> = []
+    for e in std.sys.Fs.list(path)? {
+        let dir = e.kind == .Dir
+        if e.name.starts_with(".") || (dir && is_pruned(e.name)) { continue }
+        out.push((e.name.clone(), if dir { UNREAD } else { NOT_A_FOLDER }))
+    }
+    out
+}
+
+const NOT_A_FOLDER: u32 = 0xffff_ffff
+const UNREAD: u32 = 0xffff_fffe
+/// How many folders one task lists: enough to pay for the task.
+const BATCH: u64 = 16
+
+/// Lists the folders at one depth after another, many at a time, then writes them down in the order
+/// that walking them one by one would give, so the threads never change the result.
+/// Fails only when `root` itself cannot be read. A folder below it that cannot be read is listed
+/// without its contents, since a home folder always has a few.
+pub fn scan(root: str) -> Builder needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
+    let listings: Vec<Vec<(str, u32)>> = [list_folder(root)?]
+    let level: Vec<str> = [root.clone()]
+    for _ in 1..MAX_DEPTH {
+        let first = listings.len() - level.len()
+        let next: Vec<str> = []
+        for f in 0..level.len() {
+            for i in 0..listings[first + f].len() {
+                if listings[first + f][i].1 != UNREAD { continue }
+                let folder = listings.len() + next.len()
+                if folder >= UNREAD.to_u64() { fail BadIndex.TooLarge }
+                next.push(std.path.join(level[f], listings[first + f][i].0))
+                listings[first + f][i].1 = folder.to_u32()
+            }
+        }
+        let found = std.tasks.par_map_dynamic(next, BATCH, { path => try { list_folder(path)? } catch { _ => [] } })
+        listings.append_move(move found)
+        level = move next
+    }
+    let b = Builder.new(root)
+    write_down(mut b, listings, 0, NO_PARENT)?
+    b
+}
+
+priv fn write_down(mut b: Builder, listings: Vec<Vec<(str, u32)>>, folder: u64, parent: u32) fails { BadIndex } {
+    let first = b.len()
+    for entry in listings[folder] { let _ = b.add(parent, std.bytes.of_str(entry.0), entry.1 != NOT_A_FOLDER)? }
+    for i in 0..listings[folder].len() {
+        let inner = listings[folder][i].1
+        if inner < UNREAD { write_down(mut b, listings, inner.to_u64(), (first + i).to_u32())? }
+    }
+}

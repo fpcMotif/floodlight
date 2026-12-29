@@ -1,0 +1,23 @@
+/// Bloodlight's window: a panel on Control-Option-Space that finds apps, files and folders by name,
+/// and on Control-Option-C the clipboard history.
+Package {
+    name: "bloodlight.app"
+    version: "0.1.0"
+    entry: "bloodlight.app.main"
+    deps: [
+        Dep { name: "bloodlight", caps: [.Fs] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "hero.core", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.2.0", path: "packages/core" } },
+        Dep { name: "hero.theme", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.2.0", path: "packages/theme" } },
+        Dep { name: "hero", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.2.0", path: "packages/components" } },
+    ]
+    ffi: Ffi {
+        symbols: ["bloodlight_*", "blood_mac_register_material"]
+        common: Link { c_flags: ["-std=c2x", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["mac/clipboard_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Carbon"] }
+        linux: Link { c_sources: ["clipboard_none.c"] }
+    }
+}

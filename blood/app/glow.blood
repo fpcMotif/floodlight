@@ -1,0 +1,78 @@
+namespace bloodlight.app
+
+pub const GLOW: u32 = 1
+pub const GLOW_REACH: f32 = 10.0
+
+extern service Shade {
+    @target(os: "macos") fn register(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material"
+}
+
+pub fn load_glow(w: ui.Window) -> bool needs { Shade } {
+    if std.os.target_os() != 1 { return false }
+    Shade.register(w.core.host_handle(), GLOW, GLOW_SHADER, "glow_row_fs") == GLOW
+}
+
+pub fn glow_mark(row: ui.Rect, t: hero.theme.Theme, flow: f32) -> ui.PaintRect {
+    ui.PaintRect {
+        at: row.inset(-GLOW_REACH), material: GLOW
+        radius: t.field_radius
+        fill: hero.ink(t.accent)
+        border_w: 1.0
+        border_color: ui.Color { r: flow, g: 0.0, b: 0.0, a: 1.0 }
+    }
+}
+
+priv const GLOW_SHADER: str = """
+static float glow_hash(float2 p) { return fract(sin(dot(p, float2(41.3f, 289.1f))) * 45758.547f); }
+static float glow_noise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    return mix(mix(glow_hash(i), glow_hash(i + float2(1, 0)), f.x), mix(glow_hash(i + float2(0, 1)), glow_hash(i + float2(1, 1)), f.x), f.y);
+}
+static float glow_cloud(float2 p) {
+    float2 q = float2(0.8f * p.x + 0.6f * p.y, 0.8f * p.y - 0.6f * p.x);
+    return 0.65f * glow_noise(p) + 0.35f * glow_noise(q * 2.3f + 7.1f);
+}
+
+fragment QuadFOut glow_row_fs(
+    QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float cover = 1.0f;
+    if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }
+    else if (clip_reject(q.clip, pt)) discard_fragment();
+
+    float reach = 10.0f;
+    float2 size = q.rect.zw - 2.0f * reach;
+    float2 p = pt - q.rect.xy - reach;
+    float d = sdf_rrect(p - size * 0.5f, size * 0.5f, float(q.radii.x), true);
+    float inside = clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    float inset = max(-d, 0.0f), out = max(d, 0.0f);
+    float3 tint = float3(q.fill.rgb);
+
+    float fall = (0.55f * exp(-out / 2.6f) + 0.45f * exp(-out / 6.0f)) * smoothstep(reach, 0.0f, out);
+    float3 halo = tint * fall * 0.17f;
+
+    float across = p.x / size.x, down = p.y / size.y;
+    float flow = float(q.second_ink.x);
+    float2 g = float2(p.x * 0.013f + flow * 0.35f, p.y * 0.034f + flow * 0.8f);
+    float2 bend = float2(glow_cloud(g + 3.7f), glow_cloud(g + 11.9f));
+    float n = glow_cloud(g * 1.35f + 1.5f * bend);
+    float vein = exp(-abs(n - 0.5f) * 34.0f);
+    float quiet = 0.16f + 0.84f * smoothstep(0.22f, 0.58f, across) * smoothstep(size.x - 80.0f, size.x - 190.0f, p.x);
+
+    float3 glass = tint * mix(0.115f, 0.046f, smoothstep(0.0f, 1.0f, down));
+    glass *= 0.72f + 0.56f * bend.x;
+    glass += tint * 0.120f * vein * quiet;
+    glass += tint * 0.120f * exp(-inset / 3.4f);
+    glass += (tint * 0.25f + 0.075f) * exp(-inset / 0.8f) * smoothstep(0.55f, 0.0f, down);
+
+    float solid = inside * 0.93f;
+    float3 c = glass * solid + halo * (1.0f - inside);
+    float a = solid + fall * 0.30f * (1.0f - inside);
+    return QuadFOut { float4(c * cover, a * cover), float4(0.0f) };
+}
+"""

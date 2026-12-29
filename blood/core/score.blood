@@ -1,0 +1,130 @@
+/// Fuzzy subsequence scoring, the same rules and numbers as `core/src/match.zig`: a forward pass
+/// finds where the first full match ends, a backward pass finds the tightest start, and only that
+/// window is scored.
+namespace bloodlight
+
+const MATCH: i32 = 16
+const BOUNDARY: i32 = 8
+const NAME_START: i32 = 12
+const CAMEL: i32 = 7
+const CONSECUTIVE: i32 = 5
+const IN_NAME: i32 = 3
+const GAP_START: i32 = 3
+const LONGEST_GAP: u64 = 32
+pub const EXACT_NAME: i32 = 120
+pub const NAME_PREFIX: i32 = 40
+
+/// Nothing can match, as a score.
+pub const NEVER: i32 = -1_000_000
+
+@inline
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+@inline
+priv fn is_separator(c: u8) -> bool { c == '/' || c == '-' || c == '_' || c == '.' || c == ' ' }
+
+@inline
+priv fn is_hump(before: u8, c: u8) -> bool { c >= 'A' && c <= 'Z' && before >= 'a' && before <= 'z' }
+
+/// `needle` must be lowercase already. `name_start` is where the file name begins inside `hay`
+/// (0 when `hay` is only the name), so a match in the name outranks one spread over folders.
+pub fn score(hay: [u8], needle: [u8], name_start: u64) -> Option<i32> requires name_start <= hay.len() {
+    if needle.is_empty() { return .Some(0) }
+    let (done, end) = forward(hay, hay.len(), needle, 0, 0)
+    if done < needle.len() { .None } else { .Some(score_window(hay[0..hay.len()], needle, name_start, end, std.u64.MAX)) }
+}
+
+priv fn forward(text: [u8], len: u64, word: [u8], from: u64, done: u64) -> (u64, u64) {
+    let at = from
+    let j = done
+    let end = from
+    while j < word.len() && at < len {
+        let low = std.simd.u8x32.load_tail(text, at, 0).to_ascii_lower()
+        let ahead = if len - at < 32 { (1u32 << (len - at).to_u32()) - 1 } else { 0xffff_ffffu32 }
+        while j < word.len() {
+            let hits = (low == word[j]).bitmask() & ahead
+            if hits == 0 { break }
+            ahead = ahead & (0xffff_fffeu32 << hits.trailing_zeros())
+            end = at + hits.trailing_zeros().to_u64() + 1
+            j += 1
+        }
+        at += 32
+    }
+    (j, end)
+}
+
+fn start_of(hay: [u8], needle: [u8], end: u64, longest: u64) -> u64 {
+    let at = end
+    let j = needle.len()
+    let start = end
+    while j > 0 {
+        if end - at >= longest { return end }
+        let from = at - std.num.min(at, 32)
+        let low = std.simd.u8x32.load_tail(hay, from, 0).to_ascii_lower()
+        let behind = 0xffff_ffffu32 >> (32 - (at - from)).to_u32()
+        while j > 0 {
+            let hits = (low == needle[j - 1]).bitmask() & behind
+            if hits == 0 { break }
+            let last = 31 - hits.leading_zeros()
+            behind = (1u32 << last) - 1
+            start = from + last.to_u64()
+            j -= 1
+        }
+        at = from
+    }
+    start
+}
+
+priv fn score_window(hay: [u8], needle: [u8], name_start: u64, end: u64, longest: u64) -> i32 {
+    let start = start_of(hay, needle, end, longest)
+    if start == end { NEVER } else { score_from(hay, needle, name_start, start) }
+}
+
+@inline
+fn bonus_at(hay: [u8], k: u64, name_start: u64) -> i32 {
+    if k == name_start { return NAME_START }
+    if k == 0 || is_separator(hay[k - 1]) { return BOUNDARY }
+    if is_hump(hay[k - 1], hay[k]) { CAMEL } else { 0 }
+}
+
+fn score_from(hay: [u8], needle: [u8], name_start: u64, start: u64) -> i32 {
+    let j: u64 = 0
+    let total: i32 = 0
+    let gap: u64 = 0
+    for k in start..hay.len() {
+        if lower(hay[k]) != needle[j] { gap += 1; continue }
+        let bonus = bonus_at(hay, k, name_start)
+        total += MATCH + bonus + (if k >= name_start { IN_NAME } else { 0 })
+        total += if j == 0 { bonus } else if gap == 0 { CONSECUTIVE } else { 1 - GAP_START - std.num.min(gap, LONGEST_GAP).to_i32() }
+        j += 1
+        if j == needle.len() { break }
+        gap = 0
+    }
+    total + name_bonus(hay[name_start..hay.len()], needle)
+}
+
+priv fn name_bonus(name: [u8], needle: [u8]) -> i32 {
+    if !starts_with_fold(name, needle) { return 0 }
+    if name.len() == needle.len() || name[needle.len()] == '.' { EXACT_NAME } else { NAME_PREFIX }
+}
+
+/// Whether `hay` begins with the lowercase `needle`, ignoring ASCII case.
+@inline
+pub fn starts_with_fold(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() { return false }
+    for i in 0..needle.len() { if lower(hay[i]) != needle[i] { return false } }
+    true
+}
+
+/// Whether a small letter is followed by a capital, as in `MyFile`.
+pub fn has_hump(name: [u8]) -> bool {
+    for i in 1..name.len() { if is_hump(name[i - 1], name[i]) { return true } }
+    false
+}
+
+/// The first four bytes of `name` in lowercase as one number, the first byte lowest.
+pub fn head_of(name: [u8]) -> u32 {
+    let out: u32 = 0
+    for i in 0..std.num.min(name.len(), 4) { out = out | (lower(name[i]).to_u32() << (i * 8).to_u32()) }
+    out
+}

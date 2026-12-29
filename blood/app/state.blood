@@ -1,0 +1,365 @@
+namespace bloodlight.app
+
+@derive(Copy, Eq, Show) pub enum Filter { All, Apps, Files, Folders }
+
+pub const FILTERS: [Filter; 4] = [.All, .Apps, .Files, .Folders]
+
+/// What the window looks through: names of apps and files, or what was copied.
+@derive(Copy, Eq, Show) pub enum Board { Names, Clips }
+
+/// The kinds of copies that the clipboard's filters show.
+pub const CLIP_FILTERS: [Option<bloodlight.ClipKind>; 4] = [.None, .Some(.Text), .Some(.File), .Some(.Image)]
+
+/// How many rows around the ones on screen are kept ready.
+const SPARE: u64 = 8
+
+/// Something to do outside the window, once `update` is done.
+@derive(Eq, Show) pub enum Action {
+    None
+    Open { target: str }
+    Reveal { path: str }
+    Copy { text: str }
+    /// Puts a copy back on the clipboard, and pastes it.
+    Use { id: u64, paste: bool }
+    Pin { id: u64 }
+    Forget { id: u64 }
+}
+
+pub enum Msg {
+    Query { text: str }
+    Pick { filter: Filter }
+    PickClips { at: u64 }
+    Move { by: i64 }
+    Scroll { dy: f32 }
+    Choose { at: u64 }
+    Open
+    Reveal
+    Copy
+    Pin
+    Forget
+    Hide
+    /// The hotkey of one side of the window.
+    Summon { board: Board }
+    Turn { board: Board }
+    Clear
+    /// Puts the caret in the field.
+    Type
+    Focus { on: bool }
+    Quit
+}
+
+pub struct State {
+    pub board: Board = .Names
+    pub lists: u64 = 0
+    pub ready: [u64; 2] = [0, 0]
+    pub query: str = ""
+    pub at: u64 = 0
+    pub selected: u64 = 0
+    pub search_ns: u64 = 0
+    pub answers: Vec<Answer> = [Answer {}]
+    pub asked: bool = false
+    /// The rows do not answer the query yet.
+    pub stale: bool = false
+    pub top: f32 = 0.0
+    pub clip_filter: u64 = 0
+    /// The chosen copy is a picture that is not loaded in full yet.
+    pub loading: bool = false
+    /// The next list keeps the chosen row, after a pin or a delete.
+    pub keep_row: bool = false
+    pub filter: Filter = .All
+    pub visible: bool = true
+    pub focused: bool = false
+    pub action: Action = .None
+    /// Someone wants to use the window, so the index should be fresh.
+    pub summoned: bool = true
+    pub scanning: bool = false
+    pub files: u64 = 0
+    /// Nanoseconds since 1970, for how old a file is.
+    pub now: i64 = 0
+    pub problem: str = ""
+    /// For pictures: nothing that is pressed changes the window.
+    pub posed: bool = false
+    pub theme: hero.theme.Theme = look()
+    pub glow: bool = false
+}
+
+pub fn Filter.title(f: Filter) -> str {
+    match f { .All => "All", .Apps => "Apps", .Files => "Files", .Folders => "Folders" }
+}
+
+priv fn Filter.shows(f: Filter, k: Kind) -> bool {
+    match f { .All => true, .Apps => k == .App, .Files => k == .File, .Folders => k == .Folder }
+}
+
+pub fn Filter.places(f: Filter, rows: [Row]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() { if f.shows(rows[i].kind) { out.push(i) } }
+    out
+}
+
+/// How many rows there are to choose from.
+pub fn State.count(s: State) -> u64 { s.shown().len() }
+
+/// Every row for `query`, and which of them the filter shows.
+pub fn State.rows(s: State) -> [Row] { s.answers[s.at].rows }
+
+pub fn State.shown(s: State) -> [u64] { s.answers[s.at].shown }
+
+pub fn State.clips(s: State) -> [ClipRow] { s.answers[s.at].clips }
+
+pub fn State.preview(s: State) -> view Preview from { s } { s.answers[s.at].preview }
+
+/// Takes how many copies answer the query. `keep` leaves the chosen row where it is.
+pub fn State.take_clips(mut s: State, move shown: Vec<u64>, keep: bool) {
+    s.answers[s.at].shown = move shown
+    s.answers[s.at].clips = []
+    s.stale = false
+    s.begin_list(keep)
+    if s.count() == 0 { s.selected = 0; s.top = 0.0; s.answers[s.at].preview = Preview {}; return }
+    s.select(std.num.min(s.selected, s.count() - 1))
+    s.top = std.num.clamp(s.top, 0.0, max_top(s.count()))
+}
+
+/// The copies that have to be ready to draw, as a range.
+pub fn State.clips_wanted(s: State) -> (u64, u64) {
+    let at = list_at(s.top, s.count())
+    (at.first - std.num.min(at.first, SPARE), std.num.min(at.end + SPARE, s.count()))
+}
+
+pub fn State.chosen_is_pinned(s: State) -> bool { match s.clip(s.selected) { .Some(i) => s.clips()[i].pinned, .None => false } }
+
+pub fn State.clip(s: State, i: u64) -> Option<u64> {
+    let from = s.answers[s.at].clips_from
+    if i >= from && i < from + s.clips().len() { .Some(i - from) } else { .None }
+}
+
+/// Takes the rows that answer the query.
+pub fn State.take(mut s: State, move rows: Vec<Row>) {
+    s.answers[s.at].rows = move rows
+    s.stale = false
+    s.apply_filter()
+}
+
+priv fn State.apply_filter(mut s: State) {
+    s.answers[s.at].shown = s.filter.places(s.rows())
+    s.begin_list(false)
+}
+
+priv fn State.begin_list(mut s: State, keep: bool) {
+    s.asked = false
+    s.ready = [0, 0]
+    if keep { return }
+    s.selected = 0
+    s.top = 0.0
+    s.lists += 1
+}
+
+priv fn State.drop_lists(mut s: State) {
+    s.answers = [Answer {}]
+    s.at = 0
+    s.stale = false
+    s.loading = false
+    s.begin_list(false)
+}
+
+pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && s.ready[key / 64] >> key % 64 & 1 == 1 }
+
+pub fn State.is_waiting(s: State) -> bool {
+    if s.board == .Clips { s.visible && !s.asked } else { !s.posed && (!s.asked || s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len()) }
+}
+
+pub fn State.ask(mut s: State) -> Ask {
+    let used = std.mem.replace(mut s.answers, std.Vec.from_fn(128) { _ => Answer {} })
+    std.mem.swap(mut s.answers[0], mut used[s.at])
+    s.at = 0
+    s.asked = true
+    s.ready = [0, 0]
+    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
+    Ask { list: s.lists, query: s.query.clone(), keys, filter: s.filter, used: move used }
+}
+
+pub fn State.take_ahead(mut s: State, move a: Answer) {
+    if a.list != s.lists || !s.asked { return }
+    s.ready[a.key / 64] |= 1 << a.key % 64
+    let key = a.key
+    s.answers[key] = move a
+}
+
+priv fn State.enter(mut s: State, move text: str) {
+    if s.query == text { return }
+    let start = std.perf.now_ns()
+    let key = s.key_to(text)
+    s.query = move text
+    s.stale = !s.is_ready(key)
+    if s.stale { s.ready = [0, 0] } else { s.at = key; s.begin_list(false) }
+    s.search_ns = std.perf.now_ns() - start
+}
+
+priv fn State.key_to(s: State, text: str) -> u64 {
+    if text.len() == s.query.len() + 1 && text.starts_with(s.query) { text.byte(s.query.len()).to_u64() }
+    else if text.len() + 1 == s.query.len() && s.query.starts_with(text) { BACKSPACE }
+    else { 0 }
+}
+
+priv fn max_top(total: u64) -> f32 { std.num.max(total.to_f32() * ROW - LIST, 0.0) }
+
+/// The rows on screen when the list is scrolled down by `top`.
+pub fn list_at(top: f32, total: u64) -> ui.ListAt {
+    let y = std.num.clamp(top, 0.0, max_top(total))
+    let first = (y / ROW).to_u64()
+    let end = std.num.min(first + (LIST / ROW).to_u64() + 2, total)
+    ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - y, sticky: .None, count: total }
+}
+
+priv fn State.select(mut s: State, at: u64) {
+    s.selected = at
+    let y = at.to_f32() * ROW
+    if y < s.top { s.top = y }
+    if y + ROW > s.top + LIST { s.top = y + ROW - LIST }
+}
+
+/// The chosen copy.
+priv fn State.picked_clip(s: State) -> Option<u64> {
+    if s.stale { return .None }
+    match s.clip(s.selected) { .Some(i) => .Some(s.clips()[i].id), .None => .None }
+}
+
+priv fn State.picked(s: State) -> Option<u64> { if s.stale || s.selected >= s.shown().len() { .None } else { .Some(s.shown()[s.selected]) } }
+
+/// Puts the window away and forgets what was typed.
+priv fn State.hide(mut s: State) {
+    s.visible = false
+    s.focused = false
+    s.query = ""
+    s.filter = .All
+    s.clip_filter = 0
+    s.drop_lists()
+}
+
+/// Shows one side of the window. What was copied is there before anything is typed.
+priv fn State.turn(mut s: State, board: Board) {
+    s.board = board
+    s.drop_lists()
+    s.stale = board == .Clips || !s.query.is_empty()
+}
+
+/// The search field.
+pub fn field_id() -> ui.Id { ui.key("window").child("bar").child("query") }
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.posed { return }
+    match move msg {
+        .Query { text } => s.enter(move text)
+        .Pick { filter } => {
+            s.filter = filter
+            s.apply_filter()
+            // A click on a button takes the caret away.
+            cmds.focus(field_id())
+        }
+        .PickClips { at } => {
+            s.clip_filter = at
+            s.stale = true
+            cmds.focus(field_id())
+        }
+        .Move { by } => {
+            if s.count() == 0 { return }
+            let last = (s.count() - 1).to_i64()
+            s.select(std.num.clamp(s.selected.to_i64() + by, 0, last).to_u64())
+        }
+        .Scroll { dy } => { s.top = std.num.clamp(s.top + dy, 0.0, max_top(s.count())) }
+        .Choose { at } => {
+            if at >= s.count() { return }
+            s.selected = at
+            s.open()
+        }
+        .Open => s.open()
+        .Reveal => {
+            if s.board == .Clips { return }
+            let .Some(i) = s.picked() else { return }
+            if s.rows()[i].kind == .Web { return }
+            s.action = .Reveal { path: s.rows()[i].target.clone() }
+            s.hide()
+        }
+        .Pin => {
+            if s.board != .Clips { return }
+            if s.picked_clip() is .Some(id) { s.action = .Pin { id } }
+            cmds.focus(field_id())
+        }
+        .Forget => {
+            if s.board != .Clips { return }
+            if s.picked_clip() is .Some(id) { s.action = .Forget { id } }
+            cmds.focus(field_id())
+        }
+        .Copy => {
+            if s.board == .Clips {
+                let .Some(id) = s.picked_clip() else { return }
+                s.action = .Use { id, paste: false }
+                s.hide()
+                return
+            }
+            let .Some(i) = s.picked() else { return }
+            s.action = .Copy { text: s.rows()[i].target.clone() }
+            s.hide()
+        }
+        .Hide => s.hide()
+        .Summon { board } => {
+            if s.visible && s.board == board { s.hide(); return }
+            s.turn(board)
+            s.visible = true
+            s.summoned = true
+            cmds.focus(field_id())
+        }
+        .Turn { board } => {
+            s.turn(board)
+            cmds.focus(field_id())
+        }
+        .Focus { on } => {
+            // A click anywhere else puts the window away, as Spotlight does.
+            if !on && s.focused && s.visible { s.hide() }
+            s.focused = on
+        }
+        .Clear => {
+            s.enter("")
+            cmds.focus(field_id())
+        }
+        .Type => cmds.focus(field_id())
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn State.open(mut s: State) {
+    if s.board == .Clips {
+        let .Some(id) = s.picked_clip() else { return }
+        s.action = .Use { id, paste: true }
+        s.hide()
+        return
+    }
+    let .Some(i) = s.picked() else { return }
+    s.action = .Open { target: s.rows()[i].target.clone() }
+    s.hide()
+}
+
+/// The line at the bottom.
+pub fn State.status(s: State) -> str {
+    if !s.problem.is_empty() { return s.problem.clone() }
+    if s.board == .Clips {
+        let copies = if s.count() == 1 { "1 copy" } else { "${thousands(s.count())} copies" }
+        return if s.query.trim().is_empty() { copies } else { "$copies in ${took(s.search_ns)}" }
+    }
+    if s.files == 0 { return if s.scanning { "Reading your files for the first time" } else { "" } }
+    let names = "${thousands(s.files)} files and folders"
+    if s.query.trim().is_empty() { return if s.scanning { "$names, looking for new ones" } else { names } }
+    "$names in ${took(s.search_ns)}"
+}
+
+priv fn took(ns: u64) -> str { if ns < 100 { "under 100 ns" } else if ns < 10_000 { "$ns ns" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 2)} ms" } }
+
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

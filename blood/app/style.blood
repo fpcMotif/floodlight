@@ -1,0 +1,58 @@
+/// The Liquid Glass look that the search windows share: colours, sizes and glass. To use it in
+/// another app, copy this file and change the namespace.
+///
+/// On macOS 26 and later the window's backdrop is Apple's own glass view, on older systems it is a
+/// blur of the desktop. Everything on top is see-through, so the backdrop stays visible. Only controls
+/// are glass. Rows are plain, and the chosen row is a soft light one.
+namespace bloodlight.app
+
+pub fn look() -> hero.theme.Theme {
+    let fill: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff17))
+    let fill_hover: Option<hero.core.RgbaColor> = .Some(hero.core.rgba32(0xffffff2b))
+    hero.theme.ThemeDocument {
+        appearance: .Dark, accent: .Some(accent()), accent_foreground: .Some(hero.core.rgba32(0xffffffff))
+        foreground: .Some(hero.core.rgba32(0xf5f5f5ff)), muted: .Some(white(0.72)), field_placeholder: .Some(white(0.58))
+        surface: .Some(hero.core.rgba32(0x101016ff)), surface_secondary: .Some(white(0.06)), border: .Some(white(0.16))
+        default: fill, default_hover: fill_hover, fill, fill_hover
+    }.resolve()
+}
+
+/// The one colour that isn't grey: the chosen filter and the main button. Apple's blue in dark mode.
+/// Apple's red is `srgb(255, 69, 58, 1.0)`.
+pub fn accent() -> hero.core.RgbaColor { hero.core.rgba32(0x0a84ffff) }
+
+/// White at this strength over the glass. Blood keeps colours in linear light, and macOS lays the
+/// finished window over the glass in sRGB, which makes thin white far too bright. A darker grey evens that out.
+pub fn white(alpha: f32) -> hero.core.RgbaColor {
+    hero.for_blend(hero.core.with_alpha(hero.core.rgba32(0xffffffff), alpha), hero.core.RgbaColor {})
+}
+
+/// Space at the window's sides, between its parts, and between buttons.
+pub const SIDE: f32 = 16.0
+pub const GAP: f32 = 10.0
+pub const NEAR: f32 = 8.0
+pub const FIELD: f32 = 40.0
+pub const CHIP: f32 = 32.0
+pub const ROW: f32 = 50.0
+pub const ICON: f32 = 32.0
+
+/// The backdrop of the whole window. `radius` is for a floating panel. A window with a title bar rounds
+/// its own corners, so it gives 0, and it needs a blur under the glass to let the desktop through.
+pub fn window_glass(radius: f32) -> ui.GlassKnobs {
+    ui.GlassKnobs { glass_opacity: 1.0, frost_opacity: if radius > 0.0 { 0.0 } else { 0.6 }, tint_alpha: 0.0, corner_radius: radius, tint_rgb: 0, style: .Regular, appearance: .Dark }
+}
+
+/// A little shade over the backdrop, so that text stays readable on a bright desktop.
+pub fn shade(t: hero.theme.Theme) -> ui.Style { ui.Style { bg: .Some(hero.ink(hero.core.with_alpha(t.surface, 0.34))) } }
+
+pub fn field_glass(t: hero.theme.Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(hero.ink(hero.for_blend(t.fill, t.surface))), hover_bg: .Some(hero.ink(hero.for_blend(t.fill_hover, t.surface)))
+        border: .Some(hero.ink(t.border)), border_w: t.border_width, radius: t.field_radius, glass: .Pill
+        glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.02, sheen: 0.14, corner: 0.1, wash: 0.006 })
+    }
+}
+
+pub fn row_style(t: hero.theme.Theme, chosen: bool) -> ui.Style {
+    ui.Style { hover_bg: if chosen { .None } else { .Some(hero.ink(t.surface_secondary)) }, corners: .Squircle, radius: t.field_radius }
+}

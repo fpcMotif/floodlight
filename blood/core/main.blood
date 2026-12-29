@@ -1,0 +1,129 @@
+/// `bloodlight`: builds, searches and measures an index from the command line, like the Zig `nscore`.
+namespace bloodlight
+
+const RUNS: u64 = 50
+const BENCH_ROWS: u64 = 60
+
+priv fn default_queries() -> Vec<str> {
+    ["r", "re", "rea", "read", "readme", "pkg", "main.zig", "conf", "lib/x", "zzzq", "doc tax", "png"]
+}
+
+/// An index file, mapped read-only. One that only the Zig app has written is copied into memory
+/// with the missing columns added.
+pub fn open_index(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    if !((try View.of(map.view_of())) is .Err(.NoExtras)) { return map }
+    let bytes = map.view_of().to_vec()
+    close_index(move map)
+    add_extras(mut bytes) catch { _ => {} }
+    std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+}
+
+/// The file was only read, so a failed unmap loses nothing.
+pub fn close_index(move map: std.ReadMap) { try { std.ReadMap.close(move map)? } catch { _ => {} } }
+
+pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
+    let b = scan(root)?
+    // Renamed into place, because the old file may still be mapped.
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    try { file.write_all(b.encode())? } catch { e => {
+        (move file).abort()
+        fail e
+    } }
+    (move file).commit()?
+    b.len()
+}
+
+fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 3) }
+
+priv fn hit_line(v: View, h: Hit) -> str { "${h.score}\t${v.path(h.id.to_u64()) ?? "?"}\n" }
+
+priv fn print_hits(v: View, query: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let hits = search(v, query, 20)
+    let took = std.sys.Clock.now() - start
+    let out = ""
+    for h in hits { out.push(hit_line(v, h)) }
+    out.push("-- ${hits.len()} hits in ${ms(took)} ms over ${v.count} entries\n")
+    out
+}
+
+/// One line per hit, for comparing with another build of the engine: query, score, path.
+priv fn dump(v: View, queries: Vec<str>, k: u64) -> str needs { std.tasks.Tasks } {
+    let out = ""
+    for q in queries {
+        for h in search(v, q, k) { out.push("$q\t${hit_line(v, h)}") }
+    }
+    out
+}
+
+priv fn spread(kind: str, mut took: Vec<u64>) -> str {
+    took.sort()
+    "${kind}_p50_ms=${ms(took[RUNS / 2])} ${kind}_max_ms=${ms(took[RUNS - 1])}"
+}
+
+priv fn bench(v: View, queries: Vec<str>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let out = "entries=${v.count}\n"
+    for q in queries {
+        let one: Vec<u64> = []
+        let many: Vec<u64> = []
+        let rows: u64 = 0
+        for i in 0..RUNS + 1 {
+            let a = std.sys.Clock.now()
+            rows = search_with(v, q, BENCH_ROWS, 1).len()
+            let b = std.sys.Clock.now()
+            let again = search(v, q, BENCH_ROWS).len()
+            let c = std.sys.Clock.now()
+            if again != rows { return "one thread and many disagree on $q\n" }
+            // The first round only brings the file into memory.
+            if i > 0 { one.push(b - a); many.push(c - b) }
+        }
+        out.push("query=$q hits=$rows ${spread("1t", mut one)} ${spread("par", mut many)}\n")
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadHistory, std.sys.IoError } {
+    let rest = args.slice(2, args.len())
+    match args[0] {
+        "clips-fill" => fill_clips(args[1])?
+        "clips-bench" => bench_clips(args[1], rest)?
+        "clips-demo" => demo_clips(args[1], std.time.wall_ns().to_u64())?
+        "clips-dump" => dump_clips(args[1], rest)?
+        "index" => {
+            let start = std.sys.Clock.now()
+            let n = write_index(args[1], rest[0])?
+            "entries=$n ms=${ms(std.sys.Clock.now() - start)}\n"
+        }
+        command => {
+            let map = open_index(args[1])?
+            defer close_index(move map)
+            let v = View.of(map.view_of())?
+            match command {
+                "search" => print_hits(v, std.text.join(rest, " "))
+                "dump" => dump(v, rest, BENCH_ROWS)
+                _ => bench(v, if rest.is_empty() { default_queries() } else { rest })
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let known = args.len() >= 2 && match args[0] {
+            "search" | "dump" => args.len() >= 3
+            "index" => args.len() == 3
+            command => command == "bench" || command.starts_with("clips-")
+        }
+        if !known {
+            std.sys.Stdio.eprintln("usage: bloodlight index ROOT FILE | search FILE WORDS... | bench FILE [QUERY...] | dump FILE QUERY...\n       bloodlight clips-fill FOLDER | clips-demo FOLDER | clips-bench FOLDER [QUERY...] | clips-dump FOLDER QUERY...")
+            return 2
+        }
+        try { std.sys.Stdio.write_out(run(args)?)?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodlight: $path: ${kind.message()}"); 1 }
+            BadHistory.InUse => { std.sys.Stdio.eprintln("bloodlight: another Bloodlight has this history open"); 1 }
+            _ => { std.sys.Stdio.eprintln("bloodlight: this is not a usable index"); 1 }
+        }
+    }
+}

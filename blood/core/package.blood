@@ -1,0 +1,6 @@
+/// Bloodlight's file index and fuzzy search. The index file is the same one the Zig core writes.
+Package {
+    name: "bloodlight"
+    version: "0.1.0"
+    entry: "bloodlight.main"
+}

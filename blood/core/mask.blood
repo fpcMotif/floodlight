@@ -1,0 +1,21 @@
+/// Which characters occur in a name, as 32 bits. A query whose bits are not all present cannot
+/// match, so search skips most entries without reading their text. Digits share bits in threes,
+/// which can only let a false match through to the scorer, never hide a real one.
+namespace bloodlight
+
+/// The bit for `c`, or 0 for a byte the mask does not track.
+@inline
+pub fn mask_bit(c: u8) -> u32 {
+    if c >= 'a' && c <= 'z' { return 1u32 << (c - 'a').to_u32() }
+    if c >= 'A' && c <= 'Z' { return 1u32 << (c - 'A').to_u32() }
+    if c >= '0' && c <= '9' { return 1u32 << (26u32 + ((c - '0') / 3).to_u32()) }
+    if c == '.' { return 1u32 << 30u32 }
+    if c == '-' || c == '_' { return 1u32 << 31u32 }
+    0
+}
+
+pub fn mask_of(text: [u8]) -> u32 {
+    let m: u32 = 0
+    for c in text { m = m | mask_bit(c) }
+    m
+}

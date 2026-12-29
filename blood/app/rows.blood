@@ -1,0 +1,162 @@
+/// The rows under the search field: apps and files ranked together, then a way out to the web.
+namespace bloodlight.app
+
+@derive(Copy, Eq, Show) pub enum Kind { App, File, Folder, Web }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub kind: Kind
+    pub title: str
+    /// Where it is: a path below the home folder, an app's folder, or a site.
+    pub note: str
+    /// What to open: an absolute path or a web address.
+    pub target: str
+    pub score: i32
+    /// A file's size, and when the file or folder last changed, once `changed` is not 0.
+    pub size: u64 = 0
+    pub changed: i64 = 0
+    /// The disk was asked for them.
+    pub read: bool = false
+}
+
+@derive(Eq, Show)
+pub struct App { pub name: str, pub folder: str, pub path: str }
+
+pub const MAX_ROWS: u64 = 80
+/// More than fit, because parts of an app bundle are dropped from them.
+pub const FILE_HITS: u64 = 160
+const APP_BONUS: i32 = 60
+const APP_PREFIX_BONUS: i32 = 80
+
+/// Every app in the folders macOS keeps them in.
+pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
+    let out: Vec<App> = []
+    for folder in folders {
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => { continue } }
+        for e in entries {
+            if !e.name.ends_with(".app") || e.name.starts_with(".") { continue }
+            let name = e.name[0..e.name.len() - 4].clone()
+            out.push(App { name: move name, folder: folder.clone(), path: std.path.join(folder, e.name) })
+        }
+    }
+    out
+}
+
+/// The rows for `text`, best first. `files` is absent until the first scan is done.
+pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
+    let words = text.trim()
+    if words.is_empty() { return [] }
+    let low = words.ascii_lower_str()
+    let terms = bloodlight.Query.parse(words).terms
+    let rows: Vec<Row> = []
+    for a in apps {
+        let score = if bloodlight.starts_with_fold(a.name, low) { APP_BONUS + APP_PREFIX_BONUS } else { APP_BONUS }
+        let matches = true
+        for t in terms { match bloodlight.score(a.name, t.text, 0) { .Some(s) => { score += s }, .None => { matches = false } } }
+        if matches { rows.push(Row { kind: .App, title: a.name.clone(), note: a.folder.clone(), target: a.path.clone(), score }) }
+    }
+    if files is .Some(v) {
+        let most = rows.len() + MAX_ROWS
+        for hit in bloodlight.search(v, words, FILE_HITS) {
+            if rows.len() == most { break }
+            let id = hit.id.to_u64()
+            let .Some(path) = v.path(id) else { continue }
+            // Apps are listed above, and nobody looks for what is inside one.
+            if path.ends_with(".app") || path.contains(".app/") { continue }
+            let title = std.text.from_utf8_lossy(v.name(id))
+            rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: std.path.join(v.root_text(), path), note: move path, score: hit.score })
+        }
+    }
+    rows.sort_by_key({ r => (0 - r.score, r.title.len()) })
+    let out: Vec<Row> = []
+    if link_in(words) is .Some(url) { out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 }) }
+    rows.truncate(MAX_ROWS - 1 - out.len())
+    out.append_move(move rows)
+    out.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
+    out
+}
+
+pub const KEYS: str = "\u{8}eariotnslcudpmhgbfywkvxzjq0123456789 ./-_"
+pub const BACKSPACE: u64 = 8
+pub const FIRST_SCREEN: u64 = 10
+const SEEKERS: u64 = 4
+
+pub struct Ask { pub list: u64, pub query: str, pub keys: str, pub filter: Filter, pub used: Vec<Answer> }
+
+pub struct Answer {
+    pub list: u64 = 0
+    pub key: u64 = 0
+    pub rows: Vec<Row> = []
+    pub shown: Vec<u64> = []
+    /// The copies that answer the query: how many, and the ones near the screen, from `clips_from`.
+    pub clips: Vec<ClipRow> = []
+    pub clips_from: u64 = 0
+    pub preview: Preview = Preview {}
+}
+
+pub fn Ask.text(ask: Ask, i: u64) -> str {
+    if ask.keys.byte(i).to_u64() != BACKSPACE { return "${ask.query}${ask.keys[i..i + 1]}" }
+    ask.query[0..ask.query.floor_char_boundary(std.num.max(ask.query.len(), 1) - 1)].clone()
+}
+
+pub fn likely_keys(query: str, rows: [Row]) -> str {
+    let words = query.ascii_lower_str()
+    let from = match std.bytes.rfind_byte(words, ' ') { .Some(i) => i + 1, .None => 0 }
+    let last = words[from..words.len()]
+    let counts = [0i64; 256]
+    for r in rows {
+        let title = r.title.ascii_lower_str()
+        let next = std.bytes.find(title, 0, title.len(), last) + last.len()
+        if next < title.len() { counts[title.byte(next).to_u64()] -= 1 }
+    }
+    let keys = std.bytes.of_str(KEYS)
+    keys.sort_by_key({ k => counts[k.to_u64()] })
+    std.text.from_utf8_lossy(keys)
+}
+
+pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
+        let map = open_files(index)
+        let next = std.sync.Atomic.new(0u64)
+        std.tasks.parallel_for(SEEKERS, { _ => provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            while true {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= ask.keys.len() || asks.len() > 0 { break }
+                let rows = find(apps, view_of(map), ask.text(i))
+                for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
+                let shown = ask.filter.places(rows)
+                let _ = answers.try_send(Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), rows: move rows, shown: move shown })
+            }
+        } })
+        bloodlight.close_index(move map)
+    }
+}
+
+pub fn Row.read_facts(mut r: Row) -> bool needs { std.sys.Fs } {
+    if r.read || r.kind == .App || r.kind == .Web { return false }
+    r.read = true
+    let st = try { std.sys.Fs.stat(r.target)? } catch { std.sys.IoError { .. } => { return false } }
+    r.size = st.len
+    r.changed = st.modified.ns
+    true
+}
+
+/// The address in `text`, when it is one: a web address, or a name that ends like a site's.
+pub fn link_in(text: str) -> Option<str> {
+    if text.contains(" ") { return .None }
+    if text.starts_with("https://") || text.starts_with("http://") { return .Some(text.clone()) }
+    let end_of_host = text.find("/") ?? text.len()
+    let host = text[0..end_of_host]
+    for end in [".com", ".org", ".net", ".io", ".dev", ".app", ".ai", ".co", ".me", ".edu", ".gov"] {
+        // `Notes.app` is an app, not a site.
+        if host.len() > end.len() && host.ends_with(end) && (end != ".app" || text.contains("/")) { return .Some("https://$text") }
+    }
+    .None
+}
+
+pub fn search_address(text: str) -> str {
+    let out = "https://www.google.com/search?q="
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
