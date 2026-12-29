@@ -1559,7 +1559,7 @@ priv fn run_ahead_pass(
         }
         pool_mu.with({ mut p =>
             for buf in move bests {
-                if buf.cap() > 0 && buf.cap() <= 32 { buf.clear(); p.push(move buf) }
+                if buf.cap() > 0 { buf.clear(); p.push(move buf) }
             }
         })
     })
