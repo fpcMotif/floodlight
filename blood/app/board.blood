@@ -159,7 +159,11 @@ pub fn row_of(h: bloodlight.History, c: bloodlight.Clip, now: u64) -> ClipRow {
     let (fact, more) = match c.kind {
         .File => (h.text(c), " · File")
         .Image => ("", " · $w×$tall")
-        .Text => (h.fact(c), if c.look == .Link { " · ${h.fact(c)}" } else { "" })
+        .Text => {
+            let f = h.fact(c)
+            let m = if c.look == .Link { " · $f" } else { "" }
+            (move f, move m)
+        }
     }
     let (tw, th) = h.thumb_size(c)
     let scale = ICON / std.num.max(std.num.max(tw, th), 1).to_f32()
@@ -172,25 +176,21 @@ pub fn row_of(h: bloodlight.History, c: bloodlight.Clip, now: u64) -> ClipRow {
 /// The words of `c`'s preview; its picture is loaded apart from them.
 pub fn preview_of(h: bloodlight.History, c: bloodlight.Clip) -> Preview {
     if c.secret { return Preview { id: c.id, text: HIDDEN, facts: "From an app that keeps passwords" } }
-    let text = if c.kind == .Image { "" } else { h.text(c) }
     let (w, tall) = h.size(c)
     let facts = match c.kind {
         .Image => "$w×$tall · ${size_words(h.picture_bytes(c))}"
         .File => "File"
         .Text => {
-            let chars: u64 = 0
-            let lines: u64 = 1
-            for i in 0..text.len() {
-                let b = text.byte(i)
-                if (b & 0xc0u8) != 0x80u8 { chars += 1 }
-                if b == '\n' { lines += 1 }
-            }
+            let (chars, lines) = h.text_stats(c)
             "${counted(chars, "character")} · ${counted(lines, "line")}"
         }
     }
-    let start = bloodlight.cut_text(text, PREVIEW_BYTES)
+    let text = if c.kind == .Image { "" } else {
+        let (start, cut) = h.text_preview(c, PREVIEW_BYTES)
+        if cut { "$start…" } else { move start }
+    }
     let (image_w, image_h) = fitted((w, tall))
-    Preview { id: c.id, text: if start.len() < text.len() { "$start…" } else { "$start" }, facts, image_w, image_h }
+    Preview { id: c.id, text, facts, image_w, image_h }
 }
 
 pub fn size_words(bytes: u64) -> str {

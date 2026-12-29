@@ -211,7 +211,7 @@ pub fn rgba_of(color: str) -> [u8; 4] {
 
 /// The start of `text` on one line.
 pub fn one_line(text: str, most: u64) -> str {
-    let out = ""
+    let out = std.text.with_capacity(std.num.min(text.len(), most + 4))
     let gap = false
     for c in text.chars() {
         if out.len() >= most { break }

@@ -257,9 +257,26 @@ priv fn History.remap(mut h: History) needs { std.sys.Fs } fails { std.sys.IoErr
     close_index(std.mem.replace(mut h.map, std.sys.Fs.mmap_ro_fd(h.file)?))
 }
 
+priv fn hash_picture_key(b: [u8]) -> (u64, u64) {
+    let h1: u64 = 0xcbf29ce484222325
+    let h2: u64 = 0x84222325cbf29ce4 ^ b.len()
+    for x in b {
+        h1 = (h1 ^ x.to_u64()).wrapping_mul(0x100000001b3)
+        h2 = h2.wrapping_mul(0x100000001b3) ^ x.to_u64()
+    }
+    (h1, h2)
+}
+
+priv fn push_unique_hash(mut list: Vec<(u64, u64)>, item: (u64, u64)) -> bool {
+    for x in list { if x == item { return false } }
+    list.push(item)
+    true
+}
+
 priv fn History.read_records(mut h: History, to: u64) {
     let opening = h.clips.is_empty()
-    let pictures: Vec<str> = []
+    if opening && to > HEAD { h.clips.reserve(std.num.min(to / 256 + 16, h.limits.clips + 64)) }
+    let pictures: Vec<(u64, u64)> = []
     let crc_t = crc32c_tables()
     let at = h.end
     while at + HEAD <= to {
@@ -272,7 +289,7 @@ priv fn History.read_records(mut h: History, to: u64) {
         if op == OP_CLIP {
             h.next_id = std.num.max(h.next_id, c.id + 1)
             h.clips.insert(std.slice.partition_point(h.clips, { o => o.when < c.when }), c) catch { _ => {} }
-            h.stored += h.bytes_of(c, if opening { c.kind == .Image && push_unique(mut pictures, h.fact(c)) } else { h.is_alone(c) })
+            h.stored += h.bytes_of(c, if opening { c.kind == .Image && push_unique_hash(mut pictures, hash_picture_key(h.part(c, 1))) } else { h.is_alone(c) })
         }
         at += h.map.read_le(at + 8, 4)
         h.end = at
@@ -300,12 +317,26 @@ pub fn History.picture_bytes(h: History, c: Clip) -> u64 { h.map.read_le(c.at + 
 
 pub fn History.size(h: History, c: Clip) -> (u32, u32) { (h.map.read_le(c.at + 48, 4).to_u32(), h.map.read_le(c.at + 52, 4).to_u32()) }
 
+priv fn one_line_ascii(b: [u8], most: u64) -> str {
+    let out = std.text.with_capacity(std.num.min(b.len(), most))
+    let gap = false
+    for x in b {
+        if out.len() >= most { break }
+        if x == '\n' || x == '\r' || x == '\t' || x == ' ' { gap = !out.is_empty(); continue }
+        if gap { out.push(" "); gap = false }
+        if x < 128 { out.push_byte(x) }
+    }
+    if out.is_empty() { "(Only spaces)" } else { out }
+}
+
 /// One line that says what `c` is: a file's name, an image's, or the start of the text.
 pub fn History.title(h: History, c: Clip) -> str {
     if c.kind == .File { return file_name(h.text(c)) }
     if c.look == .Path { return file_name(h.fact(c)) }
     let b = h.part(c, 0)
-    one_line(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 800)]), 200)
+    let sub = b[0..std.num.min(b.len(), 800)]
+    let ascii = for x in sub { if x >= 128 { break false } } else { true }
+    if ascii { one_line_ascii(sub, 200) } else { one_line(std.text.from_utf8_lossy(sub), 200) }
 }
 
 priv fn file_name(path: str) -> str {
@@ -315,6 +346,29 @@ priv fn file_name(path: str) -> str {
 }
 
 pub fn History.text(h: History, c: Clip) -> str { std.text.from_utf8_lossy(h.part(c, 0)) }
+
+pub fn History.text_stats(h: History, c: Clip) -> (u64, u64) {
+    let b = h.part(c, 0)
+    let chars: u64 = 0
+    let lines: u64 = 1
+    for x in b {
+        if (x & 0xc0) != 0x80 { chars += 1 }
+        if x == '\n' { lines += 1 }
+    }
+    (chars, lines)
+}
+
+pub fn History.text_preview(h: History, c: Clip, most: u64) -> (str, bool) {
+    let b = h.part(c, 0)
+    if b.len() <= most { return (std.text.from_utf8_lossy(b), false) }
+    let cut = most
+    while cut > 0 && (b[cut] & 0xc0) == 0x80 { cut -= 1 }
+    (std.text.from_utf8_lossy(b[0..cut]), true)
+}
+
+pub fn History.advise_idle(h: History) -> bool {
+    try { h.map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
+}
 
 /// What `look_at` found in the text, or the name of an image's file.
 pub fn History.fact(h: History, c: Clip) -> str { std.text.from_utf8_lossy(h.part(c, 1)) }
@@ -331,9 +385,69 @@ pub fn History.thumb_size(h: History, c: Clip) -> (u64, u64) { (h.map.read_le(c.
 /// Where a picture named `name` is kept.
 pub fn History.picture_path(h: History, name: str) -> str { join_path(h.picture_folder, "$name.png") }
 
-/// Places in `clips` that match `query`, pinned ones first by when they were pinned, then newest first.
-pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> {
-    let low = lower_ascii(query.trim())
+priv fn write_u32_ascii(mut dst: [u8], at: u64, n: u32) -> u64 {
+    let tmp = [0u8; 10]
+    let len: u64 = 0
+    let v = n
+    while true {
+        tmp[len] = (48u32 + (v % 10)).to_u8()
+        len += 1
+        v /= 10
+        if v == 0 { break }
+    }
+    let pos = at
+    let k = len
+    while k > 0 {
+        k -= 1
+        dst[pos] = tmp[k]
+        pos += 1
+    }
+    pos
+}
+
+priv fn has_image_fold(name: [u8], w: u32, tall: u32, low: [u8]) -> bool {
+    if has_fold(name, low) { return true }
+    let tail = [0u8; 32]
+    tail[0] = ' '
+    let pos = write_u32_ascii(mut tail, 1, w)
+    tail[pos] = 0xc3
+    tail[pos + 1] = 0x97
+    pos = write_u32_ascii(mut tail, pos + 2, tall)
+    if has_fold(tail[0..pos], low) { return true }
+    if low.len() <= 1 || name.is_empty() { return false }
+    let keep = std.num.min(name.len(), low.len() - 1)
+    if keep + pos <= 128 {
+        let span = [0u8; 128]
+        let start = name.len() - keep
+        for j in 0..keep { span[j] = name[start + j] }
+        for j in 0..pos { span[keep + j] = tail[j] }
+        return has_fold(span[0..keep + pos], low)
+    }
+    let full = std.bytes.Bytes.with_capacity(name.len() + pos)
+    full.push_bytes(name)
+    full.push_bytes(tail[0..pos])
+    has_fold(full.view_of(), low)
+}
+
+priv fn has_upper_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { return true }
+    }
+    false
+}
+
+priv fn History.list_match(h: History, c: Clip, low: [u8], need: u32) -> bool {
+    if low.is_empty() { return true }
+    if c.kind == .Image {
+        // An image is found by its name and its size, as in `Screenshot 1024×768`.
+        let (w, tall) = h.size(c)
+        return has_image_fold(h.part(c, 0), w, tall, low)
+    }
+    (c.mask & need) == need && has_fold(h.part(c, 0), low)
+}
+
+priv fn History.list_u32_low(h: History, low: [u8], kind: Option<ClipKind>) -> Vec<u32> {
     let need = mask_of(low)
     // How many copies the list shows with nothing typed, and with something typed.
     let most = if low.is_empty() { 1000 } else { 200 }
@@ -344,13 +458,17 @@ pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> 
         i -= 1
         let c = h.clips[i]
         if c.pinned == 0 && rest.len() == most || (kind ?? c.kind) != c.kind { continue }
-        let found = if low.is_empty() { true } else if c.kind == .Image {
-            // An image is found by its name and its size, as in `Screenshot 1024×768`.
-            let (w, tall) = h.size(c)
-            has_fold("${h.text(c)} $w×$tall", low)
-        } else { (c.mask & need) == need && has_fold(h.part(c, 0), low) }
-        if found { if c.pinned == 0 { rest.push(i.to_u32()) } else { out.push(i.to_u32()) } }
+        if h.list_match(c, low, need) {
+            if c.pinned == 0 {
+                if rest.is_empty() { rest.reserve(32) }
+                else if rest.len() == 32 && most > 32 { rest.reserve(most - 32) }
+                rest.push(i.to_u32())
+            } else {
+                out.push(i.to_u32())
+            }
+        }
     }
+    if out.is_empty() { return rest }
     for j in 1..out.len() {
         let idx = out[j]
         let key = h.clips[idx.to_u64()].pinned
@@ -361,9 +479,66 @@ pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> 
         }
         out[k] = idx
     }
-    out.append_move(move rest)
-    if !low.is_empty() { out.truncate(most) }
-    out
+    let keep = if low.is_empty() { rest.len() } else { std.num.min(rest.len(), most - std.num.min(out.len(), most)) }
+    if !low.is_empty() && out.len() > most { out.truncate(most) }
+    let joined: Vec<u32> = std.Vec.with_capacity(out.len() + keep)
+    for x in out { joined.push(x) }
+    for j in 0..keep { joined.push(rest[j]) }
+    joined
+}
+
+priv fn History.list_u64_low(h: History, low: [u8], kind: Option<ClipKind>) -> Vec<u64> {
+    let need = mask_of(low)
+    let most = if low.is_empty() { 1000 } else { 200 }
+    let out: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let i = h.clips.len()
+    while i > 0 {
+        i -= 1
+        let c = h.clips[i]
+        if c.pinned == 0 && rest.len() == most || (kind ?? c.kind) != c.kind { continue }
+        if h.list_match(c, low, need) {
+            if c.pinned == 0 {
+                if rest.is_empty() { rest.reserve(32) }
+                else if rest.len() == 32 && most > 32 { rest.reserve(most - 32) }
+                rest.push(i)
+            } else {
+                out.push(i)
+            }
+        }
+    }
+    if out.is_empty() { return rest }
+    for j in 1..out.len() {
+        let idx = out[j]
+        let key = h.clips[idx].pinned
+        let k = j
+        while k > 0 && h.clips[out[k - 1]].pinned > key {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = idx
+    }
+    let keep = if low.is_empty() { rest.len() } else { std.num.min(rest.len(), most - std.num.min(out.len(), most)) }
+    if !low.is_empty() && out.len() > most { out.truncate(most) }
+    let joined: Vec<u64> = std.Vec.with_capacity(out.len() + keep)
+    for x in out { joined.push(x) }
+    for j in 0..keep { joined.push(rest[j]) }
+    joined
+}
+
+/// Places in `clips` that match `query`, pinned ones first by when they were pinned, then newest first.
+pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> {
+    let trimmed = query.trim()
+    if !has_upper_ascii(trimmed) { return h.list_u32_low(trimmed, kind) }
+    let low = lower_ascii(trimmed)
+    h.list_u32_low(low, kind)
+}
+
+pub fn History.list_places(h: History, query: str, kind: Option<ClipKind>) -> Vec<u64> {
+    let trimmed = query.trim()
+    if !has_upper_ascii(trimmed) { return h.list_u64_low(trimmed, kind) }
+    let low = lower_ascii(trimmed)
+    h.list_u64_low(low, kind)
 }
 
 priv fn clip_key(c: Clip, by_when: bool) -> u64 { if by_when { c.when } else { c.id } }

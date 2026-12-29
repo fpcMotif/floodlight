@@ -5,7 +5,7 @@ namespace bloodlight.app
 /// A picture is loaded in full once the choice has rested on it, so holding an arrow stays quick.
 const REST_NS: u64 = 90_000_000
 const AGE_NS: u64 = 30_000_000_000
-const MOST_THUMBS: u64 = 200
+const MOST_THUMBS: u64 = 16
 
 pub linear struct Desk {
     /// The history, or nothing when it could not be opened.
@@ -94,14 +94,22 @@ pub fn Desk.turn(mut d: Desk, mut s: State, mut w: ui.Window, now: u64) -> bool
     changed
 }
 
-pub fn places_of(h: bloodlight.History, query: str, filter: u64) -> Vec<u64> { h.list(query, CLIP_FILTERS[filter]).map({ i => i.to_u64() }) }
+pub fn places_of(h: bloodlight.History, query: str, filter: u64) -> Vec<u64> { h.list_places(query, CLIP_FILTERS[filter]) }
 
 pub fn copies_ahead(h: bloodlight.History, mut s: State, now: u64, image_of: (bloodlight.Clip) -> ui.ImageId) {
     let ask = s.ask()
+    ask.used = []
     for i in 0..ask.keys.len() {
         let shown = places_of(h, ask.text(i), s.clip_filter)
-        let clips = shown.slice(0, std.num.min(shown.len(), FIRST_SCREEN)).map({ p => ClipRow { image: image_of(h.clips[p]), ..row_of(h, h.clips[p], now) } })
-        if clips.any({ r => r.kind == .Image && r.image.is_none() }) { continue }
+        let n = std.num.min(shown.len(), FIRST_SCREEN)
+        let clips: Vec<ClipRow> = std.Vec.with_capacity(n)
+        let missing_image = for j in 0..n {
+            let c = h.clips[shown[j]]
+            let image = image_of(c)
+            if c.kind == .Image && image.is_none() { break true }
+            clips.push(ClipRow { image, ..row_of(h, c, now) })
+        } else { false }
+        if missing_image { continue }
         let preview = if clips.is_empty() { Preview {} } else { Preview { image: clips[0].image, ..preview_of(h, h.clips[shown[0]]) } }
         s.take_ahead(Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), shown: move shown, clips: move clips, preview: move preview })
     }
@@ -173,15 +181,17 @@ priv fn Desk.put_away(mut d: Desk, mut w: ui.Window, now: u64) needs { ui.Window
     w.release_image(d.picture)
     d.thumbs.clear()
     d.picture = ui.ImageId.none()
-    if !used { return }
-    try {
-        d.book[0].drop_old(now)?
-        let _ = d.book[0].tidy()?
-    } catch { std.sys.IoError { .. } => {
-        // After a failure the open file may be the old one.
-        if d.book.try_remove(0) is .Some(h) { (move h).close() }
-        d.open_book(now)
-    } }
+    if used {
+        try {
+            d.book[0].drop_old(now)?
+            let _ = d.book[0].tidy()?
+        } catch { std.sys.IoError { .. } => {
+            // After a failure the open file may be the old one.
+            if d.book.try_remove(0) is .Some(h) { (move h).close() }
+            d.open_book(now)
+        } }
+    }
+    if !d.book.is_empty() { let _ = d.book[0].advise_idle() }
 }
 
 /// Makes the rows near the screen, when some of those on it are missing.
@@ -190,7 +200,7 @@ priv fn Desk.ready_rows(mut d: Desk, mut s: State, mut w: ui.Window, now: u64, d
     let missing = at.end > 0 && (s.clip(at.first).is_none() || s.clip(at.end - 1).is_none())
     let (from, end) = s.clips_wanted()
     if !missing && !(drawn && s.clips().len() == FIRST_SCREEN && end - from > FIRST_SCREEN) { return false }
-    let rows: Vec<ClipRow> = []
+    let rows: Vec<ClipRow> = std.Vec.with_capacity(end - from)
     for i in from..end {
         let c = d.book[0].clips[s.shown()[i]]
         rows.push(ClipRow { image: thumb_of(d.book[0], c, mut d.thumbs, mut w), ..row_of(d.book[0], c, now) })
@@ -206,6 +216,7 @@ priv fn Desk.ready_preview(mut d: Desk, mut s: State, mut w: ui.Window, now: u64
     let .Some(k) = s.clip(s.selected) else {
         d.chosen = 0
         s.loading = false
+        if !d.picture.is_none() { w.release_image(d.picture); d.picture = ui.ImageId.none(); d.rested = false }
         if s.preview().id == 0 { return false }
         s.answers[s.at].preview = Preview {}
         return true
@@ -222,6 +233,10 @@ priv fn Desk.ready_preview(mut d: Desk, mut s: State, mut w: ui.Window, now: u64
         d.moved = now
         d.rested = false
         s.loading = c.kind == .Image && !c.secret
+        if !s.loading && !d.picture.is_none() {
+            w.release_image(d.picture)
+            d.picture = ui.ImageId.none()
+        }
     }
     if s.loading && now >= d.moved + REST_NS {
         s.loading = false
