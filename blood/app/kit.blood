@@ -126,7 +126,7 @@ pub fn ui_button_desc(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec:
     } else {
         (t.fill, t.foreground, t.fill_hover, t.fill_pressed)
     }
-    let owner = v.scope_id().child(key).child("action")
+    let owner = v.scope_id().child(key)
     let style = ui.Style {
         font: ui.Font { size_pt: pt, face: ui.FACE_MEDIUM, explicit_face: true }
         pad: ui.Insets.xy(px, 0.0)
@@ -142,10 +142,8 @@ pub fn ui_button_desc(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec:
         text_align: .Some(.Center)
         transition: .Curve(motion.SNAP.enter)
     }
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed(h) }) { mut v =>
-        v.button_box("action", label, .Hug, .Fixed(h), v.style(style), move press)
-        v.describe(flags, desc)
-    }
+    v.button_box(key, label, .Hug, .Fixed(h), v.style(style), move press)
+    v.describe(flags, desc)
 }
 
 pub fn ui_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg) {

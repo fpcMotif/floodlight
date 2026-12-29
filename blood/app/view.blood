@@ -145,7 +145,7 @@ priv fn draw_row(s: State, mut v: ui.View<Msg>, i: u64, is_clip: bool) {
         } else {
             let r = s.rows()[s.shown()[i]]
             if r.kind == .Web { symbol(mut v, .Globe, s.theme) }
-            else { v.icon("icon", r.target, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} }) }
+            else { emit_row_icon(mut v, r) }
             (fit_text(r.title, 62, true), fit_text(r.note, 76, true))
         }
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
@@ -157,10 +157,64 @@ priv fn draw_row(s: State, mut v: ui.View<Msg>, i: u64, is_clip: bool) {
         } else {
             let r = s.rows()[s.shown()[i]]
             let small = TextSpec { size: s.theme.font_xs, muted: true }
-            ui_text(mut v, "size", if r.kind == .File && r.changed != 0 { size_words(r.size) } else { "" }, s.theme, small)
+            if r.kind == .File && r.changed != 0 { ui_text(mut v, "size", size_words(r.size), s.theme, small) }
             let age = match r.kind { .App => "App", .Web => "Web", _ => if r.changed == 0 { "" } else { bloodlight.age(s.now - r.changed) } }
             ui_text(mut v, "age", age, s.theme, TextSpec { width: .Fixed { pt: 52.0 }, align: .Right, ..small })
         }
+    }
+}
+
+priv fn ext_range(name: str) -> Option<(u64, bool)> {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return .None }
+    let from = dot + 1
+    if dot == 0 || from >= name.len() || name.len() - from > 16 { return .None }
+    let has_upper = false
+    for i in from..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { has_upper = true; continue }
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+'
+        if !ok { return .None }
+    }
+    .Some((from, has_upper))
+}
+
+priv fn emit_ext_icon(mut v: ui.View<Msg>, name: str, from: u64, has_upper: bool) {
+    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
+    let sz = ui.Size { w: ICON, h: ICON }
+    if !has_upper {
+        v.icon("icon", name[from..name.len()], sz, spec)
+    } else {
+        let low = std.text.with_capacity(name.len() - from)
+        for i in from..name.len() {
+            let b = bloodlight.lower(name.byte(i))
+            if b < 128 { low.push_byte(b) }
+        }
+        v.icon("icon", low, sz, spec)
+    }
+}
+
+priv fn emit_row_icon(mut v: ui.View<Msg>, r: Row) {
+    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
+    let sz = ui.Size { w: ICON, h: ICON }
+    match r.kind {
+        .App => v.icon("icon", r.target, sz, spec)
+        .Folder => v.icon("icon", "folder", sz, spec)
+        _ => match ext_range(r.title) {
+            .Some((from, has_upper)) => emit_ext_icon(mut v, r.title, from, has_upper)
+            .None => v.icon("icon", "dat", sz, spec)
+        }
+    }
+}
+
+priv fn emit_path_icon(mut v: ui.View<Msg>, path: str) {
+    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
+    let sz = ui.Size { w: ICON, h: ICON }
+    if path.ends_with(".app") { v.icon("icon", path, sz, spec); return }
+    if path.ends_with("/") { v.icon("icon", "folder", sz, spec); return }
+    let base = match std.bytes.rfind_byte(path, '/') { .Some(i) => path[i + 1..path.len()], .None => path }
+    match ext_range(base) {
+        .Some((from, has_upper)) => emit_ext_icon(mut v, base, from, has_upper)
+        .None => v.icon("icon", path, sz, spec)
     }
 }
 
@@ -196,7 +250,7 @@ priv fn clip_icon(t: Theme, r: ClipRow, mut v: ui.View<Msg>) {
         return
     }
     if r.kind == .File || (r.look == .Path && r.fact.starts_with("/")) {
-        v.icon("icon", r.fact, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} })
+        emit_path_icon(mut v, r.fact)
         return
     }
     symbol(mut v, match r.look { .Link => .Link, .Code => .CodeXml, _ => if r.kind == .Image { .Image } else { .FileText } }, t)
