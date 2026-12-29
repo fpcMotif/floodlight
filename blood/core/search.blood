@@ -272,11 +272,18 @@ priv fn each(column: [u8], keep: u32, want: u32, from: u64, to: u64, f: |u64| ->
 priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want: u32, folders: bool, limit: i32, workers: u64, mut all: Vec<Hit>) needs { std.tasks.Tasks } {
     let worst = all[all.len() - 1]
     if worst.score > limit { return }
-    let next = std.sync.Atomic.new(0u64)
-    let floor = std.sync.Atomic.new(worst.score)
     let end = column.len() / 4
     let size = if folders { RUN_CHUNK } else { CHUNK }
-    let found = std.tasks.par_map(std.Vec.from_fn(std.num.min(workers, end / size + 1)) { i => i }, { _ =>
+    let n_workers = std.num.min(workers, end / size + 1)
+    if n_workers <= 1 {
+        let w = Work { best: std.mem.take(mut all), worst, limit, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
+        each(column, keep, want, 0, end, { i => if folders { w.folder(v, q, i) } else { w.offer(v, q, i, begins) } })
+        all = move w.best
+        return
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let floor = std.sync.Atomic.new(worst.score)
+    let found = std.tasks.par_map(std.Vec.from_fn(n_workers) { i => i }, { _ =>
         let w = Work { best: all.clone(), worst, limit, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
         while true {
             let from = next.fetch_add(size, .Relaxed)

@@ -13,7 +13,7 @@ pub linear struct Desk {
     priv folder: str
     /// The clipboard's counter when it was last looked at.
     priv seen: i64
-    priv thumbs: Map<u64, ui.ImageId> = Map.new()
+    priv thumbs: Vec<(u64, ui.ImageId)> = []
     priv picture: ui.ImageId = ui.ImageId.none()
     /// When the choice last moved.
     priv moved: u64 = 0
@@ -23,6 +23,26 @@ pub linear struct Desk {
     priv lists: u64 = 0
     /// Something was shown or changed since the window was last put away.
     priv used: bool = false
+}
+
+priv fn thumb_get(thumbs: [(u64, ui.ImageId)], id: u64) -> Option<ui.ImageId> {
+    for p in thumbs { if p.0 == id { return .Some(p.1) } }
+    .None
+}
+
+priv fn thumb_take(mut thumbs: Vec<(u64, ui.ImageId)>, id: u64) -> Option<ui.ImageId> {
+    for i in 0..thumbs.len() {
+        if thumbs[i].0 == id {
+            let p = thumbs.swap_remove(i) catch { _ => return .None }
+            return .Some(p.1)
+        }
+    }
+    .None
+}
+
+priv fn thumb_put(mut thumbs: Vec<(u64, ui.ImageId)>, id: u64, image: ui.ImageId) {
+    for p in mut thumbs { if p.0 == id { p.1 = image; return } }
+    thumbs.push((id, image))
 }
 
 pub fn Desk.open(folder: str, now: u64) -> Desk needs { Mac, std.sys.Fs } {
@@ -90,22 +110,22 @@ pub fn copies_ahead(h: bloodlight.History, mut s: State, now: u64, image_of: (bl
 priv fn Desk.look_ahead(mut d: Desk, mut s: State, mut w: ui.Window, now: u64) needs { ui.WindowHost } {
     d.made = now
     let old = std.mem.take(mut d.thumbs)
-    let thumbs: Map<u64, ui.ImageId> = Map.new()
-    for r in s.clips() { if old.remove(r.id) is .Some(image) { thumbs.insert(r.id, image) } }
+    let thumbs: Vec<(u64, ui.ImageId)> = []
+    for r in s.clips() { if thumb_take(mut old, r.id) is .Some(image) { thumb_put(mut thumbs, r.id, image) } }
     copies_ahead(d.book[0], mut s, now) { c =>
-        if old.remove(c.id) is .Some(image) { thumbs.insert(c.id, image) }
-        if thumbs.len() + old.len() < MOST_THUMBS { thumb_of(d.book[0], c, mut thumbs, mut w) } else { thumbs.lookup(c.id) ?? ui.ImageId.none() }
+        if thumb_take(mut old, c.id) is .Some(image) { thumb_put(mut thumbs, c.id, image) }
+        if thumbs.len() + old.len() < MOST_THUMBS { thumb_of(d.book[0], c, mut thumbs, mut w) } else { thumb_get(thumbs, c.id) ?? ui.ImageId.none() }
     }
-    for image in old.values_view() { w.release_image(image) }
+    for p in old { w.release_image(p.1) }
     d.thumbs = move thumbs
 }
 
-priv fn thumb_of(h: bloodlight.History, c: bloodlight.Clip, mut thumbs: Map<u64, ui.ImageId>, mut w: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+priv fn thumb_of(h: bloodlight.History, c: bloodlight.Clip, mut thumbs: Vec<(u64, ui.ImageId)>, mut w: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
     let (tw, th) = h.thumb_size(c)
     if tw == 0 || th == 0 || c.secret { return ui.ImageId.none() }
-    if thumbs.lookup(c.id) is .Some(image) { return image }
+    if thumb_get(thumbs, c.id) is .Some(image) { return image }
     let image = w.upload_image(h.thumb(c), tw, th)
-    if !image.is_none() { thumbs.insert(c.id, image) }
+    if !image.is_none() { thumb_put(mut thumbs, c.id, image) }
     image
 }
 
@@ -149,7 +169,7 @@ priv fn Desk.act(mut d: Desk, mut s: State, now: u64) needs { Mac, std.sys.Fs } 
 /// Lets go of the pictures, then tidies the file while nobody is waiting.
 priv fn Desk.put_away(mut d: Desk, mut w: ui.Window, now: u64) needs { ui.WindowHost, std.sys.Fs } {
     let used = std.mem.replace(mut d.used, false)
-    for image in d.thumbs.values_view() { w.release_image(image) }
+    for p in d.thumbs { w.release_image(p.1) }
     w.release_image(d.picture)
     d.thumbs.clear()
     d.picture = ui.ImageId.none()

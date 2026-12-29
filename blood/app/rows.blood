@@ -44,6 +44,10 @@ pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
 
 /// The rows for `text`, best first. `files` is absent until the first scan is done.
 pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
+    find_with(apps, files, text, 0)
+}
+
+pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, workers: u64) -> Vec<Row> needs { std.tasks.Tasks } {
     let words = text.trim()
     if words.is_empty() { return [] }
     let low = words.ascii_lower_str()
@@ -57,7 +61,8 @@ pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Ro
     }
     if files is .Some(v) {
         let most = rows.len() + MAX_ROWS
-        for hit in bloodlight.search(v, words, FILE_HITS) {
+        let hits = if workers == 0 { bloodlight.search(v, words, FILE_HITS) } else { bloodlight.search_with(v, words, FILE_HITS, workers) }
+        for hit in hits {
             if rows.len() == most { break }
             let id = hit.id.to_u64()
             let .Some(path) = v.path(id) else { continue }
