@@ -293,7 +293,7 @@ priv fn drain_ask(asks: std.sync.Channel<Ask>, move first: Ask) -> Ask {
     move ask
 }
 
-priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: FileStamp) -> Option<Ask> {
+priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: FileStamp, mut scratch: bloodlight.AheadScratch) -> Option<Ask> {
     while true {
         if map.len() > 0 {
             let res = asks.recv_timeout(IDLE_MAP_NS)
@@ -301,6 +301,7 @@ priv fn next_ask(asks: std.sync.Channel<Ask>, mut map: std.ReadMap, mut stamp: F
             if res is .Err(.Timeout) {
                 bloodlight.close_index(std.mem.replace(mut map, std.ReadMap.empty()))
                 stamp = FileStamp {}
+                scratch.clear_mem()
                 continue
             }
             let opt = (move res).ok()
@@ -317,17 +318,19 @@ pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answe
     let map = std.ReadMap.empty()
     defer bloodlight.close_index(move map)
     let stamp = FileStamp {}
+    let scratch = bloodlight.AheadScratch.new()
     while true {
-        let .Some(ask) = next_ask(asks, mut map, mut stamp) else { return }
+        let .Some(ask) = next_ask(asks, mut map, mut stamp, mut scratch) else { return }
         let cur_stamp = index_stamp(index)
         if cur_stamp != stamp || (cur_stamp.ok && map.len() == 0) {
             bloodlight.close_index(std.mem.replace(mut map, open_files(index)))
             stamp = cur_stamp
         }
         let files = view_of(map)
-        let all_hits: Vec<Vec<bloodlight.Hit>> = if files is .Some(v) {
-            bloodlight.search_ahead(v, ask.query, ask.keys, FILE_HITS, SEEKERS)
-        } else { [] }
+        let has_files = if files is .Some(v) {
+            bloodlight.search_ahead_into(v, ask.query, ask.keys, FILE_HITS, SEEKERS, mut scratch)
+            true
+        } else { false }
         if asks.len() > 0 { continue }
         let next = std.sync.Atomic.new(0u64)
         std.tasks.parallel_for(SEEKERS, { _ =>
@@ -337,7 +340,7 @@ pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answe
             while true {
                 let i = next.fetch_add(1, .Relaxed)
                 if i >= ask.keys.len() || asks.len() > 0 { break }
-                let hits = if all_hits.is_empty() { empty_hits } else { all_hits[i].view_of() }
+                let hits = if has_files { scratch.hits(i) } else { empty_hits }
                 let (rows, more_hits) = collect_ahead_hits(apps, files, hits, ask.text(i), ask.filter, mut path_buf, mut cands)
                 for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
                 let shown = ask.filter.places(rows)
