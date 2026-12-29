@@ -67,7 +67,13 @@ pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Ro
             rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: std.path.join(v.root_text(), path), note: move path, score: hit.score })
         }
     }
-    rows.sort_by_key({ r => (0 - r.score, r.title.len()) })
+    for i in 1..rows.len() {
+        let j = i
+        while j > 0 && (rows[j - 1].score < rows[j].score || (rows[j - 1].score == rows[j].score && rows[j - 1].title.len() > rows[j].title.len())) {
+            rows.swap(j - 1, j)
+            j -= 1
+        }
+    }
     let out: Vec<Row> = []
     if link_in(words) is .Some(url) { out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 }) }
     rows.truncate(MAX_ROWS - 1 - out.len())
@@ -110,7 +116,16 @@ pub fn likely_keys(query: str, rows: [Row]) -> str {
         if next < title.len() { counts[title.byte(next).to_u64()] -= 1 }
     }
     let keys = std.bytes.of_str(KEYS)
-    keys.sort_by_key({ k => counts[k.to_u64()] })
+    for i in 1..keys.len() {
+        let k = keys[i]
+        let c = counts[k.to_u64()]
+        let j = i
+        while j > 0 && counts[keys[j - 1].to_u64()] > c {
+            keys[j] = keys[j - 1]
+            j -= 1
+        }
+        keys[j] = k
+    }
     std.text.from_utf8_lossy(keys)
 }
 
@@ -156,7 +171,19 @@ pub fn link_in(text: str) -> Option<str> {
 }
 
 pub fn search_address(text: str) -> str {
+    let hex = "0123456789ABCDEF"
     let out = "https://www.google.com/search?q="
-    std.enc.push_percent(mut out, text, .Component)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let safe = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe { out.push(text[i..i + 1]) }
+        else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
     out
 }

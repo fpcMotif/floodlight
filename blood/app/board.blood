@@ -12,6 +12,7 @@ extern service MacSys {
     fn put(kind: i32, text: [u8]) -> i32 = "bloodlight_clipboard_put"
     fn paste() -> i32 = "bloodlight_clipboard_paste"
     fn load(path: [u8], pixels: u32) -> i32 = "bloodlight_picture_load"
+    fn open(reveal: i32, target: [u8]) -> i32 = "bloodlight_open"
 }
 
 /// What Bloodlight asks of the Mac. `clipboard.h` says what each does.
@@ -26,6 +27,7 @@ service Mac {
     fn put(kind: i32, text: [u8]) -> i32;
     fn paste() -> i32;
     fn load(path: [u8], pixels: u32) -> i32;
+    fn open(reveal: i32, target: [u8]) -> i32;
 }
 
 layer Mac.Live: Mac needs { MacSys } {
@@ -39,6 +41,7 @@ layer Mac.Live: Mac needs { MacSys } {
     fn put(kind: i32, text: [u8]) -> i32 { MacSys.put(kind, text) }
     fn paste() -> i32 { MacSys.paste() }
     fn load(path: [u8], pixels: u32) -> i32 { MacSys.load(path, pixels) }
+    fn open(reveal: i32, target: [u8]) -> i32 { MacSys.open(reveal, target) }
 }
 
 const PART_TEXT: u32 = 0
@@ -75,7 +78,17 @@ pub fn capture(mut h: bloodlight.History, now: u64) -> bool needs { Mac, std.sys
     let app_name = if named.is_empty() { "Clipboard" } else { named }
     let text = words_of(PART_TEXT)
     let copies: Vec<bloodlight.NewClip> = match kind {
-        FILES => text.split("\0").map({ path => bloodlight.NewClip { kind: .File, text: path.clone(), app: app.clone(), app_name: app_name.clone() } })
+        FILES => {
+            let out: Vec<bloodlight.NewClip> = []
+            let start: u64 = 0
+            for i in 0..text.len() + 1 {
+                if i == text.len() || text.byte(i) == 0u8 {
+                    out.push(bloodlight.NewClip { kind: .File, text: text[start..i].clone(), app: app.clone(), app_name: app_name.clone() })
+                    start = i + 1
+                }
+            }
+            out
+        }
         IMAGE => {
             let picture = words_of(PART_HASH)
             let path = h.picture_path(picture)
@@ -101,6 +114,8 @@ pub fn put_back(h: bloodlight.History, c: bloodlight.Clip) -> bool needs { Mac }
 }
 
 pub fn put_text(text: str) -> bool needs { Mac } { Mac.put(TEXT, text) != 0 }
+
+pub fn open_target(target: str, reveal: bool) -> bool needs { Mac } { Mac.open(if reveal { 1 } else { 0 }, target) != 0 }
 
 /// The picture at `path`, at most `most` pixels wide or high.
 pub fn load_picture(path: str, most: u32) -> Option<Pixels> needs { Mac } {
@@ -162,7 +177,16 @@ pub fn preview_of(h: bloodlight.History, c: bloodlight.Clip) -> Preview {
     let facts = match c.kind {
         .Image => "$w×$tall · ${size_words(h.picture_bytes(c))}"
         .File => "File"
-        .Text => "${counted(text.char_count(), "character")} · ${counted(text.count("\n") + 1, "line")}"
+        .Text => {
+            let chars: u64 = 0
+            let lines: u64 = 1
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if (b & 0xc0u8) != 0x80u8 { chars += 1 }
+                if b == '\n' { lines += 1 }
+            }
+            "${counted(chars, "character")} · ${counted(lines, "line")}"
+        }
     }
     let start = bloodlight.cut_text(text, PREVIEW_BYTES)
     let (image_w, image_h) = fitted((w, tall))
@@ -172,7 +196,8 @@ pub fn preview_of(h: bloodlight.History, c: bloodlight.Clip) -> Preview {
 pub fn size_words(bytes: u64) -> str {
     if bytes < 1000 { return "$bytes bytes" }
     if bytes < 1_000_000 { return "${bytes / 1000} KB" }
-    "${std.text.fmt_f64_fixed(bytes.to_f64() / 1.0e6, 1)} MB"
+    let t = (bytes + 50_000) / 100_000
+    "${t / 10}.${t % 10} MB"
 }
 
 fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${thousands(n)} ${what}s" } }

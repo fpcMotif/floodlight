@@ -4,6 +4,9 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <crt_externs.h>
+#import <spawn.h>
+#import <sys/wait.h>
 
 enum { BL_NONE, BL_TEXT, BL_FILES, BL_IMAGE };
 /* Paths in BL_PART_TEXT are separated by a NUL. */
@@ -205,5 +208,22 @@ int32_t bloodlight_picture_load(const uint8_t *path, uint64_t len, uint32_t pixe
         bloodlight_clipboard_drop();
         uint64_t size[2];
         return load_pixels([NSData dataWithContentsOfFile:text_of(path, len)], pixels, size);
+    }
+}
+
+int32_t bloodlight_open(int32_t reveal, const uint8_t *target, uint64_t len) {
+    @autoreleasepool {
+        NSString *s = text_of(target, len);
+        const char *arg = s.UTF8String;
+        if (arg == NULL) return 0;
+        const char *argv_open[3] = { "/usr/bin/open", arg, NULL };
+        const char *argv_rev[4] = { "/usr/bin/open", "-R", arg, NULL };
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, "/usr/bin/open", NULL, NULL,
+                             (char *const *)(reveal ? argv_rev : argv_open), *_NSGetEnviron());
+        if (rc != 0) return 0;
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
     }
 }

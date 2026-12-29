@@ -12,6 +12,13 @@ const C_KEY: u32 = 8
 /// What the thread that scans sends back.
 enum Scan { Done { entries: u64 }, Failed { why: str } }
 
+enum Wire {
+    ScanReq
+    ScanRes { scan: Scan }
+    AskMsg { ask: Ask }
+    AnsMsg { ans: Answer }
+}
+
 /// Where files are looked for, and where the index of them is.
 priv struct Places { root: str, index: str, clips: str, app_folders: Vec<str> }
 
@@ -25,26 +32,40 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 
 priv fn draw_main(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
 
-priv fn scan_on_request(p: Places, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn scan_on_request(p: Places, asks: std.sync.Channel<Wire>, found: std.sync.Channel<Wire>) needs { std.sys.Fs, std.tasks.Tasks } {
     while true {
         let _ = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
         let result: Scan = try { .Done { entries: bloodlight.write_index(p.root, p.index)? } } catch {
             std.sys.IoError { path, .. } => .Failed { why: "Could not read or write $path" }
             bloodlight.BadIndex.Corrupt | bloodlight.BadIndex.TooLarge | bloodlight.BadIndex.BadName | bloodlight.BadIndex.NoExtras => .Failed { why: "There are too many files to index" }
         }
-        let _ = found.try_send(move result)
+        let _ = found.try_send(.ScanRes { scan: move result })
     }
 }
 
-priv fn open_with(args: [str]) needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/open")
-    for a in args { std.sys.arg(mut cmd, a) }
-    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => { return } }
+priv fn find_ahead_wire(apps: Vec<App>, index: str, asks: std.sync.Channel<Wire>, answers: std.sync.Channel<Wire>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let msg = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
+        let .AskMsg { ask } = move msg else { continue }
+        let map = open_files(index)
+        let next = std.sync.Atomic.new(0u64)
+        std.tasks.parallel_for(4, { _ => provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            while true {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= ask.keys.len() || asks.len() > 0 { break }
+                let rows = find(apps, view_of(map), ask.text(i))
+                for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
+                let shown = ask.filter.places(rows)
+                let _ = answers.try_send(.AnsMsg { ans: Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), rows: move rows, shown: move shown } })
+            }
+        } })
+        bloodlight.close_index(move map)
+    }
 }
 
 /// Shows the window until someone quits. `posed` is for pictures: the index is only read.
-priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>, typed: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) -> u8
-    needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool, asks: std.sync.Channel<Wire>, found: std.sync.Channel<Wire>, typed: std.sync.Channel<Wire>, answers: std.sync.Channel<Wire>) -> u8
+    needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let s = State { board, query: query.clone(), stale: board == .Clips || !query.is_empty(), posed }
     let map = open_files(p.index)
     defer bloodlight.close_index(move map)
@@ -77,13 +98,14 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
         if s.summoned && !s.scanning && !posed {
             let now = std.sys.Clock.now()
             let old = match scanned_at { .Some(t) => now - t > FRESH_SECONDS * 1_000_000_000, .None => true }
-            if old && asks.try_send(true) is .Ok(_) {
+            if old && asks.try_send(.ScanReq) is .Ok(_) {
                 s.scanning = true
                 changed = true
             }
         }
         s.summoned = false
-        while found.try_recv() is .Ok(one) {
+        while found.try_recv() is .Ok(msg) {
+            let .ScanRes { scan: one } = move msg else { continue }
             s.scanning = false
             changed = true
             scanned_at = .Some(std.sys.Clock.now())
@@ -100,7 +122,9 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             }
         }
         if desk.turn(mut s, mut r, std.time.wall_ns().to_u64()) { changed = true }
-        while answers.try_recv() is .Ok(a) { s.take_ahead(move a) }
+        while answers.try_recv() is .Ok(msg) {
+            if move msg is .AnsMsg { ans } { s.take_ahead(move ans) }
+        }
         if s.stale && s.board == .Names {
             let start = std.sys.Clock.now()
             let rows = find(apps, view_of(map), s.query)
@@ -108,14 +132,14 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             s.take(move rows)
             changed = true
         }
-        if s.board == .Names && !posed && !s.asked && s.lists == drawn { let _ = typed.try_send(s.ask()) }
+        if s.board == .Names && !posed && !s.asked && s.lists == drawn { let _ = typed.try_send(.AskMsg { ask: s.ask() }) }
         drawn = s.lists
         if s.board == .Names && read_facts(mut s, std.time.wall_ns()) { changed = true }
         let action = std.mem.replace(mut s.action, .None)
         match action {
             .None => {}
-            .Open { target } => open_with([target.clone()])
-            .Reveal { path } => open_with(["-R", path.clone()])
+            .Open { target } => { let _ = open_target(target, false) }
+            .Reveal { path } => { let _ = open_target(path, true) }
             .Copy { text } => { let _ = put_text(text) }
             // `Desk.turn` has done the rest.
             _ => {}
@@ -165,19 +189,19 @@ pub fn main() -> u8 {
         if !args.is_empty() && !posed { std.sys.Stdio.eprintln("usage: bloodlight [--pose INDEX QUERY | --pose-clips FOLDER QUERY]"); return 2 }
         if clips { p.clips = args[1].clone() } else if posed { p.index = args[1].clone() }
         else { std.sys.Fs.make_dir_all(folder) catch { _ => { std.sys.Stdio.eprintln("bloodlight: cannot make $folder"); return 1 } } }
-        let asks: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        let asks: std.sync.Channel<Wire> = std.sync.Channel.unbounded()
         defer (move asks).release()
-        let found: std.sync.Channel<Scan> = std.sync.Channel.unbounded()
+        let found: std.sync.Channel<Wire> = std.sync.Channel.unbounded()
         defer (move found).release()
-        let typed: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        let typed: std.sync.Channel<Wire> = std.sync.Channel.unbounded()
         defer (move typed).release()
-        let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        let answers: std.sync.Channel<Wire> = std.sync.Channel.unbounded()
         defer (move answers).release()
         let apps = find_apps(p.app_folders)
         let code: u8 = 0
         scope {
             let scanner = fork { scan_on_request(p, asks, found) }
-            let seeker = fork { find_ahead(apps, p.index, typed, answers) }
+            let seeker = fork { find_ahead_wire(apps, p.index, typed, answers) }
             code = window(p, apps, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, asks, found, typed, answers)
             asks.close()
             typed.close()

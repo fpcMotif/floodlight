@@ -292,6 +292,7 @@ priv layer FakeMac(kind: i32, text: str, saves: bool): Mac {
     fn put(_kind: i32, _text: [u8]) -> i32 { 1 }
     fn paste() -> i32 { 0 }
     fn load(_path: [u8], _pixels: u32) -> i32 { 0 }
+    fn open(_reveal: i32, _target: [u8]) -> i32 { 0 }
 }
 
 priv fn fake_part(text: str, part: u32) -> Vec<u8> {

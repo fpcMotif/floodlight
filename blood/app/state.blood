@@ -352,7 +352,13 @@ pub fn State.status(s: State) -> str {
     "$names in ${took(s.search_ns)}"
 }
 
-priv fn took(ns: u64) -> str { if ns < 100 { "under 100 ns" } else if ns < 10_000 { "$ns ns" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 2)} ms" } }
+priv fn took(ns: u64) -> str {
+    if ns < 100 { return "under 100 ns" }
+    if ns < 10_000 { return "$ns ns" }
+    let h = (ns + 5_000) / 10_000
+    let f = h % 100
+    "${h / 100}.${if f < 10 { "0" } else { "" }}$f ms"
+}
 
 pub fn thousands(n: u64) -> str {
     let digits = "$n"
