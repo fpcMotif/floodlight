@@ -90,27 +90,31 @@ pub fn View.of(bytes: [u8]) -> View fails { BadIndex } {
     v
 }
 
-@inline pub fn View.run_from(v: View, r: u64) -> u64 { std.bytes.load_u32_le(v.run_start, r * 4).to_u64() }
-@inline pub fn View.run_to(v: View, r: u64) -> u64 { if r + 1 < v.runs { v.run_from(r + 1) } else { v.count } }
+@inline(always) @overflow(wrap) pub fn View.run_from(v: View, r: u64) -> u64 { std.bytes.load_u32_le(v.run_start, r * 4).to_u64() }
+@inline(always) @overflow(wrap) pub fn View.run_to(v: View, r: u64) -> u64 { if r + 1 < v.runs { v.run_from(r + 1) } else { v.count } }
 /// Every character in any name of the run.
-@inline pub fn View.run_names_of(v: View, r: u64) -> u32 { std.bytes.load_u32_le(v.run_names, r * 4) }
-@inline pub fn View.hump(v: View, id: u64) -> bool { (v.humps[id / 8] >> (id % 8).to_u8()) & 1 == 1 }
-@inline pub fn View.head(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.heads, id * 4) }
-@inline pub fn View.name_length(v: View, id: u64) -> u64 { std.bytes.load_u16_le(v.name_len, id * 2).to_u64() }
+@inline(always) @overflow(wrap) pub fn View.run_names_of(v: View, r: u64) -> u32 { std.bytes.load_u32_le(v.run_names, r * 4) }
+@inline(always) @overflow(wrap) pub fn View.hump(v: View, id: u64) -> bool { (v.humps[id >> 3] >> (id & 7).to_u8()) & 1 == 1 }
+@inline(always) @overflow(wrap) pub fn View.head(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.heads, id * 4) }
+@inline(always) @overflow(wrap) pub fn View.name_length(v: View, id: u64) -> u64 {
+    let at = id << 1
+    v.name_len[at].to_u64() | (v.name_len[at + 1].to_u64() << 8)
+}
 
-@inline pub fn View.parent_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.parent, id * 4) }
-@inline pub fn View.name_mask_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.name_mask, id * 4) }
-@inline pub fn View.is_dir(v: View, id: u64) -> bool { v.flags[id] & 1 == 1 }
-@inline pub fn View.depth_of(v: View, id: u64) -> u8 { v.depth[id] }
+@inline(always) @overflow(wrap) pub fn View.parent_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.parent, id * 4) }
+@inline(always) @overflow(wrap) pub fn View.name_mask_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.name_mask, id * 4) }
+@inline(always) @overflow(wrap) pub fn View.path_mask_of(v: View, id: u64) -> u32 { std.bytes.load_u32_le(v.path_mask, id * 4) }
+@inline(always) pub fn View.is_dir(v: View, id: u64) -> bool { v.flags[id] & 1 == 1 }
+@inline(always) pub fn View.depth_of(v: View, id: u64) -> u8 { v.depth[id] }
 pub fn View.root_text(v: View) -> str { std.text.from_utf8_lossy(v.root) }
 
 /// Empty when a damaged file points outside its names.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn View.name(v: View, id: u64) -> [u8] {
     let at = std.bytes.load_u32_le(v.name_off, id * 4).to_u64()
     let len = v.name_length(id)
-    if at + len > v.names.len() { return v.names[0..0] }
-    v.names[at..at + len]
+    if at <= v.names.len() && len <= v.names.len() - at { v.names[at..at + len] } else { v.names[0..0] }
 }
 
 /// Puts the path below the root in `out`, without allocating once `out` is large enough. False when

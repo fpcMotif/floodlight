@@ -5,6 +5,8 @@ const MAX_DEPTH: u64 = 48
 
 /// Generated, enormous, and never what someone types a name to find.
 priv fn is_pruned(name: str) -> bool {
+    let n = name.len()
+    if n < 4 || n > 12 { return false }
     match name {
         "node_modules" | "DerivedData" | "__pycache__" | "Caches" | "target" | "build" | ".build" | "Pods" => true
         _ => false
