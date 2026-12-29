@@ -260,6 +260,11 @@ priv fn build_extras_from_builder(b: Builder) -> Extras {
     Extras { runs, heads, humps, starts, names, paths }
 }
 
+priv fn or_last(mut column: Vec<u8>, bits: u32) {
+    let at = column.len() - 4
+    column.put_u32_le(at, std.bytes.load_u32_le(column, at) | bits)
+}
+
 /// Adds Bloodlight's columns to an index file that has none.
 pub fn add_extras(mut out: Vec<u8>) fails { BadIndex } {
     { let _ = plain_view(out)? }
@@ -268,47 +273,22 @@ pub fn add_extras(mut out: Vec<u8>) fails { BadIndex } {
     let (heads, humps, starts, names, paths): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [], [])
     {
         let v = plain_view(out)?
-        let runs: u64 = 0
-        let prev_parent: u32 = NO_PARENT
+        humps.resize_u8((v.count + 7) / 8, 0)
         for id in 0..v.count {
             let parent = v.parent_of(id)
             if parent != NO_PARENT && parent.to_u64() >= id { fail BadIndex.Corrupt }
-            if id == 0 || parent != prev_parent { runs += 1; prev_parent = parent }
-        }
-        heads = std.Vec.with_capacity_u8(v.count * 4)
-        humps = std.Vec.zeroed_u8((v.count + 7) / 8)
-        starts = std.Vec.with_capacity_u8(runs * 4)
-        names = std.Vec.with_capacity_u8(runs * 4)
-        paths = std.Vec.with_capacity_u8(runs * 4)
-        let cur_names: u32 = 0
-        let cur_paths: u32 = 0
-        prev_parent = NO_PARENT
-        for id in 0..v.count {
-            let parent = v.parent_of(id)
-            if id == 0 || parent != prev_parent {
-                if id > 0 {
-                    names.push_u32_le(cur_names)
-                    paths.push_u32_le(cur_paths)
-                }
+            if id == 0 || parent != v.parent_of(id - 1) {
                 starts.push_u32_le(id.to_u32())
-                cur_names = 0
-                cur_paths = 0
-                prev_parent = parent
+                names.push_u32_le(0)
+                paths.push_u32_le(0)
             }
-            cur_names = cur_names | v.name_mask_of(id)
-            cur_paths = cur_paths | std.bytes.load_u32_le(v.path_mask, id * 4)
+            or_last(mut names, v.name_mask_of(id))
+            or_last(mut paths, std.bytes.load_u32_le(v.path_mask, id * 4))
             let name = v.name(id)
             heads.push_u32_le(head_of(name))
             if has_hump(name) { humps[id / 8] = humps[id / 8] | (1u8 << (id % 8).to_u8()) }
         }
-        if v.count > 0 {
-            names.push_u32_le(cur_names)
-            paths.push_u32_le(cur_paths)
-        }
     }
-    let epos = total + EXTRAS_HEADER
-    for len in [heads.len(), humps.len(), starts.len(), names.len(), paths.len()] { epos = align_up(epos) + len }
-    out.reserve(epos - out.len())
     out.push_u64_le(EXTRAS_VERSION_1)
     out.push_u64_le(starts.len() / 4)
     out.resize_u8(total + EXTRAS_HEADER, 0)

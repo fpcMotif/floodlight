@@ -93,66 +93,6 @@ priv fn make_file_row(v: bloodlight.View, root: str, id_u32: u32, score: i32, mu
 
 priv fn pack_hit(id: u32, score: i32) -> u64 { id.to_u64() | (score.to_u32().to_u64() << 32) }
 
-priv fn collect_rows(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], words: str, mut path_buf: std.bytes.Bytes) -> Vec<Row> {
-    let rows = match_apps(apps, words)
-    if files is .Some(v) {
-        let most = rows.len() + MAX_ROWS
-        rows.reserve(std.num.min(hits.len(), MAX_ROWS) + 2)
-        let root = v.root_text()
-        for hit in hits {
-            if rows.len() == most { break }
-            let id = hit.id.to_u64()
-            if !v.path_into(id, mut path_buf) { continue }
-            // Apps are listed above, and nobody looks for what is inside one.
-            if is_inside_app(path_buf.view_of()) { continue }
-            let path = std.text.from_utf8_lossy(path_buf.view_of())
-            let target = bloodlight.join_path(root, path)
-            let title = std.text.from_utf8_lossy(v.name(id))
-            rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: move target, note: move path, score: hit.score })
-        }
-    }
-    sort_rows(mut rows)
-    let link = link_in(words)
-    let keep = MAX_ROWS - 1 - (if link is .Some(_) { 1 } else { 0 })
-    rows.truncate(keep)
-    if move link is .Some(url) {
-        let out: Vec<Row> = std.Vec.with_capacity(rows.len() + 2)
-        out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 })
-        out.append_move(move rows)
-        out.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
-        return out
-    }
-    rows.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
-    rows
-}
-
-/// The rows for `text`, best first. `files` is absent until the first scan is done.
-pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
-    find_with(apps, files, text, 0)
-}
-
-pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, workers: u64) -> Vec<Row> needs { std.tasks.Tasks } {
-    let words = text.trim()
-    if words.is_empty() { return [] }
-    let hits: Vec<bloodlight.Hit> = if files is .Some(v) {
-        if workers == 0 { bloodlight.search(v, words, FILE_HITS) } else { bloodlight.search_with(v, words, FILE_HITS, workers) }
-    } else { [] }
-    let path_buf = std.bytes.Bytes.with_capacity(256)
-    collect_rows(apps, files, hits, words, mut path_buf)
-}
-
-fn find_reuse(apps: Vec<App>, files: Option<bloodlight.View>, text: str, filter: Filter, mut searcher: bloodlight.Searcher, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
-    let words = text.trim()
-    if words.is_empty() { return ([], []) }
-    if files is .Some(v) {
-        searcher.run(v, words, FILE_HITS)
-        collect_rows_ahead(apps, v, searcher.hits(), words, filter, mut path_buf, mut cands)
-    } else {
-        let none: Vec<bloodlight.Hit> = []
-        (collect_rows(apps, .None, none, words, mut path_buf), [])
-    }
-}
-
 priv fn hit_after(v: bloodlight.View, a: bloodlight.Hit, b: bloodlight.Hit) -> bool {
     if a.score != b.score { return a.score < b.score }
     v.name(a.id.to_u64()).len() > v.name(b.id.to_u64()).len()
@@ -173,43 +113,46 @@ priv fn app_before_hit(a: Row, v: bloodlight.View, h: bloodlight.Hit) -> bool {
     a.title.len() <= v.name(h.id.to_u64()).len()
 }
 
-priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight.Hit], words: str, filter: Filter, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
+priv fn collect_rows_cap(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], words: str, filter: Filter, eager_cap: u64, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
     let app_rows = match_apps(apps, words)
     sort_rows(mut app_rows)
     cands.clear()
-    for hit in hits {
-        if cands.len() == MAX_ROWS { break }
-        let id = hit.id.to_u64()
-        if !v.path_into(id, mut path_buf) { continue }
-        if is_inside_app(path_buf.view_of()) { continue }
-        cands.push(hit)
+    if files is .Some(v) {
+        for hit in hits {
+            if cands.len() == MAX_ROWS { break }
+            let id = hit.id.to_u64()
+            if !v.path_into(id, mut path_buf) { continue }
+            // Apps are listed above, and nobody looks for what is inside one.
+            if is_inside_app(path_buf.view_of()) { continue }
+            cands.push(hit)
+        }
+        sort_hits(v, mut cands)
     }
-    sort_hits(v, mut cands)
     let link = link_in(words)
     let keep = MAX_ROWS - 1 - (if link is .Some(_) { 1 } else { 0 })
-    let out: Vec<Row> = std.Vec.with_capacity(std.num.min(app_rows.len() + cands.len(), AHEAD_ROWS) + 2)
+    let out: Vec<Row> = std.Vec.with_capacity(std.num.min(app_rows.len() + cands.len(), eager_cap) + 2)
     let more: Vec<u64> = []
     let shown_eager: u64 = 0
     if move link is .Some(url) {
         out.push(Row { kind: .Web, title: "Open $words", note: url.clone(), target: move url, score: 0 })
         if filter == .All { shown_eager += 1 }
     }
-    let root = v.root_text()
+    let root = if files is .Some(v) { v.root_text() } else { "" }
     let ai: u64 = 0
     let ci: u64 = 0
     let taken: u64 = 0
     while taken < keep && (ai < app_rows.len() || ci < cands.len()) {
-        let take_app = ai < app_rows.len() && (ci >= cands.len() || app_before_hit(app_rows[ai], v, cands[ci]))
+        let take_app = ai < app_rows.len() && (ci >= cands.len() || match files { .Some(v) => app_before_hit(app_rows[ai], v, cands[ci]), .None => true })
         if take_app {
             if filter == .All || filter == .Apps { shown_eager += 1 }
             out.push(Row { kind: app_rows[ai].kind, title: app_rows[ai].title.clone(), note: app_rows[ai].note.clone(), target: app_rows[ai].target.clone(), score: app_rows[ai].score })
             ai += 1
-        } else {
+        } else if files is .Some(v) {
             let hit = cands[ci]
             ci += 1
             let is_dir = v.is_dir(hit.id.to_u64())
             let visible = match filter { .All => true, .Apps => false, .Files => !is_dir, .Folders => is_dir }
-            if shown_eager < AHEAD_ROWS && visible {
+            if shown_eager < eager_cap && visible {
                 if make_file_row(v, root, hit.id, hit.score, mut path_buf) is .Some(r) {
                     out.push(move r)
                     shown_eager += 1
@@ -225,6 +168,35 @@ priv fn collect_rows_ahead(apps: Vec<App>, v: bloodlight.View, hits: [bloodlight
         out.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
     }
     (move out, move more)
+}
+
+/// The rows for `text`, best first. `files` is absent until the first scan is done.
+pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Row> needs { std.tasks.Tasks } {
+    find_with(apps, files, text, 0)
+}
+
+pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, workers: u64) -> Vec<Row> needs { std.tasks.Tasks } {
+    let words = text.trim()
+    if words.is_empty() { return [] }
+    let hits: Vec<bloodlight.Hit> = if files is .Some(v) {
+        if workers == 0 { bloodlight.search(v, words, FILE_HITS) } else { bloodlight.search_with(v, words, FILE_HITS, workers) }
+    } else { [] }
+    let path_buf = std.bytes.Bytes.with_capacity(256)
+    let cands: Vec<bloodlight.Hit> = std.Vec.with_capacity(std.num.min(hits.len(), MAX_ROWS))
+    let (rows, _) = collect_rows_cap(apps, files, hits, words, .All, MAX_ROWS, mut path_buf, mut cands)
+    rows
+}
+
+fn find_reuse(apps: Vec<App>, files: Option<bloodlight.View>, text: str, filter: Filter, mut searcher: bloodlight.Searcher, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
+    let words = text.trim()
+    if words.is_empty() { return ([], []) }
+    if files is .Some(v) {
+        searcher.run(v, words, FILE_HITS)
+        collect_rows_cap(apps, files, searcher.hits(), words, filter, AHEAD_ROWS, mut path_buf, mut cands)
+    } else {
+        let none: Vec<bloodlight.Hit> = []
+        collect_rows_cap(apps, .None, none, words, filter, AHEAD_ROWS, mut path_buf, mut cands)
+    }
 }
 
 pub fn expand_answer(files: Option<bloodlight.View>, text: str, mut a: Answer) -> bool {

@@ -166,7 +166,6 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             w.set_visible(false)
             host_vis = false
             pending_reveal = false
-            session.scene.trim()
             let _ = try { map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
         } else if s.visible && !host_vis && !pending_reveal {
             session.invalidate()
@@ -212,7 +211,6 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
                 host_vis = false
                 pending_reveal = false
                 dispatch_msg(mut session, mut s, Msg.Hide)
-                session.scene.trim()
                 let _ = try { map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
                 continue
             }
