@@ -49,12 +49,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             for i in 0..4 {
                 let name = if clips_side { ["All", "Text", "Files", "Images"][i] } else { FILTERS[i].title() }
                 let on = if clips_side { s.clip_filter == i } else { s.filter == FILTERS[i] }
-                hero.button_with_target(mut v, name, name, s.theme, if on { SMALL } else { QUIET }, pick(s.board, i)) { mut v =>
+                ui_button_with(mut v, name, name, s.theme, if on { SMALL } else { QUIET }, pick(s.board, i)) { mut v =>
                     v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), if on { "Pressed" } else { "Released" })
                 }
             }
             v.space()
-            hero.button(mut v, "side", if clips_side { "Apps and files  ⌘5" } else { "Clipboard  ⌘5" }, s.theme, QUIET, Msg.Turn { board: other(s.board) })
+            ui_button(mut v, "side", if clips_side { "Apps and files  ⌘5" } else { "Clipboard  ⌘5" }, s.theme, QUIET, Msg.Turn { board: other(s.board) })
         }
         let y = v.spring("choice${s.lists}", s.selected.to_f32() * ROW, motion.LEAD) - s.top
         let cut = v.style(ui.Style { clip_children: y < 0.0 || y + ROW > LIST })
@@ -70,16 +70,16 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-const SMALL: hero.Button = hero.Button { size: .Sm }
-const QUIET: hero.Button = hero.Button { size: .Sm, variant: .Tertiary }
+const SMALL: BtnSpec = BtnSpec { small: true }
+const QUIET: BtnSpec = BtnSpec { small: true, primary: false }
 
 priv fn bar(s: State, mut v: ui.View<Msg>) {
     let clips_side = s.board == .Clips
     v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: FIELD }, align: .Center, gap: NEAR, pad: ui.Insets.xy(14.0, 0.0), style: v.style(field_glass(s.theme)) }) { mut v =>
-        hero.hero_icon(mut v, "glass", if clips_side { .Clipboard } else { .Search }, 18.0, s.theme.muted, "")
+        draw_icon(mut v, "glass", if clips_side { .Clipboard } else { .Search }, 18.0, s.theme.muted, "")
         let color = if s.query.is_empty() { s.theme.field_placeholder } else { s.theme.field_foreground }
         let font = ui.Font { size_pt: s.theme.font_lg, face: ui.FACE_REGULAR, explicit_face: true }
-        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), caret_ink: .Some(hero.ink(s.theme.accent)), color: .Some(hero.ink(color)), font })
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), caret_ink: .Some(s.theme.accent), color: .Some(color), font })
         v.field("query", if clips_side { "Search what you copied" } else { "Search apps and files" }, s.query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move text => Msg.Query { text: move text } }
         v.on_key(.Up, ui.Mods {}, Msg.Move { by: -1 })
         v.on_key(.Down, ui.Mods {}, Msg.Move { by: 1 })
@@ -89,32 +89,32 @@ priv fn bar(s: State, mut v: ui.View<Msg>) {
 
 priv fn choice(s: State, row: ui.Rect) -> ui.PaintRect {
     if s.glow { glow_mark(row, s.theme, (row.y + s.top) / ROW) }
-    else { ui.PaintRect { at: row, radius: s.theme.field_radius, fill: hero.ink(hero.for_blend(s.theme.fill_hover, s.theme.surface)) } }
+    else { ui.PaintRect { at: row, radius: s.theme.field_radius, fill: for_blend(s.theme.fill_hover, s.theme.surface) } }
 }
 
 priv fn empty(s: State, mut v: ui.View<Msg>) {
     let asked = !s.query.trim().is_empty()
     let (title, description) = if asked { ("Nothing matches", "") } else if s.board == .Clips { ("What you copy shows up here", "") } else { ("Type a name", "Letters may skip, and a / looks inside folders.") }
     v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        hero.empty_state(mut v, "hero", s.theme, hero.EmptyState { title, description }) { mut v =>
-            if asked { hero.button(mut v, "clear", "Clear Search", s.theme, hero.Button {}, Msg.Clear) }
+        ui_empty_state(mut v, "hero", s.theme, title, description) { mut v =>
+            if asked { ui_button(mut v, "clear", "Clear Search", s.theme, BtnSpec {}, Msg.Clear) }
         }
     }
 }
 
 priv fn footer(s: State, mut v: ui.View<Msg>) {
     v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: FOOT }, align: .Center, gap: NEAR }) { mut v =>
-        hero.text(mut v, "status", s.status(), s.theme, hero.Text { size: s.theme.font_xs, muted: true, width: .Fill })
+        ui_text(mut v, "status", s.status(), s.theme, TextSpec { size: s.theme.font_xs, muted: true, width: .Fill })
         if s.count() == 0 { return }
         if s.board == .Clips {
-            hero.button(mut v, "delete", "Delete  ⌘D", s.theme, QUIET, Msg.Forget)
-            hero.button(mut v, "pin", if s.chosen_is_pinned() { "Unpin  ⌘P" } else { "Pin  ⌘P" }, s.theme, QUIET, Msg.Pin)
-            hero.button(mut v, "copy", "Copy  ⌘C", s.theme, QUIET, Msg.Copy)
-            hero.button(mut v, "paste", "Paste  ↩", s.theme, SMALL, Msg.Open)
+            ui_button(mut v, "delete", "Delete  ⌘D", s.theme, QUIET, Msg.Forget)
+            ui_button(mut v, "pin", if s.chosen_is_pinned() { "Unpin  ⌘P" } else { "Pin  ⌘P" }, s.theme, QUIET, Msg.Pin)
+            ui_button(mut v, "copy", "Copy  ⌘C", s.theme, QUIET, Msg.Copy)
+            ui_button(mut v, "paste", "Paste  ↩", s.theme, SMALL, Msg.Open)
         } else {
-            hero.button(mut v, "copy", "Copy path  ⌘C", s.theme, QUIET, Msg.Copy)
-            hero.button(mut v, "reveal", "Show in Finder  ⌘↩", s.theme, QUIET, Msg.Reveal)
-            hero.button(mut v, "open", "Open  ↩", s.theme, SMALL, Msg.Open)
+            ui_button(mut v, "copy", "Copy path  ⌘C", s.theme, QUIET, Msg.Copy)
+            ui_button(mut v, "reveal", "Show in Finder  ⌘↩", s.theme, QUIET, Msg.Reveal)
+            ui_button(mut v, "open", "Open  ↩", s.theme, SMALL, Msg.Open)
         }
     }
 }
@@ -142,8 +142,8 @@ priv fn line(s: State, mut v: ui.View<Msg>, i: u64, title: str, note: str, icon:
         v.on_click(Msg.Choose { at: i })
         icon(mut v)
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-            hero.text(mut v, "title", title, s.theme, hero.Text { face: ui.FACE_MEDIUM })
-            hero.text(mut v, "note", note, s.theme, hero.Text { size: s.theme.font_xs, muted: true })
+            ui_text(mut v, "title", title, s.theme, TextSpec { face: ui.FACE_MEDIUM })
+            ui_text(mut v, "note", note, s.theme, TextSpec { size: s.theme.font_xs, muted: true })
         }
         end(mut v)
     }
@@ -151,19 +151,19 @@ priv fn line(s: State, mut v: ui.View<Msg>, i: u64, title: str, note: str, icon:
 
 priv fn row(s: State, mut v: ui.View<Msg>, i: u64) {
     let r = s.rows()[s.shown()[i]]
-    let small = hero.Text { size: s.theme.font_xs, muted: true }
-    line(s, mut v, i, ui.tokens.fit(r.title, 62, .Middle), ui.tokens.fit(r.note, 76, .Middle), { mut v =>
+    let small = TextSpec { size: s.theme.font_xs, muted: true }
+    line(s, mut v, i, fit_text(r.title, 62, true), fit_text(r.note, 76, true), { mut v =>
         if r.kind == .Web { symbol(mut v, .Globe, s.theme) }
         else { v.icon("icon", r.target, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} }) }
     }) { mut v =>
-        hero.text(mut v, "size", if r.kind == .File && r.changed != 0 { size_words(r.size) } else { "" }, s.theme, small)
+        ui_text(mut v, "size", if r.kind == .File && r.changed != 0 { size_words(r.size) } else { "" }, s.theme, small)
         let age = match r.kind { .App => "App", .Web => "Web", _ => if r.changed == 0 { "" } else { bloodlight.age(s.now - r.changed) } }
-        hero.text(mut v, "age", age, s.theme, hero.Text { width: .Fixed { pt: 52.0 }, align: .Right, ..small })
+        ui_text(mut v, "age", age, s.theme, TextSpec { width: .Fixed { pt: 52.0 }, align: .Right, ..small })
     }
 }
 
-priv fn symbol(mut v: ui.View<Msg>, name: hero.theme.IconName, t: hero.theme.Theme) {
-    v.row("icon", SQUARE) { mut v => hero.hero_icon(mut v, "drawing", name, 20.0, t.muted, "") }
+priv fn symbol(mut v: ui.View<Msg>, name: IconName, t: Theme) {
+    v.row("icon", SQUARE) { mut v => draw_icon(mut v, "drawing", name, 20.0, t.muted, "") }
 }
 
 /// The history on the left, and the chosen copy in full on the right.
@@ -172,14 +172,14 @@ priv fn clips(s: State, mut v: ui.View<Msg>) {
         let at = list_at(s.top, s.count())
         v.list("clips", ui.Box { w: .Fixed { pt: CLIPS_LIST }, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { clip_row(s, mut v, i) } }
         scrolls(mut v)
-        let frame = v.style(ui.Style { border: .Some(hero.ink(s.theme.border)), border_w: s.theme.border_width, corners: .Squircle, radius: s.theme.radius * 2.0, clip_children: true })
-        hero.surface(mut v, "preview", s.theme, .Secondary, ui.Box { w: .Fill, h: .Fill, gap: GAP, style: frame, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        let frame = v.style(ui.Style { bg: .Some(s.theme.surface_secondary), border: .Some(s.theme.border), border_w: s.theme.border_width, corners: .Squircle, radius: s.theme.radius * 2.0, clip_children: true })
+        v.col("preview", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: frame, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
             let p = s.preview()
             v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if !p.image.is_none() { v.image("picture", ui.Size { w: p.image_w, h: p.image_h }, p.image) }
-                else { hero.text(mut v, "text", p.text, s.theme, hero.Text { size: s.theme.font_xs, line_height: 17.0, width: .Fill }) }
+                else { ui_text(mut v, "text", p.text, s.theme, TextSpec { size: s.theme.font_xs, line_height: 17.0, width: .Fill }) }
             }
-            hero.text(mut v, "facts", p.facts, s.theme, hero.Text { size: s.theme.font_xs, muted: true, width: .Fill })
+            ui_text(mut v, "facts", p.facts, s.theme, TextSpec { size: s.theme.font_xs, muted: true, width: .Fill })
         }
     }
 }
@@ -187,20 +187,18 @@ priv fn clips(s: State, mut v: ui.View<Msg>) {
 priv fn clip_row(s: State, mut v: ui.View<Msg>, i: u64) {
     let .Some(k) = s.clip(i) else { return }
     let r = s.clips()[k]
-    line(s, mut v, i, ui.tokens.fit(r.title, 30, .Right), ui.tokens.fit(r.note, 38, .Right), { mut v => clip_icon(s.theme, r, mut v) }) { mut v =>
-        if r.pinned { hero.hero_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
+    line(s, mut v, i, fit_text(r.title, 30, false), fit_text(r.note, 38, false), { mut v => clip_icon(s.theme, r, mut v) }) { mut v =>
+        if r.pinned { draw_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
     }
 }
 
-priv fn clip_icon(t: hero.theme.Theme, r: ClipRow, mut v: ui.View<Msg>) {
+priv fn clip_icon(t: Theme, r: ClipRow, mut v: ui.View<Msg>) {
     if !r.image.is_none() {
         v.row("icon", SQUARE) { mut v => v.image("thumb", ui.Size { w: r.image_w, h: r.image_h }, r.image) }
         return
     }
     if r.look == .Color {
-        let c = bloodlight.rgba_of(r.fact)
-        let packed = c[0].to_u32() << 24 | c[1].to_u32() << 16 | c[2].to_u32() << 8 | c[3].to_u32()
-        hero.color_swatch(mut v, "icon", hero.core.PickerColor.from_linear(hero.core.rgba32(packed)), ICON, t)
+        ui_color_swatch(mut v, "icon", bloodlight.rgba_of(r.fact), r.fact, ICON, t)
         return
     }
     if r.kind == .File || (r.look == .Path && r.fact.starts_with("/")) {

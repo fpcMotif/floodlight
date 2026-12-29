@@ -12,11 +12,11 @@ pub fn load_glow(w: ui.Window) -> bool needs { Shade } {
     Shade.register(w.core.host_handle(), GLOW, GLOW_SHADER, "glow_row_fs") == GLOW
 }
 
-pub fn glow_mark(row: ui.Rect, t: hero.theme.Theme, flow: f32) -> ui.PaintRect {
+pub fn glow_mark(row: ui.Rect, t: Theme, flow: f32) -> ui.PaintRect {
     ui.PaintRect {
         at: row.inset(-GLOW_REACH), material: GLOW
         radius: t.field_radius
-        fill: hero.ink(t.accent)
+        fill: t.accent
         border_w: 1.0
         border_color: ui.Color { r: flow, g: 0.0, b: 0.0, a: 1.0 }
     }
