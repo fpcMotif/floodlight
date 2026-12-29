@@ -175,7 +175,7 @@ pub fn main() -> u8 {
         let code: u8 = 0
         scope {
             let scanner = fork { scan_on_request(p, asks, found) }
-            let seeker = fork { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { find_ahead(apps, p.index, typed, answers) } }
+            let seeker = fork { find_ahead(apps, p.index, typed, answers) }
             code = window(p, apps, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, asks, found, typed, answers)
             asks.close()
             typed.close()

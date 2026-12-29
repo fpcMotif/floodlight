@@ -79,6 +79,7 @@ pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Ro
 pub const KEYS: str = "\u{8}eariotnslcudpmhgbfywkvxzjq0123456789 ./-_"
 pub const BACKSPACE: u64 = 8
 const FIRST_SCREEN: u64 = 10
+const SEEKERS: u64 = 4
 
 pub struct Ask { pub list: u64, pub query: str, pub keys: str, pub filter: Filter, pub used: Vec<Answer> }
 
@@ -103,15 +104,19 @@ pub fn find_ahead(apps: Vec<App>, index: str, asks: std.sync.Channel<Ask>, answe
     while true {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
         let map = open_files(index)
-        for i in 0..ask.keys.len() {
-            let key = ask.keys.byte(i).to_u64()
-            if asks.len() > 0 { break }
-            let query = if key != BACKSPACE { "${ask.query}${ask.keys[i..i + 1]}" } else { ask.query[0..ask.query.floor_char_boundary(std.num.max(ask.query.len(), 1) - 1)].clone() }
-            let rows = find(apps, view_of(map), query)
-            for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
-            let shown = ask.filter.places(rows)
-            let _ = answers.try_send(Answer { list: ask.list, key, rows: move rows, shown: move shown })
-        }
+        let next = std.sync.Atomic.new(0u64)
+        std.tasks.parallel_for(SEEKERS, { _ => provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            while true {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= ask.keys.len() || asks.len() > 0 { break }
+                let key = ask.keys.byte(i).to_u64()
+                let query = if key != BACKSPACE { "${ask.query}${ask.keys[i..i + 1]}" } else { ask.query[0..ask.query.floor_char_boundary(std.num.max(ask.query.len(), 1) - 1)].clone() }
+                let rows = find(apps, view_of(map), query)
+                for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
+                let shown = ask.filter.places(rows)
+                let _ = answers.try_send(Answer { list: ask.list, key, rows: move rows, shown: move shown })
+            }
+        } })
         bloodlight.close_index(move map)
     }
 }
