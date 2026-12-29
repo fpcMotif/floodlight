@@ -82,19 +82,50 @@ pub linear struct History {
 
 // ---- records
 
-priv const CRC32C_NIBBLE: [u32; 16] = [
-    0x0000_0000, 0x105e_c76f, 0x20bd_8ede, 0x30e3_49b1,
-    0x417b_1dbc, 0x5125_dad3, 0x61c6_9362, 0x7198_540d,
-    0x82f6_3b78, 0x92a8_fc17, 0xa24b_b5a6, 0xb215_72c9,
-    0xc38d_26c4, 0xd3d3_e1ab, 0xe330_a81a, 0xf36e_6f75,
-]
+priv const CRC32C_POLY: u32 = 0x82f6_3b78u32
 
-priv fn crc32c(data: [u8]) -> u32 {
+priv fn crc32c_bit(data: [u8]) -> u32 {
     let crc: u32 = 0xffff_ffffu32
     for b in data {
         crc = crc ^ b.to_u32()
-        crc = (crc >> 4) ^ CRC32C_NIBBLE[(crc & 15).to_u64()]
-        crc = (crc >> 4) ^ CRC32C_NIBBLE[(crc & 15).to_u64()]
+        for _ in 0..8 { crc = (crc >> 1) ^ (if (crc & 1) != 0 { CRC32C_POLY } else { 0 }) }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn crc32c_tables() -> [u32; 1024] {
+    let t = [0u32; 1024]
+    for i in 0..256 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = (c >> 1) ^ (if (c & 1) != 0 { CRC32C_POLY } else { 0 }) }
+        t[i] = c
+    }
+    for i in 0..256 {
+        let c1 = (t[i] >> 8) ^ t[(t[i] & 0xff).to_u64()]
+        let c2 = (c1 >> 8) ^ t[(c1 & 0xff).to_u64()]
+        let c3 = (c2 >> 8) ^ t[(c2 & 0xff).to_u64()]
+        t[256 + i] = c1
+        t[512 + i] = c2
+        t[768 + i] = c3
+    }
+    t
+}
+
+priv fn crc32c_fast(t: [u32; 1024], data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    let i: u64 = 0
+    let n = data.len()
+    while i + 4 <= n {
+        let w = data.load_u32_le(i) ^ crc
+        crc = t[768 + (w & 0xff).to_u64()]
+            ^ t[512 + ((w >> 8) & 0xff).to_u64()]
+            ^ t[256 + ((w >> 16) & 0xff).to_u64()]
+            ^ t[(w >> 24).to_u64()]
+        i += 4
+    }
+    while i < n {
+        crc = (crc >> 8) ^ t[((crc ^ data[i].to_u32()) & 0xff).to_u64()]
+        i += 1
     }
     crc ^ 0xffff_ffffu32
 }
@@ -103,7 +134,7 @@ priv fn crc32c(data: [u8]) -> u32 {
 priv fn seal(mut r: std.bytes.Bytes, from: u64) {
     while r.len() % 8 != 0 { r.push_byte(0) }
     r.put_u32_le(from + 8, (r.len() - from).to_u32())
-    r.put_u32_le(from + 4, crc32c(r.view_range(from + 8, r.len())))
+    r.put_u32_le(from + 4, crc32c_bit(r.view_range(from + 8, r.len())))
 }
 
 /// The first `most` bytes of `s`, cut between characters.
@@ -137,10 +168,10 @@ priv fn mark(op: u8, len: u64, id: u64, pinned: u64) -> std.bytes.Bytes {
 }
 
 /// Whether a sound record starts at `at`.
-priv fn is_sound(b: [u8], at: u64) -> bool {
+priv fn is_sound(b: [u8], at: u64, t: [u32; 1024]) -> bool {
     let len = b.load_u32_le(at + 8).to_u64()
     b.load_u32_le(at) == CLIP_MAGIC && len >= HEAD && len <= std.num.min(MAX_RECORD, b.len() - at) && len % 8 == 0
-        && crc32c(b[at + 8..at + len]) == b.load_u32_le(at + 4) && part_at(b, at, 5) <= at + len
+        && crc32c_fast(t, b[at + 8..at + len]) == b.load_u32_le(at + 4) && part_at(b, at, 5) <= at + len
 }
 
 /// Where the parts of a record are.
@@ -229,9 +260,10 @@ priv fn History.remap(mut h: History) needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn History.read_records(mut h: History, to: u64) {
     let opening = h.clips.is_empty()
     let pictures: Vec<str> = []
+    let crc_t = crc32c_tables()
     let at = h.end
     while at + HEAD <= to {
-        if !is_sound(h.map.view_of(), at) { at += 8; continue }
+        if !is_sound(h.map.view_of(), at, crc_t) { at += 8; continue }
         // A tail with nothing sound after it is a write that did not finish, not damage.
         if at > h.end { h.damaged += 1 }
         let c = clip_at(h.map.view_of(), at)
