@@ -55,7 +55,7 @@ pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Ta
         true
     } catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
         fail e
     } }
     let _ = ok

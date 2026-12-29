@@ -495,7 +495,7 @@ pub fn History.tidy(mut h: History) -> bool needs { std.sys.Fs } fails { std.sys
         true
     } catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
         fail e
     } }
     let _ = ok
