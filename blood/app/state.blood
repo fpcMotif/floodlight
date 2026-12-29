@@ -174,7 +174,8 @@ pub fn State.ask(mut s: State) -> Ask {
     s.at = 0
     s.asked = true
     s.ready = [0, 0]
-    Ask { list: s.lists, query: s.query.clone(), keys: likely_keys(s.query, s.rows()), filter: s.filter, used: move used }
+    let keys = if s.board == .Clips { "${KEYS}:@#" } else { likely_keys(s.query, s.rows()) }
+    Ask { list: s.lists, query: s.query.clone(), keys, filter: s.filter, used: move used }
 }
 
 pub fn State.take_ahead(mut s: State, move a: Answer) {
