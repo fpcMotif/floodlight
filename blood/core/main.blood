@@ -44,14 +44,15 @@ pub fn write_all_at(fd: std.os.Fd, mut at: u64, data: [u8], path: str) needs { s
 }
 
 pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
-    let b = scan(root)?
+    let tree = scan_tree(root)?
+    let n = tree.entry_len.len()
     // Renamed into place, because the old file may still be mapped.
     let tmp = "$path.tmp"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreate, 0o600)?
     let ok = try {
         std.sys.Fs.truncate(fd, 0)?
-        let at: u64 = 0
-        write_all_at(fd, mut at, b.encode(), tmp)?
+        write_tree(tree, root, fd, tmp)?
+        std.sys.Fs.sync(fd, .Ordered)?
         true
     } catch { e => {
         std.sys.Fs.close_quiet(move fd)
@@ -61,7 +62,7 @@ pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Ta
     let _ = ok
     std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.rename(tmp, path)?
-    b.len()
+    n
 }
 
 fn ms(ns: u64) -> str {

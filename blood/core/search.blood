@@ -49,22 +49,23 @@ pub struct Query {
     most: i32
 }
 
-pub fn Query.parse(text: str) -> Query {
-    let q = Query { terms: [], mask: 0, any_slash: false, most: 0 }
+priv fn parse_into(text: str, move terms: Vec<Term>) -> Query {
+    terms.clear()
+    let q = Query { terms: move terms, mask: 0, any_slash: false, most: 0 }
     let at: u64 = 0
     while at < text.len() {
         while at < text.len() && text.byte(at) == ' ' { at += 1 }
         if at >= text.len() || q.terms.len() == MAX_TERMS { break }
         let start = at
         while at < text.len() && text.byte(at) != ' ' { at += 1 }
-        let bytes = std.bytes.of_str(text[start..at])
-        bytes.truncate(std.num.min(bytes.len(), MAX_TERM))
-        for i in 0..bytes.len() { bytes[i] = lower(bytes[i]) }
-        let rest: Vec<u32> = []
-        let camel: Vec<i32> = []
-        for i in 0..bytes.len() + 1 { rest.push(mask_of(bytes[i..bytes.len()])); camel.push(most_camel(bytes[i..bytes.len()])) }
-        let head_mask = if bytes.len() >= 4 { 0xffff_ffffu32 } else { (1u32 << (bytes.len() * 8).to_u32()) - 1 }
-        let slash = bytes.contains('/')
+        let len = std.num.min(at - start, MAX_TERM)
+        let bytes = std.Vec.with_capacity_u8(len)
+        for i in 0..len { bytes.push(lower(text.byte(start + i))) }
+        let rest: Vec<u32> = std.Vec.with_capacity(len + 1)
+        let camel: Vec<i32> = std.Vec.with_capacity(len + 1)
+        for i in 0..len + 1 { rest.push(mask_of(bytes[i..len])); camel.push(most_camel(bytes[i..len])) }
+        let head_mask = if len >= 4 { 0xffff_ffffu32 } else { (1u32 << (len * 8).to_u32()) - 1 }
+        let slash = std.bytes.find_byte(bytes, 0, len, '/') < len
         let least = (std.bytes.rfind_byte(bytes, '/') ?? 0) + 1
         let ideal = if slash { score(bytes, bytes, least) ?? 0 } else { (score(bytes, bytes, 0) ?? 0) - EXACT_NAME }
         let most = ideal + camel[0]
@@ -75,6 +76,8 @@ pub fn Query.parse(text: str) -> Query {
     }
     q
 }
+
+pub fn Query.parse(text: str) -> Query { parse_into(text, []) }
 
 priv fn most_camel(word: [u8]) -> i32 {
     let total: i32 = 0
@@ -269,6 +272,14 @@ priv fn each(column: [u8], keep: u32, want: u32, from: u64, to: u64, f: |u64| ->
     }
 }
 
+priv fn run_step_single(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want: u32, folders: bool, limit: i32, mut w: Work) {
+    w.worst = w.best[w.best.len() - 1]
+    if w.worst.score > limit { return }
+    w.limit = limit
+    let end = column.len() / 4
+    each(column, keep, want, 0, end, { i => if folders { w.folder(v, q, i) } else { w.offer(v, q, i, begins) } })
+}
+
 priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want: u32, folders: bool, limit: i32, workers: u64, mut all: Vec<Hit>) needs { std.tasks.Tasks } {
     let worst = all[all.len() - 1]
     if worst.score > limit { return }
@@ -301,15 +312,67 @@ priv fn run_step(v: View, q: Query, begins: [u8], column: [u8], keep: u32, want:
 pub fn search_with(v: View, text: str, k: u64, workers: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let q = Query.parse(text)
     if q.terms.is_empty() || k == 0 { return [] }
+    let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
+    if workers <= 1 {
+        let w = Work { best: std.Vec.filled(k, NOTHING), worst: NOTHING, limit: std.i32.MAX, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
+        if !q.any_slash {
+            for t in q.terms { run_step_single(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, mut w) }
+            run_step_single(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, mut w)
+        }
+        run_step_single(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, mut w)
+        let all = move w.best
+        all.retain({ h => h != NOTHING })
+        return all
+    }
     let all = std.Vec.filled(k, NOTHING)
     if !q.any_slash {
         for t in q.terms { run_step(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, workers, mut all) }
         run_step(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, workers, mut all)
     }
-    run_step(v, q, [], v.run_paths, q.mask, q.mask, true, if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }, workers, mut all)
+    run_step(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, workers, mut all)
     all.retain({ h => h != NOTHING })
     all
 }
+
+pub struct Searcher {
+    priv w: Work
+    priv terms: Vec<Term>
+}
+
+pub fn Searcher.new(k: u64) -> Searcher {
+    let levels: Vec<Level> = std.Vec.with_capacity(16)
+    levels.push(Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] })
+    Searcher {
+        w: Work { best: std.Vec.with_capacity(k), worst: NOTHING, limit: std.i32.MAX, path: std.bytes.Bytes.with_capacity(256), levels, todo: std.Vec.with_capacity(16), via: [NEVER; 8], bounds: [0; 8] }
+        terms: std.Vec.with_capacity(MAX_TERMS)
+    }
+}
+
+pub fn Searcher.run(mut s: Searcher, v: View, text: str, k: u64) {
+    let q = parse_into(text, std.mem.take(mut s.terms))
+    s.w.best.clear()
+    if !q.terms.is_empty() && k > 0 {
+        for _ in 0..k { s.w.best.push(NOTHING) }
+        s.w.worst = NOTHING
+        s.w.limit = std.i32.MAX
+        s.w.path.clear()
+        s.w.levels.truncate(1)
+        s.w.levels[0] = Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }
+        s.w.todo.clear()
+        s.w.via = [NEVER; 8]
+        s.w.bounds = [0; 8]
+        let path_limit = if q.any_slash { std.i32.MAX } else { q.most + EXACT_NAME * q.terms.len().to_i32() - PATH_ONLY }
+        if !q.any_slash {
+            for t in q.terms { run_step_single(v, q, t.text, v.heads, t.head_mask, t.head, false, std.i32.MAX, mut s.w) }
+            run_step_single(v, q, [], v.name_mask, q.mask, q.mask, false, q.most, mut s.w)
+        }
+        run_step_single(v, q, [], v.run_paths, q.mask, q.mask, true, path_limit, mut s.w)
+        s.w.best.retain({ h => h != NOTHING })
+    }
+    s.terms = move q.terms
+}
+
+pub fn Searcher.hits(s: Searcher) -> [Hit] { s.w.best }
 
 pub fn search(v: View, text: str, k: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
     let workers = if v.count < PARALLEL_FROM { 1 } else { std.num.min(std.tasks.Tasks.width(), MAX_WORKERS) }

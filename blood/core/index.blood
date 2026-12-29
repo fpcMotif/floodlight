@@ -163,6 +163,20 @@ pub fn Builder.new(root: str) -> Builder {
     Builder { root: std.bytes.of_str(root), path_mask: [], name_mask: [], parent: [], name_off: [], name_len: [], flags: [], depth: [], names: [] }
 }
 
+pub fn Builder.with_capacity(root: str, entries: u64, name_bytes: u64) -> Builder {
+    Builder {
+        root: std.bytes.of_str(root)
+        path_mask: std.Vec.with_capacity_u8(entries * 4)
+        name_mask: std.Vec.with_capacity_u8(entries * 4)
+        parent: std.Vec.with_capacity_u8(entries * 4)
+        name_off: std.Vec.with_capacity_u8(entries * 4)
+        name_len: std.Vec.with_capacity_u8(entries * 2)
+        flags: std.Vec.with_capacity_u8(entries)
+        depth: std.Vec.with_capacity_u8(entries)
+        names: std.Vec.with_capacity_u8(name_bytes)
+    }
+}
+
 pub fn Builder.len(b: Builder) -> u64 { b.depth.len() }
 
 /// Adds one entry and returns its id. A folder has to be added before what it holds.
@@ -184,6 +198,8 @@ pub fn Builder.add(mut b: Builder, parent: u32, name: [u8], dir: bool) -> u32 fa
     id.to_u32()
 }
 
+priv fn align_up(n: u64) -> u64 { (n + ALIGN - 1) / ALIGN * ALIGN }
+
 priv fn pad(mut out: Vec<u8>) { while out.len() % ALIGN != 0 { out.push(0) } }
 
 priv fn put_section(mut out: Vec<u8>, header_at: u64, column: [u8]) {
@@ -192,9 +208,56 @@ priv fn put_section(mut out: Vec<u8>, header_at: u64, column: [u8]) {
     out.push_bytes(column)
 }
 
-priv fn or_last(mut column: Vec<u8>, bits: u32) {
-    let at = column.len() - 4
-    column.put_u32_le(at, std.bytes.load_u32_le(column, at) | bits)
+priv struct Extras {
+    runs: u64
+    heads: Vec<u8>
+    humps: Vec<u8>
+    starts: Vec<u8>
+    names: Vec<u8>
+    paths: Vec<u8>
+}
+
+priv fn build_extras_from_builder(b: Builder) -> Extras {
+    let n = b.len()
+    let runs: u64 = 0
+    let prev_parent: u32 = NO_PARENT
+    for id in 0..n {
+        let parent = std.bytes.load_u32_le(b.parent, id * 4)
+        if id == 0 || parent != prev_parent { runs += 1; prev_parent = parent }
+    }
+    let heads = std.Vec.with_capacity_u8(n * 4)
+    let humps = std.Vec.zeroed_u8((n + 7) / 8)
+    let starts = std.Vec.with_capacity_u8(runs * 4)
+    let names = std.Vec.with_capacity_u8(runs * 4)
+    let paths = std.Vec.with_capacity_u8(runs * 4)
+    let cur_names: u32 = 0
+    let cur_paths: u32 = 0
+    prev_parent = NO_PARENT
+    for id in 0..n {
+        let parent = std.bytes.load_u32_le(b.parent, id * 4)
+        if id == 0 || parent != prev_parent {
+            if id > 0 {
+                names.push_u32_le(cur_names)
+                paths.push_u32_le(cur_paths)
+            }
+            starts.push_u32_le(id.to_u32())
+            cur_names = 0
+            cur_paths = 0
+            prev_parent = parent
+        }
+        cur_names = cur_names | std.bytes.load_u32_le(b.name_mask, id * 4)
+        cur_paths = cur_paths | std.bytes.load_u32_le(b.path_mask, id * 4)
+        let at = std.bytes.load_u32_le(b.name_off, id * 4).to_u64()
+        let len = std.bytes.load_u16_le(b.name_len, id * 2).to_u64()
+        let name = b.names.view_range(at, at + len)
+        heads.push_u32_le(head_of(name))
+        if has_hump(name) { humps[id / 8] = humps[id / 8] | (1u8 << (id % 8).to_u8()) }
+    }
+    if n > 0 {
+        names.push_u32_le(cur_names)
+        paths.push_u32_le(cur_paths)
+    }
+    Extras { runs, heads, humps, starts, names, paths }
 }
 
 /// Adds Bloodlight's columns to an index file that has none.
@@ -205,22 +268,47 @@ pub fn add_extras(mut out: Vec<u8>) fails { BadIndex } {
     let (heads, humps, starts, names, paths): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [], [])
     {
         let v = plain_view(out)?
-        humps.resize_u8((v.count + 7) / 8, 0)
+        let runs: u64 = 0
+        let prev_parent: u32 = NO_PARENT
         for id in 0..v.count {
             let parent = v.parent_of(id)
             if parent != NO_PARENT && parent.to_u64() >= id { fail BadIndex.Corrupt }
-            if id == 0 || parent != v.parent_of(id - 1) {
+            if id == 0 || parent != prev_parent { runs += 1; prev_parent = parent }
+        }
+        heads = std.Vec.with_capacity_u8(v.count * 4)
+        humps = std.Vec.zeroed_u8((v.count + 7) / 8)
+        starts = std.Vec.with_capacity_u8(runs * 4)
+        names = std.Vec.with_capacity_u8(runs * 4)
+        paths = std.Vec.with_capacity_u8(runs * 4)
+        let cur_names: u32 = 0
+        let cur_paths: u32 = 0
+        prev_parent = NO_PARENT
+        for id in 0..v.count {
+            let parent = v.parent_of(id)
+            if id == 0 || parent != prev_parent {
+                if id > 0 {
+                    names.push_u32_le(cur_names)
+                    paths.push_u32_le(cur_paths)
+                }
                 starts.push_u32_le(id.to_u32())
-                names.push_u32_le(0)
-                paths.push_u32_le(0)
+                cur_names = 0
+                cur_paths = 0
+                prev_parent = parent
             }
-            or_last(mut names, v.name_mask_of(id))
-            or_last(mut paths, std.bytes.load_u32_le(v.path_mask, id * 4))
+            cur_names = cur_names | v.name_mask_of(id)
+            cur_paths = cur_paths | std.bytes.load_u32_le(v.path_mask, id * 4)
             let name = v.name(id)
             heads.push_u32_le(head_of(name))
             if has_hump(name) { humps[id / 8] = humps[id / 8] | (1u8 << (id % 8).to_u8()) }
         }
+        if v.count > 0 {
+            names.push_u32_le(cur_names)
+            paths.push_u32_le(cur_paths)
+        }
     }
+    let epos = total + EXTRAS_HEADER
+    for len in [heads.len(), humps.len(), starts.len(), names.len(), paths.len()] { epos = align_up(epos) + len }
+    out.reserve(epos - out.len())
     out.push_u64_le(EXTRAS_VERSION_1)
     out.push_u64_le(starts.len() / 4)
     out.resize_u8(total + EXTRAS_HEADER, 0)
@@ -230,16 +318,26 @@ pub fn add_extras(mut out: Vec<u8>) fails { BadIndex } {
 
 /// The whole index file.
 pub fn Builder.encode(b: Builder) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let ex = build_extras_from_builder(b)
+    let base_cols = [b.path_mask.view_of(), b.name_mask.view_of(), b.parent.view_of(), b.name_off.view_of(), b.name_len.view_of(), b.flags.view_of(), b.depth.view_of(), b.names.view_of(), b.root.view_of()]
+    let ex_cols = [ex.heads.view_of(), ex.humps.view_of(), ex.starts.view_of(), ex.names.view_of(), ex.paths.view_of()]
+    let pos = HEADER
+    for col in base_cols { pos = align_up(pos) + col.len() }
+    let total = align_up(pos)
+    let epos = total + EXTRAS_HEADER
+    for col in ex_cols { epos = align_up(epos) + col.len() }
+    let out = std.Vec.with_capacity_u8(epos)
     out.push_u64_le(FLIX_VERSION_2)
     out.push_u32_le(b.len().to_u32())
     out.push_u32_le(b.root.len().to_u32())
     out.push_u64_le(b.names.len())
     out.resize_u8(HEADER, 0)
-    let columns = [b.path_mask.view_of(), b.name_mask.view_of(), b.parent.view_of(), b.name_off.view_of(), b.name_len.view_of(), b.flags.view_of(), b.depth.view_of(), b.names.view_of(), b.root.view_of()]
-    for i in 0..columns.len() { put_section(mut out, 24 + 8 * i, columns[i]) }
+    for i in 0..base_cols.len() { put_section(mut out, 24 + 8 * i, base_cols[i]) }
     pad(mut out)
     out.put_u64_le(96, out.len())
-    add_extras(mut out) catch { _ => {} }
+    out.push_u64_le(EXTRAS_VERSION_1)
+    out.push_u64_le(ex.runs)
+    out.resize_u8(total + EXTRAS_HEADER, 0)
+    for i in 0..ex_cols.len() { put_section(mut out, total + 16 + 8 * i, ex_cols[i]) }
     out
 }
