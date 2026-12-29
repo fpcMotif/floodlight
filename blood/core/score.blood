@@ -53,44 +53,24 @@ priv fn forward(text: [u8], len: u64, word: [u8], from: u64, done: u64) -> (u64,
     (j, end)
 }
 
-fn window_of(name: [u8], len: u64, word: [u8]) -> Option<(u64, u64)> {
-    if word.len() > len { return .None }
-    let raw = std.simd.u8x64.load(name, 0)
-    let low = raw | std.simd.boolx64.select_u8((raw >= 'A') & (raw <= 'Z'), 32, 0)
-    let hits: [u64; 64] = [0; 64]
-    let all = std.u64.MAX >> (64 - len)
-    let left = all
-    let j = word.len()
-    while j > 0 {
-        j -= 1
-        hits[j] = (low == word[j]).bitmask()
-        let found = hits[j] & left
-        if found == 0 { return .None }
-        left = (std.u64.MAX >> found.leading_zeros()) >> 1
-    }
-    let last: u64 = 0
-    for i in 0..word.len() {
-        last = (hits[i] & all).trailing_zeros()
-        all = (std.u64.MAX - 1) << last
-    }
-    left = std.u64.MAX >> (63 - last)
-    let first: u64 = 0
-    j = word.len()
-    while j > 0 {
-        j -= 1
-        first = (hits[j] & left).leading_zeros()
-        left = (std.u64.MAX >> first) >> 1
-    }
-    .Some((63 - first, last + 1))
-}
-
 fn start_of(hay: [u8], needle: [u8], end: u64, longest: u64) -> u64 {
-    let start = end
+    let at = end
     let j = needle.len()
+    let start = end
     while j > 0 {
-        if end - start == longest { return end }
-        start -= 1
-        if lower(hay[start]) == needle[j - 1] { j -= 1 }
+        if end - at >= longest { return end }
+        let from = at - std.num.min(at, 32)
+        let low = std.simd.u8x32.load_tail(hay, from, 0).to_ascii_lower()
+        let behind = 0xffff_ffffu32 >> (32 - (at - from)).to_u32()
+        while j > 0 {
+            let hits = (low == needle[j - 1]).bitmask() & behind
+            if hits == 0 { break }
+            let last = 31 - hits.leading_zeros()
+            behind = (1u32 << last) - 1
+            start = from + last.to_u64()
+            j -= 1
+        }
+        at = from
     }
     start
 }
