@@ -168,10 +168,10 @@ priv fn clip_at(b: [u8], at: u64) -> Clip {
 /// Opens the history in `folder`, which is made when it is not there. Nothing that cannot be read
 /// is thrown away: a file with no sound record in it is put aside under another name.
 pub fn History.open(folder: str, limits: ClipLimits, now: u64) -> History needs { std.sys.Fs } fails { std.sys.IoError, BadHistory } {
-    let path = std.path.join(folder, "history.clips")
-    let picture_folder = std.path.join(folder, "pictures")
+    let path = join_path(folder, "history.clips")
+    let picture_folder = join_path(folder, "pictures")
     std.sys.Fs.make_dir_all(picture_folder)?
-    let lock = open_private(std.path.join(folder, "history.lock"))?
+    let lock = open_private(join_path(folder, "history.lock"))?
     let h = History { path, picture_folder, lock, file: std.os.from_raw(-1), map: std.ReadMap.empty(), limits }
     errdefer (move h).close()
     std.sys.Fs.lock(h.lock, .ExclusiveNonBlocking) catch { _ => fail BadHistory.InUse }
@@ -194,7 +194,7 @@ pub fn History.open(folder: str, limits: ClipLimits, now: u64) -> History needs 
         let known: Vec<str> = []
         for c in h.clips { if c.kind == .Image { let _ = push_unique(mut known, "${h.fact(c)}.png") } }
         for e in std.sys.Fs.list(h.picture_folder) ?? [] {
-            if !known.contains(e.name) { std.sys.Fs.remove(std.path.join(h.picture_folder, e.name)) catch { _ => {} } }
+            if !known.contains(e.name) { std.sys.Fs.remove(join_path(h.picture_folder, e.name)) catch { _ => {} } }
         }
     }
     h
@@ -297,11 +297,11 @@ pub fn History.thumb(h: History, c: Clip) -> [u8] { h.part(c, 4) }
 pub fn History.thumb_size(h: History, c: Clip) -> (u64, u64) { (h.map.read_le(c.at + 66, 1), h.map.read_le(c.at + 67, 1)) }
 
 /// Where a picture named `name` is kept.
-pub fn History.picture_path(h: History, name: str) -> str { std.path.join(h.picture_folder, "$name.png") }
+pub fn History.picture_path(h: History, name: str) -> str { join_path(h.picture_folder, "$name.png") }
 
 /// Places in `clips` that match `query`, pinned ones first by when they were pinned, then newest first.
 pub fn History.list(h: History, query: str, kind: Option<ClipKind>) -> Vec<u32> {
-    let low = query.trim().ascii_lower_str()
+    let low = lower_ascii(query.trim())
     let need = mask_of(low)
     // How many copies the list shows with nothing typed, and with something typed.
     let most = if low.is_empty() { 1000 } else { 200 }
@@ -445,23 +445,30 @@ pub fn History.tidy(mut h: History) -> bool needs { std.sys.Fs } fails { std.sys
     // In the order of ids, which a pin relies on.
     let moved = h.clips.clone()
     sort_clips(mut moved, false)
-    let at: u64 = 0
-    let out = std.sys.AtomicFile.create(h.path, 0o600)?
-    try {
+    let tmp = "${h.path}.tmp"
+    let fd = open_private(tmp)?
+    let ok = try {
+        std.sys.Fs.truncate(fd, 0)?
+        let at: u64 = 0
         for c in mut moved {
             let b = h.record(c)
-            out.write_all(b)?
-            c.at = at
-            at += b.len()
+            let start = at
+            write_all_at(fd, mut at, b, tmp)?
+            c.at = start
         }
         let pins = std.bytes.Bytes.new()
         for c in h.clips { if c.pinned != 0 { pins.push_bytes(mark(OP_PIN, HEAD, c.id, c.pinned).view_of()) } }
-        out.write_all(pins.view_of())?
+        write_all_at(fd, mut at, pins.view_of(), tmp)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
     } catch { e => {
-        (move out).abort()
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
         fail e
     } }
-    (move out).commit_durable(.Ordered)?
+    let _ = ok
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.rename(tmp, h.path)?
     h.reopen()?
     h.end = h.map.len()
     moved.reverse()

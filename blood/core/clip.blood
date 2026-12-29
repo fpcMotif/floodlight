@@ -193,7 +193,7 @@ pub fn site_of(text: str) -> Option<str> {
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA`, as lowercase `#rrggbb` or `#rrggbbaa`.
 priv fn color_of(text: str) -> Option<str> {
     if !text.starts_with("#") || !std.slice.all(std.bytes.of_str(text)[1..], { c => std.enc.hex_nibble(c) is .Some(_) }) { return .None }
-    let low = text.ascii_lower_str()
+    let low = lower_ascii(text)
     match low.len() {
         4 => .Some("#${low[1..2]}${low[1..2]}${low[2..3]}${low[2..3]}${low[3..4]}${low[3..4]}")
         7 | 9 => .Some(move low)

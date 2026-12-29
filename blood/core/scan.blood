@@ -41,7 +41,7 @@ pub fn scan(root: str) -> Builder needs { std.sys.Fs, std.tasks.Tasks } fails { 
                 if listings[first + f][i].1 != UNREAD { continue }
                 let folder = listings.len() + next.len()
                 if folder >= UNREAD.to_u64() { fail BadIndex.TooLarge }
-                next.push(std.path.join(level[f], listings[first + f][i].0))
+                next.push(join_path(level[f], listings[first + f][i].0))
                 listings[first + f][i].1 = folder.to_u32()
             }
         }

@@ -22,15 +22,45 @@ pub fn open_index(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys
 /// The file was only read, so a failed unmap loses nothing.
 pub fn close_index(move map: std.ReadMap) { try { std.ReadMap.close(move map)? } catch { _ => {} } }
 
+pub fn join_path(a: str, b: str) -> str {
+    if a.is_empty() || b.starts_with("/") { return b.clone() }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn write_all_at(fd: std.os.Fd, mut at: u64, data: [u8], path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = std.sys.Fs.write_at(fd, at, data[off..data.len()])?
+        if n == 0 { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 5 } } }
+        off += n
+        at += n
+    }
+}
+
 pub fn write_index(root: str, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadIndex, std.sys.IoError } {
     let b = scan(root)?
     // Renamed into place, because the old file may still be mapped.
-    let file = std.sys.AtomicFile.create(path, 0o600)?
-    try { file.write_all(b.encode())? } catch { e => {
-        (move file).abort()
+    let tmp = "$path.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreate, 0o600)?
+    let ok = try {
+        std.sys.Fs.truncate(fd, 0)?
+        let at: u64 = 0
+        write_all_at(fd, mut at, b.encode(), tmp)?
+        true
+    } catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
         fail e
     } }
-    (move file).commit()?
+    let _ = ok
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.rename(tmp, path)?
     b.len()
 }
 

@@ -36,7 +36,7 @@ pub fn find_apps(folders: [str]) -> Vec<App> needs { std.sys.Fs } {
         for e in entries {
             if !e.name.ends_with(".app") || e.name.starts_with(".") { continue }
             let name = e.name[0..e.name.len() - 4].clone()
-            out.push(App { name: move name, folder: folder.clone(), path: std.path.join(folder, e.name) })
+            out.push(App { name: move name, folder: folder.clone(), path: bloodlight.join_path(folder, e.name) })
         }
     }
     out
@@ -50,7 +50,7 @@ pub fn find(apps: Vec<App>, files: Option<bloodlight.View>, text: str) -> Vec<Ro
 pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, workers: u64) -> Vec<Row> needs { std.tasks.Tasks } {
     let words = text.trim()
     if words.is_empty() { return [] }
-    let low = words.ascii_lower_str()
+    let low = bloodlight.lower_ascii(words)
     let terms = bloodlight.Query.parse(words).terms
     let rows: Vec<Row> = []
     for a in apps {
@@ -69,7 +69,7 @@ pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, work
             // Apps are listed above, and nobody looks for what is inside one.
             if path.ends_with(".app") || path.contains(".app/") { continue }
             let title = std.text.from_utf8_lossy(v.name(id))
-            rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: std.path.join(v.root_text(), path), note: move path, score: hit.score })
+            rows.push(Row { kind: if v.is_dir(id) { .Folder } else { .File }, title: move title, target: bloodlight.join_path(v.root_text(), path), note: move path, score: hit.score })
         }
     }
     for i in 1..rows.len() {
@@ -111,12 +111,12 @@ pub fn Ask.text(ask: Ask, i: u64) -> str {
 }
 
 pub fn likely_keys(query: str, rows: [Row]) -> str {
-    let words = query.ascii_lower_str()
+    let words = bloodlight.lower_ascii(query)
     let from = match std.bytes.rfind_byte(words, ' ') { .Some(i) => i + 1, .None => 0 }
     let last = words[from..words.len()]
     let counts = [0i64; 256]
     for r in rows {
-        let title = r.title.ascii_lower_str()
+        let title = bloodlight.lower_ascii(r.title)
         let next = std.bytes.find(title, 0, title.len(), last) + last.len()
         if next < title.len() { counts[title.byte(next).to_u64()] -= 1 }
     }

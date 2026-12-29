@@ -71,8 +71,7 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
 priv fn dispatch_msg(mut session: ui.Session<Msg>, mut s: State, move msg: Msg) {
     let sink = session.take_cmds()
     update(mut s, move msg, mut sink)
-    session.queue_cmds(move sink)
-    let _ = session.next_send(0)
+    ui.dispatch_commit(mut session.scene, move sink)
 }
 
 priv fn flush_ime(mut w: ui.Window) needs { ui.WindowHost } {
@@ -124,9 +123,9 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
         let _ = w.set_glass(window_glass(CORNER))
         if !w.register_hotkey(HOTKEY, SPACE_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-Space" }
         if !w.register_hotkey(CLIPS_HOTKEY, C_KEY, ui.Mods { ctrl: true, opt: true }) { s.problem = "Another app already uses Control-Option-C" }
-        dispatch_msg(mut session, mut s, Msg.Type)
     }
     session.invalidate()
+    let need_focus = !posed
     let host_vis = !on_macos
     let pending_reveal = on_macos
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -162,6 +161,10 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             session.dirty = false
             present_panel(mut w, mut session, kind, s.visible, mut pending_reveal, mut host_vis)
             if session.quit() { break }
+            if need_focus {
+                need_focus = false
+                dispatch_msg(mut session, mut s, Msg.Type)
+            }
         } else if w.needs_active_disarm(session.scene.wants_frame_now()) {
             present_panel(mut w, mut session, ui.engine.FrameKind.Idle, s.visible, mut pending_reveal, mut host_vis)
         }
@@ -300,12 +303,12 @@ priv fn entries_in(map: std.ReadMap) -> u64 { match view_of(map) { .Some(v) => v
 pub fn main() -> u8 {
     provide { std.sys.Host, MacSys, Mac.Live, Shade, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
         let .Some(home) = std.sys.home_dir() else { std.sys.Stdio.eprintln("bloodlight: no home folder"); return 1 }
-        let folder = std.path.join(home, "Library/Application Support/Bloodlight")
+        let folder = bloodlight.join_path(home, "Library/Application Support/Bloodlight")
         let p = Places {
             root: home.clone(),
-            index: std.path.join(folder, "names.flix"),
-            clips: std.path.join(folder, "clipboard"),
-            app_folders: ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", std.path.join(home, "Applications")],
+            index: bloodlight.join_path(folder, "names.flix"),
+            clips: bloodlight.join_path(folder, "clipboard"),
+            app_folders: ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", bloodlight.join_path(home, "Applications")],
         }
         let args = std.os.args()
         // For `--headless-render`: one search over an index file, or over a folder of clipboard history.
