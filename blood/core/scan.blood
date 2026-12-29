@@ -132,8 +132,33 @@ pub fn scan_tree(root: str) -> FlatTree needs { std.sys.Fs, std.tasks.Tasks } fa
         let at: u64 = 0
         while at < next_n {
             let end = std.num.min(at + WAVE, next_n)
-            let ids = std.Vec.from_fn(end - at) { k => at + k }
-            let found = std.tasks.par_map_dynamic(ids, BATCH, { idx => list_folder_at(next, idx) })
+            let count = end - at
+            let nw = std.num.min(8, (count + BATCH - 1) / BATCH)
+            let found = std.Vec.with_capacity<FolderOut>(count)
+            for _ in 0..count { found.push(FolderOut { names: [], meta: [] }) }
+            if nw <= 1 {
+                for k in 0..count { found[k] = list_folder_at(next, at + k) }
+            } else {
+                let cursor = std.sync.Atomic.new(0u64)
+                let mu = std.sync.Mutex.new(move found)
+                std.tasks.parallel_for(nw, { _ =>
+                    while true {
+                        let start = cursor.fetch_add(BATCH, .Relaxed)
+                        if start >= count { break }
+                        let stop = std.num.min(start + BATCH, count)
+                        let batch = std.Vec.with_capacity<FolderOut>(stop - start)
+                        for k in start..stop { batch.push(list_folder_at(next, at + k)) }
+                        mu.with({ mut dst =>
+                            let bi: u64 = 0
+                            for item in move batch {
+                                dst[start + bi] = move item
+                                bi += 1
+                            }
+                        })
+                    }
+                })
+                found = std.sync.Mutex.into_inner(move mu)
+            }
             tree.append_wave(found)?
             at = end
         }
@@ -184,7 +209,6 @@ priv fn StreamOut.flush(mut s: StreamOut, fd: std.os.Fd, path: str) needs { std.
     }
 }
 
-@inline(always)
 priv fn StreamOut.ensure(mut s: StreamOut, fd: std.os.Fd, path: str, need: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.buf.len() + need > STREAM_CAP { s.flush(fd, path)? }
 }
@@ -202,21 +226,18 @@ priv fn StreamOut.bytes(mut s: StreamOut, fd: std.os.Fd, path: str, data: [u8]) 
     s.written += data.len()
 }
 
-@inline(always)
 priv fn StreamOut.u8(mut s: StreamOut, fd: std.os.Fd, path: str, v: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.ensure(fd, path, 1)?
     s.buf.push(v)
     s.written += 1
 }
 
-@inline(always)
 priv fn StreamOut.u16(mut s: StreamOut, fd: std.os.Fd, path: str, v: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.ensure(fd, path, 2)?
     s.buf.push_u16_le(v)
     s.written += 2
 }
 
-@inline(always)
 priv fn StreamOut.u32(mut s: StreamOut, fd: std.os.Fd, path: str, v: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.ensure(fd, path, 4)?
     s.buf.push_u32_le(v)
@@ -263,16 +284,11 @@ priv fn emit_col(tree: FlatTree, folder: u64, parent: u32, parent_mask: u32, par
     let off = tree.folder_name_off[folder].to_u64()
     let depth = parent_depth.saturating_add(1)
     if count > 0 {
-        if col == COL_PATH_MASK {
+        if col == COL_PATH_MASK || col == COL_NAME_MASK {
+            let extra = if col == COL_PATH_MASK { parent_mask } else { 0u32 }
             for i in e_from..e_to {
                 let len = tree.entry_len[i].to_u64()
-                s.u32(fd, path, mask_of(tree.names.view_range(off, off + len)) | parent_mask)?
-                off += len
-            }
-        } else if col == COL_NAME_MASK {
-            for i in e_from..e_to {
-                let len = tree.entry_len[i].to_u64()
-                s.u32(fd, path, mask_of(tree.names.view_range(off, off + len)))?
+                s.u32(fd, path, mask_of(tree.names.view_range(off, off + len)) | extra)?
                 off += len
             }
         } else if col == COL_PARENT {
@@ -312,19 +328,11 @@ priv fn emit_col(tree: FlatTree, folder: u64, parent: u32, parent_mask: u32, par
             }
         } else if col == COL_RUN_START {
             s.u32(fd, path, first.to_u32())?
-        } else if col == COL_RUN_NAMES {
-            let m: u32 = 0
+        } else if col == COL_RUN_NAMES || col == COL_RUN_PATHS {
+            let m = if col == COL_RUN_PATHS { parent_mask } else { 0u32 }
             for i in e_from..e_to {
                 let len = tree.entry_len[i].to_u64()
                 m = m | mask_of(tree.names.view_range(off, off + len))
-                off += len
-            }
-            s.u32(fd, path, m)?
-        } else if col == COL_RUN_PATHS {
-            let m: u32 = 0
-            for i in e_from..e_to {
-                let len = tree.entry_len[i].to_u64()
-                m = m | mask_of(tree.names.view_range(off, off + len)) | parent_mask
                 off += len
             }
             s.u32(fd, path, m)?

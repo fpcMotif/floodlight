@@ -636,7 +636,6 @@ priv fn each(column: [u8], keep: u32, want: u32, from: u64, to: u64, f: |u64| ->
     let off = from * 4
     while off < end_b {
         let bits: u32 = 0
-        let step: u64 = 128
         while off + 128 <= end_b {
             let a = (std.simd.u32x8.load(col, off) & k) == w
             let b = (std.simd.u32x8.load(col, off + 32) & k) == w
@@ -649,22 +648,15 @@ priv fn each(column: [u8], keep: u32, want: u32, from: u64, to: u64, f: |u64| ->
             off += 128
         }
         if bits == 0 && off < end_b {
-            while off + 32 <= end_b {
-                let a = (std.simd.u32x8.load(col, off) & k) == w
-                if a.any() { bits = a.bitmask(); step = 32; break }
-                off += 32
-            }
-            if bits == 0 && off < end_b {
-                let rem = (end_b - off) >> 2
-                for j in 0..rem { if std.bytes.load_u32_le(col, off + j * 4) & keep == want { bits = bits | (1u32 << j.to_u32()) } }
-            }
+            let rem = (end_b - off) >> 2
+            for j in 0..rem { if std.bytes.load_u32_le(col, off + j * 4) & keep == want { bits = bits | (1u32 << j.to_u32()) } }
         }
         let base = off >> 2
         while bits != 0 {
             f(base + bits.trailing_zeros().to_u64())
             bits = bits & (bits - 1)
         }
-        off += step
+        off += 128
     }
 }
 
@@ -679,7 +671,6 @@ priv fn each_any3(column: [u8], r0: u32, r1: u32, r2: u32, from: u64, to: u64, f
     let off = from * 4
     while off < end_b {
         let bits: u32 = 0
-        let step: u64 = 128
         while off + 128 <= end_b {
             let xa = std.simd.u32x8.load(col, off)
             let xb = std.simd.u32x8.load(col, off + 32)
@@ -696,18 +687,10 @@ priv fn each_any3(column: [u8], r0: u32, r1: u32, r2: u32, from: u64, to: u64, f
             off += 128
         }
         if bits == 0 && off < end_b {
-            while off + 32 <= end_b {
-                let xa = std.simd.u32x8.load(col, off)
-                let a = ((xa & v0) == v0) | ((xa & v1) == v1) | ((xa & v2) == v2)
-                if a.any() { bits = a.bitmask(); step = 32; break }
-                off += 32
-            }
-            if bits == 0 && off < end_b {
-                let rem = (end_b - off) >> 2
-                for j in 0..rem {
-                    let x = std.bytes.load_u32_le(col, off + j * 4)
-                    if (x & r0) == r0 || (x & r1) == r1 || (x & r2) == r2 { bits = bits | (1u32 << j.to_u32()) }
-                }
+            let rem = (end_b - off) >> 2
+            for j in 0..rem {
+                let x = std.bytes.load_u32_le(col, off + j * 4)
+                if (x & r0) == r0 || (x & r1) == r1 || (x & r2) == r2 { bits = bits | (1u32 << j.to_u32()) }
             }
         }
         let base = off >> 2
@@ -715,7 +698,7 @@ priv fn each_any3(column: [u8], r0: u32, r1: u32, r2: u32, from: u64, to: u64, f
             f(base + bits.trailing_zeros().to_u64())
             bits = bits & (bits - 1)
         }
-        off += step
+        off += 128
     }
 }
 
@@ -912,15 +895,25 @@ priv fn any_match(column: [u8], want: u32) -> bool {
         if (a | b | c | d).any() { return true }
         off += 128
     }
-    while off + 32 <= end_b {
-        if ((std.simd.u32x8.load(col, off) & w) == w).any() { return true }
-        off += 32
-    }
     while off < end_b {
         if (std.bytes.load_u32_le(col, off) & want) == want { return true }
         off += 4
     }
     false
+}
+
+@overflow(wrap)
+priv fn Work.score_path_term(mut w: Work, v: View, q: Query, p: u32, mi: u64, name: [u8], text: [u8], most: i32) -> i32 {
+    let mt = q.terms[mi]
+    let level = w.enter(v, q, p + 1)
+    let reach = level.reach[mi]
+    if reach < mt.least { return NEVER }
+    if reach == mt.text.len() { return w.whole_score(mt.text, mi, level.end) - PATH_ONLY }
+    let (done, end) = forward(text, name.len(), mt.text, 0, reach)
+    if done < mt.text.len() { return NEVER }
+    w.path.truncate(level.end)
+    w.path.push_bytes(name)
+    score_window(w.path, mt.text, level.end, level.end + end, w.longest(most, mt.text)) - PATH_ONLY
 }
 
 @inline
@@ -938,10 +931,12 @@ priv fn Work.offer_one_path(mut w: Work, v: View, q: Query, id: u64) {
     let p = v.parent_of(id)
     let pmask: u32 = if p != NO_PARENT && p.to_u64() < id { v.path_mask_of(p.to_u64()) } else { 0u32 }
     if ((pmask | mask) & q.mask) != q.mask { return }
-    let path_sc: i32 = 0
     let head = v.head(id)
     let hump = v.hump(id)
     let most: i32 = 0
+    let tie = tie_of(v, id)
+    let name = v.name(id)
+    let text = v.names[std.num.min(std.bytes.load_u32_le(v.name_off, id * 4).to_u64(), v.names.len())..v.names.len()]
     if miss_idx >= 0 {
         let mi = miss_idx.to_u64()
         let mt = q.terms[mi]
@@ -954,23 +949,9 @@ priv fn Work.offer_one_path(mut w: Work, v: View, q: Query, id: u64) {
             w.bounds[i] = b
             most += b
         }
-        if most < w.worst.score { return }
-        let tie = tie_of(v, id)
-        if !w.has_room(most, tie) { return }
-        let level = w.enter(v, q, p + 1)
-        let reach = level.reach[mi]
-        if reach < mt.least { return }
-        let name = v.name(id)
-        let text = v.names[std.num.min(std.bytes.load_u32_le(v.name_off, id * 4).to_u64(), v.names.len())..v.names.len()]
-        if reach == mt.text.len() {
-            path_sc = w.whole_score(mt.text, mi, level.end) - PATH_ONLY
-        } else {
-            let (done, end) = forward(text, name.len(), mt.text, 0, reach)
-            if done < mt.text.len() { return }
-            w.path.truncate(level.end)
-            w.path.push_bytes(name)
-            path_sc = score_window(w.path, mt.text, level.end, level.end + end, w.longest(most, mt.text)) - PATH_ONLY
-        }
+        if most < w.worst.score || !w.has_room(most, tie) { return }
+        let path_sc = w.score_path_term(v, q, p, mi, name, text, most)
+        if path_sc == NEVER { return }
         most += path_sc - w.bounds[mi]
         if !w.has_room(most, tie) { return }
     } else {
@@ -980,12 +961,8 @@ priv fn Work.offer_one_path(mut w: Work, v: View, q: Query, id: u64) {
             w.bounds[i] = b
             most += b
         }
-        if most < w.worst.score { return }
+        if most < w.worst.score || !w.has_room(most, tie) { return }
     }
-    let tie = tie_of(v, id)
-    if !w.has_room(most, tie) { return }
-    let name = v.name(id)
-    let text = v.names[std.num.min(std.bytes.load_u32_le(v.name_off, id * 4).to_u64(), v.names.len())..v.names.len()]
     for i in 0..nt {
         if i.to_i64() == miss_idx { continue }
         let t = q.terms[i]
@@ -1020,25 +997,14 @@ priv fn Work.offer_one_path(mut w: Work, v: View, q: Query, id: u64) {
             }
         }
         // Term i missed `name` -> falls back to path immediately.
-        if miss_idx >= 0 { return }
-        if p == NO_PARENT || p.to_u64() >= id { return }
+        if miss_idx >= 0 || p == NO_PARENT || p.to_u64() >= id { return }
         let need0 = mask_bit(t.text[0])
         if need0 != 0 && (pmask & need0) == 0 { return }
         miss_idx = i.to_i64()
         most += (t.most - PATH_ONLY) - w.bounds[i]
         if !w.has_room(most, tie) { return }
-        let level = w.enter(v, q, p + 1)
-        let reach = level.reach[i]
-        if reach < t.least { return }
-        let psc = if reach == t.text.len() {
-            w.whole_score(t.text, i, level.end) - PATH_ONLY
-        } else {
-            let (done, end) = forward(text, name.len(), t.text, 0, reach)
-            if done < t.text.len() { return }
-            w.path.truncate(level.end)
-            w.path.push_bytes(name)
-            score_window(w.path, t.text, level.end, level.end + end, w.longest(most, t.text)) - PATH_ONLY
-        }
+        let psc = w.score_path_term(v, q, p, i, name, text, most)
+        if psc == NEVER { return }
         most += psc - (t.most - PATH_ONLY)
         if !w.has_room(most, tie) { return }
     }
@@ -1157,14 +1123,6 @@ priv fn run_single_work(v: View, q: Query, k: u64, mut w: Work) {
     w.best.retain({ h => h != NOTHING })
 }
 
-priv fn search_1(v: View, text: str, k: u64) -> Vec<Hit> {
-    let q = Query.parse(text)
-    if q.terms.is_empty() || k == 0 { return [] }
-    let w = Work { best: std.Vec.with_capacity(k), worst: NOTHING, limit: std.i32.MAX, path: std.bytes.Bytes.new(), levels: [Level { folder: 0, end: 0, reach: [0u64; 8], whole: [NEVER; 8] }], todo: [], via: [NEVER; 8], bounds: [0; 8] }
-    run_single_work(v, q, k, mut w)
-    move w.best
-}
-
 @overflow(wrap)
 priv fn run_step_mode(v: View, q: Query, mode: StepMode, begins: [u8], column: [u8], keep: u32, want: u32, limit: i32, workers: u64, mut all: Vec<Hit>) needs { std.tasks.Tasks } {
     if all[all.len() - 1].score > limit { return }
@@ -1208,7 +1166,6 @@ priv fn run_step_mode(v: View, q: Query, mode: StepMode, begins: [u8], column: [
 
 /// The best `k` entries for `text`, best first, on at most `workers` threads.
 pub fn search_with(v: View, text: str, k: u64, workers: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
-    if workers <= 1 { return search_1(v, text, k) }
     let q = Query.parse(text)
     if q.terms.is_empty() || k == 0 { return [] }
     if q.mask != 0 && !any_match(v.run_paths, q.mask) { return [] }
@@ -1382,29 +1339,23 @@ priv fn scan_ahead_chunk(
             }
         }
         .HeadBase => {
-            if lq_len < 4 && !base_has_zero {
-                let shift = (lq_len * 8).to_u32()
-                each(v.heads, base_hmask, base_head, from, to, { id =>
-                    let sl = slot_of[((v.head(id) >> shift) & 0xff).to_u64()]
-                    if sl < 64 {
-                        let su = sl.to_u64()
-                        offer_1_head_core(mut bests[su], mut worsts[su], k, v, queries[su].terms[0], id, false)
-                        dirty = dirty | (1u64 << su)
-                    }
-                })
-            } else {
-                each(v.heads, base_hmask, base_head, from, to, { id =>
+            let fast = lq_len < 4 && !base_has_zero
+            let shift = (lq_len * 8).to_u32()
+            each(v.heads, base_hmask, base_head, from, to, { id =>
+                let sl: u8 = if fast {
+                    slot_of[((v.head(id) >> shift) & 0xff).to_u64()]
+                } else {
                     if (v.name_mask_of(id) & base_mask) != base_mask { return }
                     let name = v.name(id)
                     if name.len() <= lq_len || !starts_with_fold(name, lq_bytes) { return }
-                    let sl = slot_of[lower(name[lq_len]).to_u64()]
-                    if sl < 64 {
-                        let su = sl.to_u64()
-                        offer_1_head_core(mut bests[su], mut worsts[su], k, v, queries[su].terms[0], id, false)
-                        dirty = dirty | (1u64 << su)
-                    }
-                })
-            }
+                    slot_of[lower(name[lq_len]).to_u64()]
+                }
+                if sl < 64 {
+                    let su = sl.to_u64()
+                    offer_1_head_core(mut bests[su], mut worsts[su], k, v, queries[su].terms[0], id, false)
+                    dirty = dirty | (1u64 << su)
+                }
+            })
         }
         .MaskBase => {
             let st = ahead_mask_state(queries, worsts, active)
@@ -1532,7 +1483,8 @@ priv fn run_ahead_pass(
     if prime_end >= end || p_active == 0 { return }
     let next = std.sync.CachePadded.new(std.sync.Atomic.new(prime_end))
     let floors = std.Vec.from_fn(n_slots) { s => std.sync.Atomic.new(floor_pack(pworsts[s])) }
-    let parts = std.tasks.par_map(std.Vec.from_fn(nw) { i => i }, { _ =>
+    let merged = std.sync.Mutex.new(std.mem.take(mut slot_all))
+    std.tasks.parallel_for(nw, { _ =>
         let bests = std.Vec.with_capacity<Vec<Hit>>(n_slots)
         let worsts = [NOTHING; 64]
         for s in 0..n_slots {
@@ -1563,16 +1515,41 @@ priv fn run_ahead_pass(
             if w_active == 0 { break }
             scan_ahead_chunk(pass, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, k, from, std.num.min(from + CHUNK, end), mut bests, mut worsts, mut w_active, mut w_dirty)
         }
-        (bests, w_dirty)
-    })
-    for pair in parts {
-        let rem = pair.1 & p_active
-        while rem != 0 {
-            let s = rem.trailing_zeros()
-            rem = rem & (rem - 1)
-            for hit in pair.0[s] { let _ = place_cap(mut slot_all[s], hit, k) }
+        let rem = w_dirty & p_active
+        if rem != 0 {
+            merged.with({ mut dst =>
+                let m = rem
+                while m != 0 {
+                    let s = m.trailing_zeros()
+                    m = m & (m - 1)
+                    for hit in bests[s] { let _ = place_cap(mut dst[s], hit, k) }
+                }
+            })
         }
+    })
+    slot_all = std.sync.Mutex.into_inner(move merged)
+}
+
+@overflow(wrap)
+priv fn run_tail_keys(v: View, query: str, keys: str, idxs: [u64], k: u64, nw_cap: u64, mut out: Vec<Vec<Hit>>) needs { std.tasks.Tasks } {
+    if idxs.is_empty() { return }
+    let nw = std.num.min(nw_cap, idxs.len())
+    if nw <= 1 {
+        for ki in idxs { out[ki] = search_with(v, key_query_text(query, keys, ki), k, 1) }
+        return
     }
+    let next = std.sync.Atomic.new(0u64)
+    let mu = std.sync.Mutex.new(std.mem.take(mut out))
+    std.tasks.parallel_for(nw, { _ =>
+        while true {
+            let j = next.fetch_add(1, .Relaxed)
+            if j >= idxs.len() { break }
+            let ki = idxs[j]
+            let hits = search_with(v, key_query_text(query, keys, ki), k, 1)
+            mu.with({ mut dst => dst[ki] = move hits })
+        }
+    })
+    out = std.sync.Mutex.into_inner(move mu)
 }
 
 /// Evaluates `query` extended by each byte in `keys` (`8` = backspace) in batched passes over `v`.
@@ -1588,9 +1565,9 @@ pub fn search_ahead(v: View, query: str, keys: str, k: u64, workers: u64) -> Vec
     let single_word = !trimmed.contains(" ") && !trimmed.contains("/")
     let nw_cap = std.num.max(1, std.num.min(workers, MAX_WORKERS))
     if !clean || !single_word {
-        return std.tasks.par_map(std.Vec.from_fn(nk) { i => i }, { i =>
-            search_1(v, key_query_text(query, keys, i), k)
-        })
+        let all_idx = std.Vec.from_fn(nk) { i => i }
+        run_tail_keys(v, query, keys, all_idx, k, nw_cap, mut out)
+        return out
     }
     let low_q = lower_ascii(trimmed)
     let lq_bytes: [u8] = low_q
@@ -1641,65 +1618,38 @@ pub fn search_ahead(v: View, query: str, keys: str, k: u64, workers: u64) -> Vec
                 slot_all.push([])
             }
             let all_mask: u64 = if n_slots == 64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << n_slots) - 1 }
-            if lq_len == 0 {
-                run_ahead_pass(.HeadEmpty, v, queries, slot_of, lq_bytes, 0, 0, 0, 0, false, end, nw, all_mask, k, mut slot_all)
-                let active_e: u64 = 0
+            let base_head = if lq_len == 0 { 0u32 } else { head_of(lq_bytes) }
+            let base_hmask: u32 = if lq_len == 0 { 0u32 } else if lq_len == 1 { 0xffu32 } else if lq_len == 2 { 0xffffu32 } else if lq_len == 3 { 0x00ff_ffffu32 } else { 0xffff_ffffu32 }
+            let base_has_zero = if lq_len == 0 { false } else { for b in lq_bytes { if b == 0 { break true } } else { false } }
+            let base_non0_mask = if lq_len > 1 { mask_of(lq_bytes[1..lq_len]) } else { 0u32 }
+            if base_mask == 0 || any_match(v.run_names, base_mask) {
+                let p1 = if lq_len == 0 { AheadPass.HeadEmpty } else { AheadPass.HeadBase }
+                let p2 = if lq_len == 0 { AheadPass.MaskEmpty } else { AheadPass.MaskBase }
+                run_ahead_pass(p1, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, all_mask, k, mut slot_all)
+                let active2: u64 = 0
                 for s in 0..n_slots {
                     let q = queries[s]
                     let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
                     if ws <= q.most && (q.mask == 0 || any_match(v.run_names, q.mask)) {
-                        active_e = active_e | (1u64 << s)
+                        active2 = active2 | (1u64 << s)
                     }
                 }
-                if active_e != 0 {
-                    run_ahead_pass(.MaskEmpty, v, queries, slot_of, lq_bytes, 0, 0, 0, 0, false, end, nw, active_e, k, mut slot_all)
+                if active2 != 0 {
+                    run_ahead_pass(p2, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, active2, k, mut slot_all)
                 }
-                for s in 0..n_slots {
-                    let q = queries[s]
-                    let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
-                    if ws <= q.most + EXACT_NAME - PATH_ONLY && (q.mask == 0 || any_match(v.run_paths, q.mask)) {
-                        tail_keys.push(slot_key[s])
-                    } else {
-                        out[slot_key[s]] = std.mem.take(mut slot_all[s])
-                    }
-                }
-            } else {
-                let base_head = head_of(lq_bytes)
-                let base_hmask: u32 = if lq_len == 1 { 0xffu32 } else if lq_len == 2 { 0xffffu32 } else if lq_len == 3 { 0x00ff_ffffu32 } else { 0xffff_ffffu32 }
-                let base_has_zero = for b in lq_bytes { if b == 0 { break true } } else { false }
-                let base_non0_mask = if lq_len > 1 { mask_of(lq_bytes[1..lq_len]) } else { 0u32 }
-                if base_mask == 0 || any_match(v.run_names, base_mask) {
-                    run_ahead_pass(.HeadBase, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, all_mask, k, mut slot_all)
-                    let active2: u64 = 0
-                    for s in 0..n_slots {
-                        let t = queries[s].terms[0]
-                        let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
-                        if ws <= t.most && (t.mask == 0 || any_match(v.run_names, t.mask)) {
-                            active2 = active2 | (1u64 << s)
-                        }
-                    }
-                    if active2 != 0 {
-                        run_ahead_pass(.MaskBase, v, queries, slot_of, lq_bytes, base_non0_mask, base_mask, base_head, base_hmask, base_has_zero, end, nw, active2, k, mut slot_all)
-                    }
-                }
-                for s in 0..n_slots {
-                    let q = queries[s]
-                    let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
-                    if ws <= q.most + EXACT_NAME - PATH_ONLY && (q.mask == 0 || any_match(v.run_paths, q.mask)) {
-                        tail_keys.push(slot_key[s])
-                    } else {
-                        out[slot_key[s]] = std.mem.take(mut slot_all[s])
-                    }
+            }
+            for s in 0..n_slots {
+                let q = queries[s]
+                let ws = if slot_all[s].len() == k { slot_all[s][k - 1].score } else { NOTHING.score }
+                if ws <= q.most + EXACT_NAME - PATH_ONLY && (q.mask == 0 || any_match(v.run_paths, q.mask)) {
+                    tail_keys.push(slot_key[s])
+                } else {
+                    out[slot_key[s]] = std.mem.take(mut slot_all[s])
                 }
             }
         }
     }
-    if !tail_keys.is_empty() {
-        let sp_found = std.tasks.par_map(tail_keys, { ki =>
-            search_1(v, key_query_text(query, keys, ki), k)
-        })
-        for si in 0..tail_keys.len() { out[tail_keys[si]] = std.mem.take(mut sp_found[si]) }
-    }
+    run_tail_keys(v, query, keys, tail_keys, k, nw_cap, mut out)
     for d in 0..n_dups { out[dup_dst[d]] = out[dup_src[d]].clone() }
     out
 }
