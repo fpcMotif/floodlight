@@ -178,43 +178,36 @@ priv fn ext_code(name: str) -> u64 {
     from | upper
 }
 
-priv fn emit_ext_icon(mut v: ui.View<Msg>, name: str, code: u64) {
+priv fn emit_file_icon(mut v: ui.View<Msg>, key: str) {
+    v.icon("icon", key, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} })
+}
+
+priv fn emit_icon_for_name(mut v: ui.View<Msg>, name: str, fallback: str) {
+    let code = ext_code(name)
+    if code == 0 { emit_file_icon(mut v, fallback); return }
     let from = code & 0x7fff_ffff
-    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
-    let sz = ui.Size { w: ICON, h: ICON }
-    if (code & 0x8000_0000) == 0 {
-        v.icon("icon", name[from..name.len()], sz, spec)
-    } else {
-        let low = std.text.with_capacity(name.len() - from)
-        for i in from..name.len() {
-            let b = bloodlight.lower(name.byte(i))
-            if b < 128 { low.push_byte(b) }
-        }
-        v.icon("icon", low, sz, spec)
+    if (code & 0x8000_0000) == 0 { emit_file_icon(mut v, name[from..name.len()]); return }
+    let low = std.text.with_capacity(name.len() - from)
+    for i in from..name.len() {
+        let b = bloodlight.lower(name.byte(i))
+        if b < 128 { low.push_byte(b) }
     }
+    emit_file_icon(mut v, low)
 }
 
 priv fn emit_row_icon(mut v: ui.View<Msg>, r: Row) {
-    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
-    let sz = ui.Size { w: ICON, h: ICON }
     match r.kind {
-        .App => v.icon("icon", r.target, sz, spec)
-        .Folder => v.icon("icon", "folder", sz, spec)
-        _ => {
-            let code = ext_code(r.title)
-            if code != 0 { emit_ext_icon(mut v, r.title, code) } else { v.icon("icon", "dat", sz, spec) }
-        }
+        .App => emit_file_icon(mut v, r.target)
+        .Folder => emit_file_icon(mut v, "folder")
+        _ => emit_icon_for_name(mut v, r.title, "dat")
     }
 }
 
 priv fn emit_path_icon(mut v: ui.View<Msg>, path: str) {
-    let spec = ui.IconSpec { kind: .File, tint: .Native {} }
-    let sz = ui.Size { w: ICON, h: ICON }
-    if path.ends_with(".app") { v.icon("icon", path, sz, spec); return }
-    if path.ends_with("/") { v.icon("icon", "folder", sz, spec); return }
+    if path.ends_with(".app") { emit_file_icon(mut v, path); return }
+    if path.ends_with("/") { emit_file_icon(mut v, "folder"); return }
     let base = match std.bytes.rfind_byte(path, '/') { .Some(i) => path[i + 1..path.len()], .None => path }
-    let code = ext_code(base)
-    if code != 0 { emit_ext_icon(mut v, base, code) } else { v.icon("icon", path, sz, spec) }
+    emit_icon_for_name(mut v, base, path)
 }
 
 priv fn symbol(mut v: ui.View<Msg>, name: IconName, t: Theme) {

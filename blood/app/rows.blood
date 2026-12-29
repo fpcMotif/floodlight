@@ -58,15 +58,18 @@ priv fn row_after(a: Row, b: Row) -> bool {
     a.title.len() > b.title.len()
 }
 
-priv fn sort_rows(mut rows: Vec<Row>) {
-    for i in 1..rows.len() {
+priv fn sort_rows_from(mut rows: Vec<Row>, start: u64) {
+    if rows.len() <= start + 1 { return }
+    for i in start + 1..rows.len() {
         let j = i
-        while j > 0 && row_after(rows[j - 1], rows[j]) {
+        while j > start && row_after(rows[j - 1], rows[j]) {
             rows.swap(j - 1, j)
             j -= 1
         }
     }
 }
+
+priv fn sort_rows(mut rows: Vec<Row>) { sort_rows_from(mut rows, 0) }
 
 priv fn match_apps(apps: Vec<App>, words: str) -> Vec<Row> {
     let rows: Vec<Row> = []
@@ -204,24 +207,14 @@ pub fn expand_answer(files: Option<bloodlight.View>, text: str, mut a: Answer) -
     let hits = std.mem.take(mut a.more_hits)
     let words = text.trim()
     let .Some(v) = files else { return true }
-    let has_link = !a.rows.is_empty() && a.rows[0].kind == .Web
-    let link_row: Vec<Row> = if has_link {
-        let first = a.rows.try_remove(0)
-        match move first { .Some(r) => [move r], .None => [] }
-    } else { [] }
-    a.rows.reserve(hits.len() + 2)
+    let sort_start: u64 = if !a.rows.is_empty() && a.rows[0].kind == .Web { 1 } else { 0 }
+    a.rows.reserve(hits.len() + 1)
     let root = v.root_text()
     let path_buf = std.bytes.Bytes.with_capacity(256)
     for h in hits {
         if make_file_row(v, root, (h & 0xffff_ffffu64).to_u32(), (h >> 32).to_u32().to_i32(), mut path_buf) is .Some(r) { a.rows.push(move r) }
     }
-    sort_rows(mut a.rows)
-    if !link_row.is_empty() {
-        let out: Vec<Row> = std.Vec.with_capacity(a.rows.len() + 2)
-        out.append_move(move link_row)
-        out.append_move(move a.rows)
-        a.rows = move out
-    }
+    sort_rows_from(mut a.rows, sort_start)
     a.rows.push(Row { kind: .Web, title: "Google", note: "google.com", target: search_address(words), score: 0 })
     true
 }

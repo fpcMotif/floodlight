@@ -94,6 +94,10 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
     }
 }
 
+priv fn advise_idle_map(map: std.ReadMap) {
+    let _ = try { map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
+}
+
 priv fn dispatch_msg(mut session: ui.Session<Msg>, mut s: State, move msg: Msg) {
     let sink = session.take_cmds()
     update(mut s, move msg, mut sink)
@@ -166,7 +170,7 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
             w.set_visible(false)
             host_vis = false
             pending_reveal = false
-            let _ = try { map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
+            advise_idle_map(map)
         } else if s.visible && !host_vis && !pending_reveal {
             session.invalidate()
             if on_macos { pending_reveal = true } else { w.set_visible(true); host_vis = true }
@@ -211,7 +215,7 @@ priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool,
                 host_vis = false
                 pending_reveal = false
                 dispatch_msg(mut session, mut s, Msg.Hide)
-                let _ = try { map.advise(.DontNeed)?; true } catch { std.os.Errno { .. } => false }
+                advise_idle_map(map)
                 continue
             }
             if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0 && now_ns > 0 { ev = ui.engine.HostEvent { t_ns: now_ns, ..ev } }
