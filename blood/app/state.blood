@@ -45,13 +45,22 @@ pub enum Msg {
     /// Puts the caret in the field.
     Type
     Focus { on: bool }
-    Poll
     Quit
 }
 
 pub struct State {
     pub board: Board = .Names
+    pub lists: u64 = 0
+    pub ready: [u64; 2] = [0, 0]
     pub query: str = ""
+    pub at: u64 = 0
+    pub selected: u64 = 0
+    pub search_ns: u64 = 0
+    pub answers: Vec<Answer> = [Answer {}]
+    pub asked: bool = false
+    /// The rows do not answer the query yet.
+    pub stale: bool = false
+    pub top: f32 = 0.0
     /// The copies that answer the query: how many, and the ones near the screen, from `clips_from`.
     pub clip_count: u64 = 0
     pub clips: Vec<ClipRow> = []
@@ -62,16 +71,9 @@ pub struct State {
     pub loading: bool = false
     /// The next list keeps the chosen row, after a pin or a delete.
     pub keep_row: bool = false
-    /// Every row for `query`, and which of them the filter shows.
-    pub rows: Vec<Row> = []
-    pub shown: Vec<u64> = []
     pub filter: Filter = .All
-    pub selected: u64 = 0
-    pub top: f32 = 0.0
     pub visible: bool = true
     pub focused: bool = false
-    /// The rows do not answer the query yet.
-    pub stale: bool = false
     pub action: Action = .None
     /// Someone wants to use the window, so the index should be fresh.
     pub summoned: bool = true
@@ -79,13 +81,11 @@ pub struct State {
     pub files: u64 = 0
     /// Nanoseconds since 1970, for how old a file is.
     pub now: i64 = 0
-    pub search_ns: u64 = 0
     pub problem: str = ""
     /// For pictures: nothing that is pressed changes the window.
     pub posed: bool = false
     pub theme: hero.theme.Theme = look()
     pub glow: bool = false
-    pub lists: u64 = 0
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -96,16 +96,27 @@ priv fn Filter.shows(f: Filter, k: Kind) -> bool {
     match f { .All => true, .Apps => k == .App, .Files => k == .File, .Folders => k == .Folder }
 }
 
+pub fn Filter.places(f: Filter, rows: [Row]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() { if f.shows(rows[i].kind) { out.push(i) } }
+    out
+}
+
 /// How many rows there are to choose from.
-pub fn State.count(s: State) -> u64 { match s.board { .Names => s.shown.len(), .Clips => s.clip_count } }
+pub fn State.count(s: State) -> u64 { match s.board { .Names => s.shown().len(), .Clips => s.clip_count } }
+
+/// Every row for `query`, and which of them the filter shows.
+pub fn State.rows(s: State) -> [Row] { s.answers[s.at].rows }
+
+pub fn State.shown(s: State) -> [u64] { s.answers[s.at].shown }
 
 /// Takes how many copies answer the query. `keep` leaves the chosen row where it is.
 pub fn State.take_clips(mut s: State, count: u64, keep: bool) {
     s.clip_count = count
     s.clips = []
     s.stale = false
-    if !keep { s.selected = 0; s.top = 0.0; s.lists += 1 }
-    if count == 0 { s.selected = 0; s.top = 0.0; return }
+    if !keep { s.begin_list() }
+    if count == 0 { s.selected = 0; s.top = 0.0; s.preview = Preview {}; s.loading = false; return }
     s.select(std.num.min(s.selected, count - 1))
     s.top = std.num.clamp(s.top, 0.0, max_top(count))
 }
@@ -122,17 +133,58 @@ pub fn State.clip(s: State, i: u64) -> Option<u64> { if i >= s.clips_from && i <
 
 /// Takes the rows that answer the query.
 pub fn State.take(mut s: State, move rows: Vec<Row>) {
-    s.rows = move rows
+    s.answers[s.at].rows = move rows
     s.stale = false
     s.apply_filter()
 }
 
 priv fn State.apply_filter(mut s: State) {
-    s.shown.clear()
-    for i in 0..s.rows.len() { if s.filter.shows(s.rows[i].kind) { s.shown.push(i) } }
+    s.answers[s.at].shown = s.filter.places(s.rows())
+    s.begin_list()
+}
+
+priv fn State.begin_list(mut s: State) {
     s.selected = 0
     s.top = 0.0
     s.lists += 1
+    s.asked = false
+    s.ready = [0, 0]
+}
+
+pub fn State.is_ready(s: State, key: u64) -> bool { s.ready[key / 64] >> key % 64 & 1 == 1 }
+
+pub fn State.is_waiting(s: State) -> bool { s.asked && s.ready[0].popcount() + s.ready[1].popcount() < KEYS.len() }
+
+pub fn State.ask(mut s: State) -> Ask {
+    let used = std.mem.replace(mut s.answers, std.Vec.from_fn(128) { _ => Answer {} })
+    std.mem.swap(mut s.answers[0], mut used[s.at])
+    s.at = 0
+    s.asked = true
+    s.ready = [0, 0]
+    Ask { list: s.lists, query: s.query.clone(), keys: likely_keys(s.query, s.rows()), filter: s.filter, used: move used }
+}
+
+pub fn State.take_ahead(mut s: State, move a: Answer) {
+    if a.list != s.lists || !s.asked { return }
+    s.ready[a.key / 64] |= 1 << a.key % 64
+    let key = a.key
+    s.answers[key] = move a
+}
+
+priv fn State.enter(mut s: State, move text: str) {
+    if s.query == text { return }
+    let start = std.perf.now_ns()
+    let key = s.key_to(text)
+    s.query = move text
+    s.stale = !s.is_ready(key)
+    if s.stale { s.ready = [0, 0] } else { s.at = key; s.begin_list() }
+    s.search_ns = std.perf.now_ns() - start
+}
+
+priv fn State.key_to(s: State, text: str) -> u64 {
+    if text.len() == s.query.len() + 1 && text.starts_with(s.query) { text.byte(s.query.len()).to_u64() }
+    else if text.len() + 1 == s.query.len() && s.query.starts_with(text) { BACKSPACE }
+    else { 0 }
 }
 
 priv fn max_top(total: u64) -> f32 { std.num.max(total.to_f32() * ROW - LIST, 0.0) }
@@ -158,7 +210,7 @@ priv fn State.picked_clip(s: State) -> Option<u64> {
     match s.clip(s.selected) { .Some(i) => .Some(s.clips[i].id), .None => .None }
 }
 
-priv fn State.picked(s: State) -> Option<u64> { if s.stale || s.selected >= s.shown.len() { .None } else { .Some(s.shown[s.selected]) } }
+priv fn State.picked(s: State) -> Option<u64> { if s.stale || s.selected >= s.shown().len() { .None } else { .Some(s.shown()[s.selected]) } }
 
 /// Puts the window away and forgets what was typed.
 priv fn State.hide(mut s: State) {
@@ -167,7 +219,6 @@ priv fn State.hide(mut s: State) {
     s.query = ""
     s.filter = .All
     s.clip_filter = 0
-    s.preview = Preview {}
     s.take([])
     s.take_clips(0, false)
 }
@@ -177,7 +228,6 @@ priv fn State.turn(mut s: State, board: Board) {
     s.board = board
     s.take([])
     s.take_clips(0, false)
-    s.preview = Preview {}
     s.stale = board == .Clips || !s.query.is_empty()
 }
 
@@ -187,11 +237,7 @@ pub fn field_id() -> ui.Id { ui.key("window").child("bar").child("query") }
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if s.posed { return }
     match move msg {
-        .Query { text } => {
-            if s.query == text { return }
-            s.query = move text
-            s.stale = true
-        }
+        .Query { text } => s.enter(move text)
         .Pick { filter } => {
             s.filter = filter
             s.apply_filter()
@@ -218,8 +264,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Reveal => {
             if s.board == .Clips { return }
             let .Some(i) = s.picked() else { return }
-            if s.rows[i].kind == .Web { return }
-            s.action = .Reveal { path: s.rows[i].target.clone() }
+            if s.rows()[i].kind == .Web { return }
+            s.action = .Reveal { path: s.rows()[i].target.clone() }
             s.hide()
         }
         .Pin => {
@@ -240,7 +286,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 return
             }
             let .Some(i) = s.picked() else { return }
-            s.action = .Copy { text: s.rows[i].target.clone() }
+            s.action = .Copy { text: s.rows()[i].target.clone() }
             s.hide()
         }
         .Hide => s.hide()
@@ -261,12 +307,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.focused = on
         }
         .Clear => {
-            s.query = ""
-            s.stale = true
+            s.enter("")
             cmds.focus(field_id())
         }
         .Type => cmds.focus(field_id())
-        .Poll => {}
         .Quit => cmds.quit()
     }
 }
@@ -279,7 +323,7 @@ priv fn State.open(mut s: State) {
         return
     }
     let .Some(i) = s.picked() else { return }
-    s.action = .Open { target: s.rows[i].target.clone() }
+    s.action = .Open { target: s.rows()[i].target.clone() }
     s.hide()
 }
 
@@ -288,13 +332,15 @@ pub fn State.status(s: State) -> str {
     if !s.problem.is_empty() { return s.problem.clone() }
     if s.board == .Clips {
         let copies = if s.clip_count == 1 { "1 copy" } else { "${thousands(s.clip_count)} copies" }
-        return if s.query.trim().is_empty() { copies } else { "$copies in ${std.text.fmt_f64_fixed(s.search_ns.to_f64() / 1.0e6, 2)} ms" }
+        return if s.query.trim().is_empty() { copies } else { "$copies in ${took(s.search_ns)}" }
     }
     if s.files == 0 { return if s.scanning { "Reading your files for the first time" } else { "" } }
     let names = "${thousands(s.files)} files and folders"
     if s.query.trim().is_empty() { return if s.scanning { "$names, looking for new ones" } else { names } }
-    "$names in ${std.text.fmt_f64_fixed(s.search_ns.to_f64() / 1.0e6, 2)} ms"
+    "$names in ${took(s.search_ns)}"
 }
+
+priv fn took(ns: u64) -> str { if ns < 10_000 { "$ns ns" } else { "${std.text.fmt_f64_fixed(ns.to_f64() / 1.0e6, 2)} ms" } }
 
 pub fn thousands(n: u64) -> str {
     let digits = "$n"

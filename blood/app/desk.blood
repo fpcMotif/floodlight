@@ -3,7 +3,6 @@
 namespace bloodlight.app
 
 /// A picture is loaded in full once the choice has rested on it, so holding an arrow stays quick.
-pub const REST_MILLIS: i64 = 60
 const REST_NS: u64 = 90_000_000
 
 pub linear struct Desk {

@@ -130,7 +130,7 @@ priv fn scrolls(mut v: ui.View<Msg>) {
 }
 
 priv fn names(s: State, mut v: ui.View<Msg>) {
-    let at = list_at(s.top, s.shown.len())
+    let at = list_at(s.top, s.shown().len())
     v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { row(s, mut v, i) } }
     scrolls(mut v)
 }
@@ -150,7 +150,7 @@ priv fn line(s: State, mut v: ui.View<Msg>, i: u64, title: str, note: str, icon:
 }
 
 priv fn row(s: State, mut v: ui.View<Msg>, i: u64) {
-    let r = s.rows[s.shown[i]]
+    let r = s.rows()[s.shown()[i]]
     let small = hero.Text { size: s.theme.font_xs, muted: true }
     line(s, mut v, i, ui.tokens.fit(r.title, 62, .Middle), ui.tokens.fit(r.note, 76, .Middle), { mut v =>
         if r.kind == .Web { symbol(mut v, .Globe, s.theme) }

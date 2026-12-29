@@ -3,9 +3,10 @@ namespace bloodlight.app
 const SPACE_KEY: u32 = 49
 /// How old the index may be when the window opens before it is made again.
 const FRESH_SECONDS: u64 = 60
-const POLL_MILLIS: i64 = 100
+const POLL_MILLIS: u64 = 100
+const AHEAD_MILLIS: u64 = 8
 /// How often the clipboard's counter is read. Reading it copies nothing.
-const CLIPBOARD_MILLIS: i64 = 250
+const CLIPBOARD_MILLIS: u64 = 250
 const C_KEY: u32 = 8
 
 /// What the thread that scans sends back.
@@ -20,9 +21,6 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         capacity: 1024,
     })
     sh.on_change({ i => Msg.Focus { on: i.focused } })
-    if s.scanning { sh.every("scan", std.time.millis(POLL_MILLIS), Msg.Poll) }
-    if s.loading { sh.every("picture", std.time.millis(REST_MILLIS), Msg.Poll) }
-    if !s.posed { sh.every("clipboard", std.time.millis(CLIPBOARD_MILLIS), Msg.Poll) }
 }
 
 priv fn draw_main(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
@@ -45,11 +43,10 @@ priv fn open_with(args: [str]) needs { std.sys.Process } {
 }
 
 /// Shows the window until someone quits. `posed` is for pictures: the index is only read.
-priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>) -> u8
+priv fn window(p: Places, apps: Vec<App>, board: Board, query: str, posed: bool, asks: std.sync.Channel<bool>, found: std.sync.Channel<Scan>, typed: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) -> u8
     needs { Mac, Shade, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let s = State { board, query: query.clone(), stale: board == .Clips || !query.is_empty(), posed }
-    let apps = find_apps(p.app_folders)
-    let map = try { bloodlight.open_index(p.index)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    let map = open_files(p.index)
     defer bloodlight.close_index(move map)
     s.files = entries_in(map)
     let scanned_at: Option<u64> = .None
@@ -59,11 +56,11 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
     defer (move desk).close()
     if !desk.is_open() { s.problem = "Another Bloodlight is running, so this one keeps no clipboard history" }
     if !posed { r.set_quit_policy(.Explicit) }
-    let ready = false
+    let opened = false
     while r.next(mut s, shell, draw_main, update) {
         if r.has_open_error(ui.app.MAIN) { return 2 }
-        if !ready && r.is_open(ui.app.MAIN) {
-            ready = true
+        if !opened && r.is_open(ui.app.MAIN) {
+            opened = true
             let _ = r.with_window(ui.app.MAIN) { mut w =>
                 s.glow = load_glow(w)
                 if posed { return }
@@ -95,12 +92,14 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
                     let fresh = try { bloodlight.open_index(p.index)? } catch { std.sys.IoError { .. } => { continue } }
                     bloodlight.close_index(std.mem.replace(mut map, move fresh))
                     s.files = entries
+                    s.asked = false
                     // Nothing moves once someone is choosing a row.
                     if s.selected == 0 && s.top == 0.0 && !s.query.is_empty() { s.stale = true }
                 }
             }
         }
         if desk.turn(mut s, mut r, std.time.wall_ns().to_u64()) { changed = true }
+        while answers.try_recv() is .Ok(a) { s.take_ahead(move a) }
         if s.stale && s.board == .Names {
             let start = std.sys.Clock.now()
             let rows = find(apps, view_of(map), s.query)
@@ -108,6 +107,7 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
             s.take(move rows)
             changed = true
         }
+        if s.board == .Names && !posed && !s.asked { let _ = typed.try_send(s.ask()) }
         if s.board == .Names && read_facts(mut s, std.time.wall_ns()) { changed = true }
         let action = std.mem.replace(mut s.action, .None)
         match action {
@@ -119,28 +119,28 @@ priv fn window(p: Places, board: Board, query: str, posed: bool, asks: std.sync.
             _ => {}
         }
         if changed { r.invalidate(ui.app.MAIN) }
+        r.set_idle_wait_ms(if s.is_waiting() { AHEAD_MILLIS } else if s.scanning || s.loading { POLL_MILLIS } else { CLIPBOARD_MILLIS })
     }
     0
 }
 
 /// Asks the disk for the size and age of the rows on screen, each once.
 priv fn read_facts(mut s: State, now: i64) -> bool needs { std.sys.Fs } {
-    let at = list_at(s.top, s.shown.len())
+    let at = list_at(s.top, s.shown().len())
     let any = false
     for i in at.first..at.end {
-        let k = s.shown[i]
-        if s.rows[k].read || s.rows[k].kind == .App || s.rows[k].kind == .Web { continue }
-        s.rows[k].read = true
-        let st = try { std.sys.Fs.stat(s.rows[k].target)? } catch { std.sys.IoError { .. } => { continue } }
-        s.rows[k].size = st.len
-        s.rows[k].changed = st.modified.ns
-        s.now = now
-        any = true
+        let r = s.shown()[i]
+        if s.answers[s.at].rows[r].read_facts() { any = true }
     }
+    s.now = now
     any
 }
 
-priv fn view_of(map: std.ReadMap) -> Option<bloodlight.View> {
+pub fn open_files(index: str) -> std.ReadMap needs { std.sys.Fs } {
+    try { bloodlight.open_index(index)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+pub fn view_of(map: std.ReadMap) -> Option<bloodlight.View> {
     (try bloodlight.View.of(map.view_of())).ok()
 }
 
@@ -167,12 +167,20 @@ pub fn main() -> u8 {
         defer (move asks).release()
         let found: std.sync.Channel<Scan> = std.sync.Channel.unbounded()
         defer (move found).release()
+        let typed: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        defer (move typed).release()
+        let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        defer (move answers).release()
+        let apps = find_apps(p.app_folders)
         let code: u8 = 0
         scope {
-            let worker = fork { scan_on_request(p, asks, found) }
-            code = window(p, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, asks, found)
+            let scanner = fork { scan_on_request(p, asks, found) }
+            let seeker = fork { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { find_ahead(apps, p.index, typed, answers) } }
+            code = window(p, apps, if clips { .Clips } else { .Names }, if posed { args[2].clone() } else { "" }, posed, asks, found, typed, answers)
             asks.close()
-            worker.join_ok()
+            typed.close()
+            scanner.join_ok()
+            seeker.join_ok()
         }
         code
     }

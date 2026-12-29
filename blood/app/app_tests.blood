@@ -102,7 +102,7 @@ test "Return opens the chosen row and puts the window away" {
     press(mut w, mut s, .Down, ui.Mods {})
     press(mut w, mut s, .Enter, ui.Mods {})
     assert s.action == .Open { target: "/h/docs/row 1" }
-    assert !s.visible && s.query.is_empty() && s.rows.is_empty()
+    assert !s.visible && s.query.is_empty() && s.rows().is_empty()
 }
 
 test "Command-Return shows a file in Finder, Command-C copies its path" {
@@ -128,18 +128,19 @@ test "Command and a number filters the rows" {
     let s = State {}
     let w = shown(mut s, 8)
     press(mut w, mut s, .Char { ch: 50 }, ui.Mods { cmd: true })
-    assert s.filter == .Apps && s.shown == [0, 4]
+    assert s.filter == .Apps && s.shown() == [0, 4]
     press(mut w, mut s, .Char { ch: 52 }, ui.Mods { cmd: true })
-    assert s.filter == .Folders && s.shown == [3, 7]
+    assert s.filter == .Folders && s.shown() == [3, 7]
     press(mut w, mut s, .Char { ch: 49 }, ui.Mods { cmd: true })
-    assert s.shown.len() == 8
+    assert s.shown().len() == 8
 }
 
 test "the hotkey hides the window and brings it back, and Escape hides it" {
     let s = State {}
     let w = shown(mut s, 3)
+    s.loading = true
     press(mut w, mut s, .Hotkey { id: HOTKEY }, ui.Mods {})
-    assert !s.visible
+    assert !s.visible && !s.loading
     s.summoned = false
     press(mut w, mut s, .Hotkey { id: HOTKEY }, ui.Mods {})
     assert s.visible && s.summoned
@@ -231,8 +232,8 @@ test "a file's size and date are read once, and only for rows on screen" {
         rows[2].target = "/gone"
         s.take(move rows)
         assert read_facts(mut s, 7)
-        assert s.rows[1].size == 5 && s.now == 7
-        assert s.rows[0].size == 0 && s.rows[2].size == 0 && s.rows[39].size == 0
+        assert s.rows()[1].size == 5 && s.now == 7
+        assert s.rows()[0].size == 0 && s.rows()[2].size == 0 && s.rows()[39].size == 0
         assert !read_facts(mut s, 8)
     }
 }
@@ -396,4 +397,51 @@ test "a picture is drawn whole and never larger than it is" {
     let (w, h) = fitted((4000, 1000))
     assert w == PICTURE_W && h == PICTURE_W / 4.0
     assert fitted((0, 0)) == (1.0, 1.0)
+}
+
+test "the letters that come next in the names on screen are made ready first" {
+    let rows: Vec<Row> = []
+    for title in ["Mail", "main.zig", "domain", "maintain", "readme", "tax mai"] { rows.push(Row { kind: .File, title: title.clone(), note: "", target: "", score: 0 }) }
+    let keys = likely_keys("doc mai", rows)
+    assert keys.starts_with("nl\u{8}ear") && keys.len() == KEYS.len()
+    assert likely_keys("", []) == KEYS
+}
+
+priv fn named(query: str) -> Vec<Row> { [Row { kind: .File, title: query.clone(), note: "", target: "", score: 0 }] }
+
+test "rows made ahead are only shown for the text they were made for" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let s = State {}
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    let late: Vec<Answer> = []
+    s.take(named(""))
+    let ready: u64 = 0
+    for _ in 0..400 {
+        let old = s.query.clone()
+        let text = match r.below(6) {
+            0 => old[0..old.floor_char_boundary(std.num.max(old.len(), 1) - 1)].clone()
+            1 => ["", "ab", "é", "a b", "b"][r.below(5)].clone()
+            _ => "${old}${["a", "b", " ", "é"][r.below(4)]}"
+        }
+        if r.below(3) == 0 { update(mut s, .Clear, mut cmds) }
+        update(mut s, .Query { text: text.clone() }, mut cmds)
+        assert s.query == text
+        if !s.stale {
+            assert s.rows()[0].title == text
+            if text != old { ready += 1 }
+        }
+        if r.below(3) == 0 { continue }
+        while !late.is_empty() && r.below(3) != 0 { s.take_ahead(late.swap_remove(r.below(late.len()))?) }
+        if s.stale { s.take(named(s.query)) }
+        assert s.rows()[0].title == s.query
+        if s.asked { continue }
+        let ask = s.ask()
+        assert s.rows()[0].title == s.query && ask.query == s.query
+        for key in ["a", "b", " ", "\u{8}"] {
+            let next = if key == "\u{8}" { ask.query[0..ask.query.floor_char_boundary(std.num.max(ask.query.len(), 1) - 1)].clone() } else { "${ask.query}$key" }
+            let a = Answer { list: ask.list, key: key.byte(0).to_u64(), rows: named(next), shown: [0] }
+            if r.below(3) == 0 { late.push(move a) } else { s.take_ahead(move a) }
+        }
+    }
+    assert ready > 20
 }
