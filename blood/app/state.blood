@@ -154,6 +154,7 @@ pub fn State.refilter_in_place(mut s: State) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn State.begin_list(mut s: State, keep: bool) {
     s.asked = false
     s.ready = [0, 0]
@@ -173,6 +174,7 @@ priv fn State.drop_lists(mut s: State) {
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn State.is_ready(s: State, key: u64) -> bool { !s.stale && ((s.ready[key >> 6] >> (key & 63)) & 1) == 1 }
 
 pub fn State.is_waiting(s: State) -> bool {
@@ -208,8 +210,11 @@ pub fn State.take_ahead(mut s: State, move a: Answer) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn State.enter(mut s: State, move text: str) {
-    if s.query == text { return }
+    let ql = s.query.len()
+    let tl = text.len()
+    if ql == tl && str_prefix_eq(s.query, text, ql) { return }
     let start = std.perf.now_ns()
     let key = s.key_to(text)
     s.query = move text
@@ -219,6 +224,7 @@ priv fn State.enter(mut s: State, move text: str) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn str_prefix_eq(a: str, b: str, n: u64) -> bool {
     let i: u64 = 0
     while i < n {
@@ -229,6 +235,7 @@ priv fn str_prefix_eq(a: str, b: str, n: u64) -> bool {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn State.key_to(s: State, text: str) -> u64 {
     let ql = s.query.len()
     let tl = text.len()

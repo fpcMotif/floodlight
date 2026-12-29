@@ -69,8 +69,6 @@ priv fn sort_rows_from(mut rows: Vec<Row>, start: u64) {
     }
 }
 
-priv fn sort_rows(mut rows: Vec<Row>) { sort_rows_from(mut rows, 0) }
-
 priv fn match_apps(apps: Vec<App>, words: str) -> Vec<Row> {
     let rows: Vec<Row> = []
     if apps.is_empty() { return rows }
@@ -118,7 +116,7 @@ priv fn app_before_hit(a: Row, v: bloodlight.View, h: bloodlight.Hit) -> bool {
 
 priv fn collect_rows_cap(apps: Vec<App>, files: Option<bloodlight.View>, hits: [bloodlight.Hit], words: str, filter: Filter, eager_cap: u64, mut path_buf: std.bytes.Bytes, mut cands: Vec<bloodlight.Hit>) -> (Vec<Row>, Vec<u64>) {
     let app_rows = match_apps(apps, words)
-    sort_rows(mut app_rows)
+    sort_rows_from(mut app_rows, 0)
     cands.clear()
     if files is .Some(v) {
         for hit in hits {
@@ -182,7 +180,7 @@ pub fn find_with(apps: Vec<App>, files: Option<bloodlight.View>, text: str, work
     let words = text.trim()
     if words.is_empty() { return [] }
     let hits: Vec<bloodlight.Hit> = if files is .Some(v) {
-        if workers == 0 { bloodlight.search(v, words, FILE_HITS) } else { bloodlight.search_with(v, words, FILE_HITS, workers) }
+        bloodlight.search_with(v, words, FILE_HITS, if workers == 0 { 8 } else { workers })
     } else { [] }
     let path_buf = std.bytes.Bytes.with_capacity(256)
     let cands: Vec<bloodlight.Hit> = std.Vec.with_capacity(std.num.min(hits.len(), MAX_ROWS))

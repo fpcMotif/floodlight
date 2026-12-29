@@ -16,7 +16,7 @@ priv const SECRET_KEEPERS: [str; 13] = [
 ]
 priv const CODE_MARKS: [str; 7] = ["func ", "struct ", "import ", "class ", "const ", "function ", "export "]
 
-priv const BYTE_RANK: [u8; 256] = [
+priv const BYTE_RANK: [u8; 128] = [
     1, 1, 1, 1, 1, 1, 1, 1, 1, 20, 40, 1, 1, 15, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     255, 5, 30, 5, 5, 5, 5, 10, 15, 15, 10, 8, 50, 45, 70, 35,
@@ -25,15 +25,9 @@ priv const BYTE_RANK: [u8; 256] = [
     52, 5, 145, 150, 195, 70, 28, 55, 10, 48, 6, 12, 8, 12, 4, 25,
     4, 175, 40, 75, 95, 220, 55, 50, 125, 160, 8, 22, 100, 65, 155, 170,
     52, 5, 145, 150, 195, 70, 28, 55, 10, 48, 6, 10, 5, 10, 4, 1,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 ]
+
+priv fn byte_rank(b: u8) -> u8 { if b < 128 { BYTE_RANK[b.to_u64()] } else { 2 } }
 
 @derive(Copy)
 pub struct Needle { p1: u64, p2: u64, b1: u8, b2: u8, c1: u8, c2: u8 }
@@ -49,7 +43,7 @@ pub fn Needle.of(low: [u8]) -> Needle {
     if m > 2 {
         let r1: u8 = 255
         for k in 0..m {
-            let rk = BYTE_RANK[low[k].to_u64()]
+            let rk = byte_rank(low[k])
             if rk < r1 { r1 = rk; p1 = k }
         }
         let b1_pick = low[p1]
@@ -57,7 +51,7 @@ pub fn Needle.of(low: [u8]) -> Needle {
         let found_diff = false
         for k in 0..m {
             if k == p1 { continue }
-            let rk = BYTE_RANK[low[k].to_u64()]
+            let rk = byte_rank(low[k])
             let diff = low[k] != b1_pick
             if (diff && !found_diff) || (diff == found_diff && rk < r2) {
                 found_diff = diff

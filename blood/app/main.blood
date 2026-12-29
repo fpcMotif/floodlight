@@ -80,22 +80,21 @@ priv fn find_ahead_box(apps: Vec<App>, index: str, mb: view std.sync.Mutex<Mailb
             bloodlight.search_ahead(v, ask.query, ask.keys, FILE_HITS, SEEKERS)
         } else { [] }
         if pending.load(.Relaxed) > 0 { continue }
-        let next = std.sync.Atomic.new(0u64)
-        std.tasks.parallel_for(SEEKERS, { _ =>
-            let path_buf = std.bytes.Bytes.with_capacity(256)
-            let cands: Vec<bloodlight.Hit> = std.Vec.with_capacity(MAX_ROWS)
-            let empty_hits: [bloodlight.Hit] = []
-            while true {
-                let i = next.fetch_add(1, .Relaxed)
-                if i >= ask.keys.len() || pending.load(.Relaxed) > 0 { break }
-                let hits = if all_hits.is_empty() { empty_hits } else { all_hits[i].view_of() }
-                let (rows, more_hits) = collect_ahead_hits(apps, files, hits, ask.text(i), ask.filter, mut path_buf, mut cands)
-                for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
-                let shown = ask.filter.places(rows)
-                let ans = Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), rows: move rows, shown: move shown, more_hits: move more_hits }
-                mb.with({ mut m => m.answers.push(move ans) })
-            }
-        })
+        let path_buf = std.bytes.Bytes.with_capacity(256)
+        let cands: Vec<bloodlight.Hit> = std.Vec.with_capacity(MAX_ROWS)
+        let empty_hits: [bloodlight.Hit] = []
+        let batch = std.Vec.with_capacity<Answer>(ask.keys.len())
+        for i in 0..ask.keys.len() {
+            if pending.load(.Relaxed) > 0 { break }
+            let hits = if all_hits.is_empty() { empty_hits } else { all_hits[i].view_of() }
+            let (rows, more_hits) = collect_ahead_hits(apps, files, hits, ask.text(i), ask.filter, mut path_buf, mut cands)
+            for r in 0..std.num.min(rows.len(), FIRST_SCREEN) { let _ = rows[r].read_facts() }
+            let shown = ask.filter.places(rows)
+            batch.push(Answer { list: ask.list, key: ask.keys.byte(i).to_u64(), rows: move rows, shown: move shown, more_hits: move more_hits })
+        }
+        if !batch.is_empty() {
+            mb.with({ mut m => for ans in move batch { m.answers.push(move ans) } })
+        }
     }
 }
 
