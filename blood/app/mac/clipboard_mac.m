@@ -5,6 +5,7 @@
 #import <Carbon/Carbon.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <crt_externs.h>
+#import <errno.h>
 #import <spawn.h>
 #import <sys/wait.h>
 
@@ -223,7 +224,7 @@ int32_t bloodlight_open(int32_t reveal, const uint8_t *target, uint64_t len) {
                              (char *const *)(reveal ? argv_rev : argv_open), *_NSGetEnviron());
         if (rc != 0) return 0;
         int status = 0;
-        waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
     }
 }

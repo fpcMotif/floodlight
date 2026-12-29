@@ -49,9 +49,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             for i in 0..4 {
                 let name = if clips_side { ["All", "Text", "Files", "Images"][i] } else { FILTERS[i].title() }
                 let on = if clips_side { s.clip_filter == i } else { s.filter == FILTERS[i] }
-                ui_button_with(mut v, name, name, s.theme, if on { SMALL } else { QUIET }, pick(s.board, i)) { mut v =>
-                    v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), if on { "Pressed" } else { "Released" })
-                }
+                ui_button_desc(mut v, name, name, s.theme, if on { SMALL } else { QUIET }, pick(s.board, i), ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), if on { "Pressed" } else { "Released" })
             }
             v.space()
             ui_button(mut v, "side", if clips_side { "Apps and files  ⌘5" } else { "Clipboard  ⌘5" }, s.theme, QUIET, Msg.Turn { board: other(s.board) })
@@ -96,9 +94,7 @@ priv fn empty(s: State, mut v: ui.View<Msg>) {
     let asked = !s.query.trim().is_empty()
     let (title, description) = if asked { ("Nothing matches", "") } else if s.board == .Clips { ("What you copy shows up here", "") } else { ("Type a name", "Letters may skip, and a / looks inside folders.") }
     v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        ui_empty_state(mut v, "hero", s.theme, title, description) { mut v =>
-            if asked { ui_button(mut v, "clear", "Clear Search", s.theme, BtnSpec {}, Msg.Clear) }
-        }
+        ui_empty_state(mut v, "hero", s.theme, title, description, asked)
     }
 }
 
@@ -131,34 +127,40 @@ priv fn scrolls(mut v: ui.View<Msg>) {
 
 priv fn names(s: State, mut v: ui.View<Msg>) {
     let at = list_at(s.top, s.shown().len())
-    v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { row(s, mut v, i) } }
+    v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { draw_row(s, mut v, i, false) } }
     scrolls(mut v)
 }
 
 const SQUARE: ui.Box = ui.Box { w: .Fixed { pt: ICON }, h: .Fixed { pt: ICON }, align: .Center, justify: .Center }
 
-priv fn line(s: State, mut v: ui.View<Msg>, i: u64, title: str, note: str, icon: (mut ui.View<Msg>) -> (), end: (mut ui.View<Msg>) -> ()) {
+priv fn draw_row(s: State, mut v: ui.View<Msg>, i: u64, is_clip: bool) {
+    let clip_k: Option<u64> = if is_clip { s.clip(i) } else { .None }
+    if is_clip && clip_k.is_none() { return }
     v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: ROW }, align: .Center, gap: 12.0, style: v.style(row_style(s.theme, i == s.selected)), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         v.on_click(Msg.Choose { at: i })
-        icon(mut v)
+        let (title, note) = if clip_k is .Some(k) {
+            let r = s.clips()[k]
+            clip_icon(s.theme, r, mut v)
+            (fit_text(r.title, 30, false), fit_text(r.note, 38, false))
+        } else {
+            let r = s.rows()[s.shown()[i]]
+            if r.kind == .Web { symbol(mut v, .Globe, s.theme) }
+            else { v.icon("icon", r.target, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} }) }
+            (fit_text(r.title, 62, true), fit_text(r.note, 76, true))
+        }
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
             ui_text(mut v, "title", title, s.theme, TextSpec { face: ui.FACE_MEDIUM })
             ui_text(mut v, "note", note, s.theme, TextSpec { size: s.theme.font_xs, muted: true })
         }
-        end(mut v)
-    }
-}
-
-priv fn row(s: State, mut v: ui.View<Msg>, i: u64) {
-    let r = s.rows()[s.shown()[i]]
-    let small = TextSpec { size: s.theme.font_xs, muted: true }
-    line(s, mut v, i, fit_text(r.title, 62, true), fit_text(r.note, 76, true), { mut v =>
-        if r.kind == .Web { symbol(mut v, .Globe, s.theme) }
-        else { v.icon("icon", r.target, ui.Size { w: ICON, h: ICON }, ui.IconSpec { kind: .File, tint: .Native {} }) }
-    }) { mut v =>
-        ui_text(mut v, "size", if r.kind == .File && r.changed != 0 { size_words(r.size) } else { "" }, s.theme, small)
-        let age = match r.kind { .App => "App", .Web => "Web", _ => if r.changed == 0 { "" } else { bloodlight.age(s.now - r.changed) } }
-        ui_text(mut v, "age", age, s.theme, TextSpec { width: .Fixed { pt: 52.0 }, align: .Right, ..small })
+        if clip_k is .Some(k) {
+            if s.clips()[k].pinned { draw_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
+        } else {
+            let r = s.rows()[s.shown()[i]]
+            let small = TextSpec { size: s.theme.font_xs, muted: true }
+            ui_text(mut v, "size", if r.kind == .File && r.changed != 0 { size_words(r.size) } else { "" }, s.theme, small)
+            let age = match r.kind { .App => "App", .Web => "Web", _ => if r.changed == 0 { "" } else { bloodlight.age(s.now - r.changed) } }
+            ui_text(mut v, "age", age, s.theme, TextSpec { width: .Fixed { pt: 52.0 }, align: .Right, ..small })
+        }
     }
 }
 
@@ -170,7 +172,7 @@ priv fn symbol(mut v: ui.View<Msg>, name: IconName, t: Theme) {
 priv fn clips(s: State, mut v: ui.View<Msg>) {
     v.row("board", ui.Box { w: .Fill, h: .Fixed { pt: LIST }, gap: GAP }) { mut v =>
         let at = list_at(s.top, s.count())
-        v.list("clips", ui.Box { w: .Fixed { pt: CLIPS_LIST }, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { clip_row(s, mut v, i) } }
+        v.list("clips", ui.Box { w: .Fixed { pt: CLIPS_LIST }, h: .Fixed { pt: LIST } }, at) { mut v => for i in at.first..at.end { draw_row(s, mut v, i, true) } }
         scrolls(mut v)
         let frame = v.style(ui.Style { bg: .Some(s.theme.surface_secondary), border: .Some(s.theme.border), border_w: s.theme.border_width, corners: .Squircle, radius: s.theme.radius * 2.0, clip_children: true })
         v.col("preview", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: frame, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
@@ -181,14 +183,6 @@ priv fn clips(s: State, mut v: ui.View<Msg>) {
             }
             ui_text(mut v, "facts", p.facts, s.theme, TextSpec { size: s.theme.font_xs, muted: true, width: .Fill })
         }
-    }
-}
-
-priv fn clip_row(s: State, mut v: ui.View<Msg>, i: u64) {
-    let .Some(k) = s.clip(i) else { return }
-    let r = s.clips()[k]
-    line(s, mut v, i, fit_text(r.title, 30, false), fit_text(r.note, 38, false), { mut v => clip_icon(s.theme, r, mut v) }) { mut v =>
-        if r.pinned { draw_icon(mut v, "pin", .Pin, 14.0, s.theme.muted, "Pinned") }
     }
 }
 

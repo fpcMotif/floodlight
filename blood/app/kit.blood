@@ -1,4 +1,4 @@
-/// Local Liquid Glass theme, minimal widgets, and the 8 Lucide icons used by Bloodlight.
+/// Local Liquid Glass theme, minimal widgets, native SF Symbols, and text fitting.
 namespace bloodlight.app
 
 pub struct Theme {
@@ -99,61 +99,25 @@ pub fn mix_oklab(x: ui.Color, y: ui.Color, t: f32) -> ui.Color {
     }
 }
 
-priv fn icon_stream(name: IconName) -> str {
+priv fn symbol_name(name: IconName) -> str {
     match name {
-        .Clipboard => r#"LJ0<0V0<0CV0<0VR<0W3<=WK<UCWK<UWc<mX0=NX0>0LX0>0X0B0CX0B0X0BRWcC3WKCKCWKCKW3CcVRD0V0D0LV0D0J0D0CJ0D0IND0HmCcHUCKCHUCKH=C3H0BRH0B0LH0B0H0>0CH0>0H0=NH=<mHU<UCHU<UHm<=IN<0J0<0LX0@0\0@0C\0@0]4@0^5@K^eA;C^eA;_UAk`0Bl`0D0L`0D0`0`0C`0`0`0a4_Ub5^ebeC^ebe^5cU]4d0\0d0L\0d0D0d0CD0d0Bld0AkcUA;beCA;be@Kb5@0a4@0`0L@0`0@0D0C@0D0@0Bl@KAkA;A;CA;A;Ak@KBl@0D0@0LD0@0H0@0"#
-        .CodeXml => r#"L\0X0d0P0Ld0P0\0H0LD0H0<0P0L<0P0D0X0LU0@0K0`0"#
-        .FileText => r#"CD0d0Bld0AkcUA;beCA;be@Kb5@0a4@0`0L@0`0@0@0C@0@0@0>l@K=kA;=;CA;=;Ak<KBl<0D0<0LD0<0T0<0CT0<0UB<0VP<PWJ=JLWJ=J^UDVC^UDV_PEO`0F^`0H0L`0H0`0`0C`0`0`0a4_Ub5^ebeC^ebe^5cU]4d0\0d0L\0d0D0d0LT0<0T0F0CT0F0T0FRT=G3TUGKCTUGKTmGcUNH0V0H0LV0H0`0H0LL0J0H0J0LX0R0H0R0LX0Z0H0Z0"#
-        .Globe => r#"OP0P0L0CP0<0EEG=EEXcP0d0CP0d0Z[XcZ[G=P0<0L<0P0d0P0"#
-        .Image => r#"LB0>0^0>0C^0>0_4>0`5>K`e?;C`e?;aU?kb0@lb0B0Lb0B0b0^0Cb0^0b0_4aU`5`e`eC`e`e`5aU_4b0^0b0L^0b0B0b0CB0b0@lb0?kaU?;`eC?;`e>K`5>0_4>0^0L>0^0>0B0C>0B0>0@l>K?k?;?;C?;?;?k>K@l>0B0>0OJ0J0<0Lb0V0[eOeC[eOeZANAW_NAV;OeLV;OeD0b0"#
-        .Link => r#"CL0R0M_TEPJUbSCUoCSCUoV<V<Y2U8[5S5L[5S5a5M5Ca5M5dhI:ddBk`m?4C`m?4]6;=Vg;:Rl>lLRl>lOPBGCT0N0RAK[OVJ>L]J1CL]J1IdIdFnJhDkLkLDkLk>kRkC>kRk;8Vf;<]5?3`lC?3`lBjdcI9dfM4a4LM4a4PO]Y"#
-        .Pin => r#"LP0Z0P0d0CJ0MQJ0O2I9PKGbQ6LGbQ6D>RjCD>RjBgSUB0TnB0VOLB0VOB0X0CB0X0B0XRB=Y3BUYKCBUYKBmYcCNZ0D0Z0LD0Z0\0Z0C\0Z0\RZ0]3Yc]KYKC]KYK]cY3^0XR^0X0L^0X0^0VOC^0VO^0Tn]9SU[bRjL[bRjX>Q6CX>Q6VgPKV0O2V0MQLV0MQV0F0CV0F0V0ENV=DmVUDUCVUDUVmD=WND0X0D0CX0D0Z=D0\0B=\0@0C\0@0\0=cZ=<0X0<0LX0<0H0<0CH0<0Ec<0D0=cD0@0CD0@0D0B=EcD0H0D0CH0D0HRD0I3D=IKDUCIKDUIcDmJ0ENJ0F0LJ0F0J0MQ"#
-        .Search => r#"Lb0b0YDYDON0N0H0"#
-    }
-}
-
-priv fn icon_coord(data: str, i: u64, scale: f32) -> f32 {
-    let n = (data.byte(i).to_u32() - 48) * 64 + (data.byte(i + 1).to_u32() - 48)
-    (n.to_f32() * (1.0 / 128.0) - 4.0) * scale
-}
-
-priv fn icon_pt(data: str, i: u64, scale: f32) -> ui.canvas.Pt {
-    ui.canvas.Pt.new(icon_coord(data, i, scale), icon_coord(data, i + 2, scale))
-}
-
-priv fn paint_lucide(mut ctx: ui.canvas.Ctx, stream: str, size: f32, tint: ui.Color) {
-    let scale = size / 24.0
-    let stroke = ui.canvas.StrokeStyle { width: 2.0 * scale, ink: tint, caps: ui.CAP_ROUND }
-    let i: u64 = 0
-    while i < stream.len() {
-        let op = stream.byte(i)
-        let p = icon_pt(stream, i + 1, scale)
-        if op == 'O' {
-            ctx.arc(p, icon_coord(stream, i + 5, scale), 0.0, std.f32.TAU, stroke)
-            i += 7
-        } else if op == 'L' {
-            ctx.line(p, icon_pt(stream, i + 5, scale), stroke)
-            i += 9
-        } else {
-            ctx.cubic_bezier(p, icon_pt(stream, i + 5, scale), icon_pt(stream, i + 9, scale), icon_pt(stream, i + 13, scale), stroke)
-            i += 17
-        }
+        .Clipboard => "doc.on.clipboard"
+        .CodeXml => "chevron.left.forwardslash.chevron.right"
+        .FileText => "doc.text"
+        .Globe => "globe"
+        .Image => "photo"
+        .Link => "link"
+        .Pin => "pin"
+        .Search => "magnifyingglass"
     }
 }
 
 pub fn draw_icon(mut v: ui.View<Msg>, key: str, name: IconName, size: f32, tint: ui.Color, label: str) {
-    let stream = icon_stream(name)
-    if label.is_empty() {
-        v.canvas_static(key, ui.Size { w: size, h: size }) { mut ctx => paint_lucide(mut ctx, stream, size, tint) }
-    } else {
-        v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
-            v.canvas_static("vector", ui.Size { w: size, h: size }) { mut ctx => paint_lucide(mut ctx, stream, size, tint) }
-        }
-        v.describe(ui.READ_ONLY, label)
-    }
+    v.icon(key, symbol_name(name), ui.Size { w: size, h: size }, ui.IconSpec { kind: .Symbol, pt_size: size, tint: .Color { color: tint } })
+    if !label.is_empty() { v.describe(ui.READ_ONLY, label) }
 }
 
-pub fn ui_button_with(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg, bind: (mut ui.View<Msg>) -> ()) {
+pub fn ui_button_desc(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg, flags: u8, desc: str) {
     let h: f32 = if spec.small { 32.0 } else { 36.0 }
     let pt = if spec.small { t.font_xs } else { t.font_sm }
     let px: f32 = if spec.small { 12.0 } else { 16.0 }
@@ -180,13 +144,12 @@ pub fn ui_button_with(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec:
     }
     v.stack(key, ui.Box { w: .Hug, h: .Fixed(h) }) { mut v =>
         v.button_box("action", label, .Hug, .Fixed(h), v.style(style), move press)
-        v.describe(0u8, "")
-        bind(mut v)
+        v.describe(flags, desc)
     }
 }
 
 pub fn ui_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, spec: BtnSpec, move press: Msg) {
-    ui_button_with(mut v, key, label, t, spec, move press) { mut _v => () }
+    ui_button_desc(mut v, key, label, t, spec, move press, 0u8, "")
 }
 
 pub fn ui_text(mut v: ui.View<Msg>, key: str, value: str, t: Theme, spec: TextSpec) {
@@ -202,7 +165,7 @@ pub fn ui_text(mut v: ui.View<Msg>, key: str, value: str, t: Theme, spec: TextSp
     v.text_box(key, value, spec.width, .Hug, v.style(ui.Style { color: .Some(c), font: face }))
 }
 
-pub fn ui_empty_state(mut v: ui.View<Msg>, key: str, t: Theme, title: str, description: str, actions: (mut ui.View<Msg>) -> ()) {
+pub fn ui_empty_state(mut v: ui.View<Msg>, key: str, t: Theme, title: str, description: str, clear_btn: bool) {
     v.col(key, ui.Box { w: .Fill, pad: ui.Insets.all(8.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         if !title.is_empty() {
             let st = v.style(ui.Style { color: .Some(t.foreground), font: ui.Font { size_pt: t.font_sm, face: ui.FACE_MEDIUM, explicit_face: true }, text_trim: .Cap, text_align: .Some(.Center) })
@@ -212,48 +175,19 @@ pub fn ui_empty_state(mut v: ui.View<Msg>, key: str, t: Theme, title: str, descr
         if !description.is_empty() {
             ui_text(mut v, "description", description, t, TextSpec { muted: true, size: t.font_sm, width: .Fill, align: .Center })
         }
-        v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, justify: .Center }) { mut v => actions(mut v) }
+        v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            if clear_btn { ui_button(mut v, "clear", "Clear Search", t, BtnSpec {}, Msg.Clear) }
+        }
     }
     v.describe(ui.READ_ONLY, title)
 }
 
 pub fn ui_color_swatch(mut v: ui.View<Msg>, key: str, rgba: [u8; 4], label: str, size: f32, t: Theme) {
-    let paint = ui.Color.srgb(rgba[0], rgba[1], rgba[2], rgba[3].to_f32() / 255.0)
+    let raw = ui.Color.srgb(rgba[0], rgba[1], rgba[2], rgba[3].to_f32() / 255.0)
+    let paint = if rgba[3] < 255 { rgba32(0xf3f3f3ff).over_srgb(raw, raw.a) } else { raw }
     let edge = t.foreground.with_alpha(t.foreground.a * 0.12)
-    let focus_id = v.scope_id().child(key)
-    if rgba[3] < 255 {
-        let inset: f32 = 0.5
-        let inner = std.f32.max(1.0, size - inset * 2.0)
-        let clip_style = ui.Style { bg: .Some(rgba32(0xf7f7f7ff)), corners: .Capsule, clip_children: true }
-        let rim_color = t.surface.over_srgb(edge, edge.a).with_alpha(1.0)
-        let rim_style = ui.Style { corners: .Capsule, border: .Some(rim_color), border_w: 1.0, focus_for: focus_id }
-        v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
-            v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
-                v.stack("clip", ui.Box { h: .Fill, style: v.style(clip_style) }) { mut v =>
-                    v.canvas_static("checker", ui.Size { w: inner, h: inner }) { mut ctx =>
-                        let tile: f32 = 8.0
-                        let stroke = ui.canvas.StrokeStyle { width: tile, ink: rgba32(0xefefefff), caps: 0u32 }
-                        let n = std.f32.ceil(inner / tile).to_u64()
-                        for r in 0..n {
-                            let y = r.to_f32() * tile + tile * 0.5
-                            for c in 0..n {
-                                if ((r + c) & 1u64) == 1u64 {
-                                    let x = c.to_f32() * tile
-                                    ctx.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + tile, y), stroke)
-                                }
-                            }
-                        }
-                    }
-                    v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(paint) }) })
-                }
-            }
-            v.rect("rim", ui.Box { h: .Fill, style: v.style(rim_style) })
-            v.decorative()
-        }
-    } else {
-        let st = ui.Style { bg: .Some(paint), corners: .Capsule, border: .Some(edge), border_w: 1.0, focus_for: focus_id }
-        v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(st) }) { mut _v => () }
-    }
+    let st = ui.Style { bg: .Some(paint), corners: .Capsule, border: .Some(edge), border_w: 1.0, focus_for: v.scope_id().child(key) }
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(st) }) { mut _v => () }
     v.describe(ui.READ_ONLY, label)
 }
 
