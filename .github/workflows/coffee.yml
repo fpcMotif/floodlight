@@ -1,0 +1,63 @@
+name: Coffee
+
+on:
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Fail while any parity item is still to port
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/coffee.yml'
+      - 'coffee/**'
+      - 'core/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      PARITY_SHOTS: ${{ github.workspace }}/coffee/shots
+    defaults:
+      run:
+        working-directory: coffee
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Install pinned Zig
+        working-directory: .
+        run: make install-zig
+
+      - name: Check formatting and lints
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run the parity cases
+        run: cargo test --locked
+
+      - name: Build the release binary and bench it
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          stat -f '%z bytes' target/release/nanospot-coffee
+          ./target/release/nanospot-coffee --bench-search "$GITHUB_WORKSPACE" main 50
+
+      - name: Fail while anything is still to port
+        if: inputs.strict
+        env:
+          PARITY_STRICT: '1'
+        run: cargo test --locked --test parity
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coffee-parity-shots
+          path: coffee/shots
+          if-no-files-found: warn

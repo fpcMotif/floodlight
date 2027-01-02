@@ -1,0 +1,31 @@
+[package]
+name = "nanospot-coffee"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Nanospot's search panel, drawn with Coffee over nanospot-core"
+
+[package.metadata.coffee]
+name = "Nanospot Coffee"
+bundle-id = "dev.fpcmotif.nanospot.coffee"
+min-macos = "14.0"
+
+[workspace]
+
+[[test]]
+name = "parity"
+harness = false
+
+[dependencies]
+instant-coffee = "=0.1.3"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
