@@ -1,0 +1,20 @@
+{
+  "name": "Nanospot NSH",
+  "id": "dev.fpcmotif.nanospot.nsh",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "dark",
+  "dependencies": {
+    "nanospot-native": {
+      "path": "ext/nanospot-native"
+    }
+  },
+  "capabilities": {
+    "windows": true,
+    "process": {
+      "env": [
+        "PARITY_STRICT"
+      ]
+    }
+  }
+}

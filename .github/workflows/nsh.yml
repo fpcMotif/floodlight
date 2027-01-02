@@ -1,0 +1,84 @@
+name: NSH
+
+on:
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Fail while any parity item is still to port
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/nsh.yml'
+      - 'bench/gui.sh'
+      - 'nsh/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nsh-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      NSH_VERSION: v0.10.0
+      NSH_SHA256: 023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301
+    defaults:
+      run:
+        shell: bash
+        working-directory: nsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Install pinned Zig
+        working-directory: .
+        run: make install-zig
+
+      - name: Install pinned Rust
+        run: rustup toolchain install
+
+      - name: Install pinned nsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/nsh-macos-arm64.tar.gz"
+          echo "$NSH_SHA256  nsh-macos-arm64.tar.gz" | shasum -a 256 -c
+          tar -xzf nsh-macos-arm64.tar.gz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting, types and lints
+        run: |
+          cargo fmt --manifest-path ext/nanospot-native/Cargo.toml --check
+          cargo clippy --manifest-path ext/nanospot-native/Cargo.toml --locked --all-targets -- -D warnings
+          nsh check
+          make -C .. lint
+
+      - name: Run the parity cases
+        run: nsh test
+
+      - name: Package the release app and bench it
+        run: |
+          nsh package --target macos --sign -
+          app="$PWD/.nsh/out/Nanospot NSH.app"
+          LAUNCHES=5 ACTIONS=50 ../bench/gui.sh nsh "$app/Contents/MacOS/NanospotNSH" "$app" --folder "$GITHUB_WORKSPACE/app" | tee gui-bench.json
+          {
+            echo '```json'
+            cat gui-bench.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nsh-gui-bench
+          path: nsh/gui-bench.json
+          if-no-files-found: warn
+
+      - name: Fail while anything is still to port
+        if: inputs.strict
+        env:
+          PARITY_STRICT: '1'
+        run: nsh test --filter "parity list"
