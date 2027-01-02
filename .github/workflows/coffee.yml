@@ -10,21 +10,29 @@ on:
   pull_request:
     paths:
       - '.github/workflows/coffee.yml'
+      - 'bench/gui.sh'
       - 'coffee/**'
       - 'core/**'
 
 permissions:
   contents: read
 
+concurrency:
+  group: coffee-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: macOS arm64
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PARITY_SHOTS: ${{ github.workspace }}/coffee/shots
+      NSH_VERSION: v0.10.0
+      NSH_SHA256: 023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301
     defaults:
       run:
+        shell: bash
         working-directory: coffee
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -32,6 +40,10 @@ jobs:
       - name: Install pinned Zig
         working-directory: .
         run: make install-zig
+
+      - name: Enforce lint rules
+        working-directory: .
+        run: make lint
 
       - name: Check formatting and lints
         run: |
@@ -42,22 +54,112 @@ jobs:
       - name: Run the parity cases
         run: cargo test --locked
 
-      - name: Build the release binary and bench it
+      - name: Enforce strict parity
+        env:
+          PARITY_STRICT: '1'
+        run: cargo test --locked --test parity
+
+      - name: Build the release binary and search-bench it
         run: |
           set -euo pipefail
           cargo build --locked --release
           stat -f '%z bytes' target/release/nanospot-coffee
-          ./target/release/nanospot-coffee --bench-search "$GITHUB_WORKSPACE" main 50
+          ./target/release/nanospot-coffee --bench-search "$GITHUB_WORKSPACE" main 50 | tee coffee-search-bench.txt
 
-      - name: Fail while anything is still to port
-        if: inputs.strict
-        env:
-          PARITY_STRICT: '1'
-        run: cargo test --locked --test parity
+      - name: Run same-machine GUI benchmark (Coffee then NSH)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          LAUNCHES=5 ACTIONS=50 ./bench/gui.sh coffee coffee/target/release/nanospot-coffee coffee/target/release/nanospot-coffee --folder "$GITHUB_WORKSPACE/app" | tee coffee-gui-bench.json
+
+          nsh_repo="$RUNNER_TEMP/nsh-repo"
+          nsh_dl="$RUNNER_TEMP/nsh-dl"
+          rm -rf "$nsh_repo" "$nsh_dl"
+          cleanup() {
+            git worktree remove --force "$nsh_repo" 2>/dev/null || rm -rf "$nsh_repo"
+            rm -rf "$nsh_dl"
+          }
+          trap cleanup EXIT
+
+          git fetch --depth=1 origin +refs/heads/nsh:refs/remotes/origin/nsh
+          git worktree add --detach "$nsh_repo" refs/remotes/origin/nsh
+          if [ -d "$GITHUB_WORKSPACE/.tools" ]; then
+            ln -sfn "$GITHUB_WORKSPACE/.tools" "$nsh_repo/.tools"
+          fi
+
+          mkdir -p "$nsh_dl"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/nsh-macos-arm64.tar.gz" -o "$nsh_dl/nsh-macos-arm64.tar.gz"
+          echo "$NSH_SHA256  $nsh_dl/nsh-macos-arm64.tar.gz" | shasum -a 256 -c
+          tar -xzf "$nsh_dl/nsh-macos-arm64.tar.gz" -C "$nsh_dl"
+          export PATH="$nsh_dl/nsh/bin:$PATH"
+
+          (
+            cd "$nsh_repo/nsh"
+            rustup toolchain install
+            nsh package --target macos --sign -
+          )
+          app="$nsh_repo/nsh/.nsh/out/Nanospot NSH.app"
+          LAUNCHES=5 ACTIONS=50 ./bench/gui.sh nsh "$app/Contents/MacOS/NanospotNSH" "$app" --folder "$GITHUB_WORKSPACE/app" | tee nsh-gui-bench.json
+
+      - name: Run original Zig app benchmarks
+        working-directory: .
+        run: |
+          set -euo pipefail
+          CI=1 make bench-nanoui-latency 2>&1 | tee zig-latency-bench.txt || true
+          make bench-nanoui-memory 2>&1 | tee zig-memory-bench.txt || true
+
+      - name: Append benchmark summary
+        if: always()
+        working-directory: .
+        run: |
+          {
+            echo "## Coffee GUI Benchmark"
+            if [ -f coffee-gui-bench.json ]; then
+              echo '```json'
+              cat coffee-gui-bench.json
+              echo '```'
+            fi
+            echo "## NSH GUI Benchmark"
+            if [ -f nsh-gui-bench.json ]; then
+              echo '```json'
+              cat nsh-gui-bench.json
+              echo '```'
+            fi
+            echo "## Coffee Search Benchmark"
+            if [ -f coffee/coffee-search-bench.txt ]; then
+              echo '```text'
+              cat coffee/coffee-search-bench.txt
+              echo '```'
+            fi
+            echo "## Original Zig Latency Benchmark"
+            if [ -f zig-latency-bench.txt ]; then
+              echo '```text'
+              grep 'NANOSPOT_BENCH' zig-latency-bench.txt || true
+              echo '```'
+            fi
+            echo "## Original Zig Memory Benchmark"
+            if [ -f zig-memory-bench.txt ]; then
+              echo '```text'
+              grep 'NANOSPOT_MEMORY' zig-memory-bench.txt || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: coffee-parity-shots
           path: coffee/shots
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coffee-gui-bench
+          path: |
+            coffee-gui-bench.json
+            nsh-gui-bench.json
+            coffee/coffee-search-bench.txt
+            zig-latency-bench.txt
+            zig-memory-bench.txt
           if-no-files-found: warn

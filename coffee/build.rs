@@ -28,4 +28,21 @@ fn main() {
         out.join("lib").display()
     );
     println!("cargo::rustc-link-lib=static=nanospot_core");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for lib in ["sqlite3", "objc", "System"] {
+            println!("cargo::rustc-link-lib={lib}");
+        }
+        for framework in [
+            "AppKit",
+            "Foundation",
+            "CoreGraphics",
+            "CoreServices",
+            "Carbon",
+            "ApplicationServices",
+            "Quartz",
+            "ImageIO",
+        ] {
+            println!("cargo::rustc-link-lib=framework={framework}");
+        }
+    }
 }
